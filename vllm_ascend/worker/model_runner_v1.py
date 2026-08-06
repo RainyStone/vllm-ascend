@@ -123,6 +123,7 @@ from vllm_ascend.utils import (
     check_gdn_layer,
     enable_sp,
     enable_sp_by_pass,
+    is_hierarchical_communication_enabled,
     get_c_env,
     global_stream,
     lmhead_tp_enable,
@@ -2201,7 +2202,6 @@ class NPUModelRunner(GPUModelRunner):
         self,
         num_tokens_padded: int | None = None,
         cudagraph_mode: int = 0,
-        allow_dp_padding: bool = False,
     ) -> tuple[bool, torch.Tensor | None, int]:
         """
         Coordinates amongst all DP ranks to determine if and how the full batch
@@ -2216,9 +2216,10 @@ class NPUModelRunner(GPUModelRunner):
             ubatch_slices: if this is set then all DP ranks have agreed to
             microbatch
             num_tokens_after_padding: A tensor containing the total number of
-            tokens per-microbatch for each DP rank including padding. Will be
-            padded up to the max value across all DP ranks when allow_dp_padding
-            is True.
+            tokens per-microbatch for each DP rank including padding. Padded up
+            to the max value across all DP ranks only when the MoE comm method
+            requires a uniform batch (ALLGATHER, or MC2 with hierarchical comm);
+            otherwise each rank keeps its own token count.
             synced_cudagraph_mode: The synchronized cudagraph mode (min across ranks)
         ]
 
@@ -2246,7 +2247,19 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens_across_dp = tensor[0, :]
         max_num_tokens = int(num_tokens_across_dp.max().item())
 
-        if allow_dp_padding:
+        # Only pad across DPs when the MoE communication method requires a
+        # uniform batch across ranks:
+        #   1. ALLGATHER: all ranks must contribute the same token count.
+        #   2. MC2 with hierarchical communication: the mc2 operator does not
+        #      support a dynamic batch size in this mode.
+        # Otherwise (e.g. MC2 non-hierarchical, ALLTOALL) each rank may keep its
+        # own token count and no cross-DP padding is needed.
+        # Ported from upstream PR #11772 (reduce cases that required DP padding).
+        comm_method = select_moe_comm_method(max_num_tokens, self.vllm_config)
+        is_mc2_with_hierarchical = (
+            comm_method == MoECommType.MC2 and is_hierarchical_communication_enabled()
+        )
+        if comm_method == MoECommType.ALLGATHER or is_mc2_with_hierarchical:
             num_tokens_after_padding = torch.tensor(
                 [max_num_tokens] * len(num_tokens_across_dp),
                 device="cpu",
@@ -2325,7 +2338,6 @@ class NPUModelRunner(GPUModelRunner):
             _, num_tokens_across_dp, synced_cudagraph_mode = self._sync_batch_across_dp(
                 num_tokens_padded=num_tokens_padded,
                 cudagraph_mode=cudagraph_mode.value,
-                allow_dp_padding=(cudagraph_mode != CUDAGraphMode.NONE) or enable_sp(self.vllm_config),
             )
 
             # Extract DP padding if there is any
@@ -2711,8 +2723,13 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens_padded = batch_desc.num_tokens
         num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
         if num_tokens_across_dp is not None and num_tokens_padded != num_tokens:
-            # pad is needed if the pad of `num_tokens` is triggered inside CudagraphDispatcher
-            num_tokens_across_dp[:] = num_tokens_padded
+            # pad is needed if the pad of `num_tokens` is triggered inside CudagraphDispatcher.
+            # Only update THIS rank's entry — clobbering the whole tensor (`[:]`) would destroy
+            # the gathered cross-DP max, so set_ascend_forward_context would then pick MoE comm
+            # from the local token count alone. In a mixed prefill+decode step that makes decode
+            # ranks select MC2 while prefill ranks select ALLTOALL -> collective op mismatch ->
+            # EP all-gather/all-to-all hangs. Keep the other ranks' entries intact.
+            num_tokens_across_dp[self.dp_rank] = num_tokens_padded
             num_scheduled_tokens = num_scheduled_tokens.repeat(num_reqs_padded)
         # vllm-ascend does not support ubatch now
         ubatch_slices, ubatch_slices_padded = None, None
