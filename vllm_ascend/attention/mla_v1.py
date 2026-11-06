@@ -1642,7 +1642,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         o_proj_input = torch.empty(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
         # MLA Preprocess
-        if self.fa_quant_layer or (self.enable_mlapo and attn_metadata.num_decode_tokens <= MLAPO_MAX_SUPPORTED_TOKENS):
+        # NOTE: _mla_preprocess_only_decode assumes num_decode_tokens > 0 and
+        # accesses attn_metadata.decode unconditionally. When a pure-prefill
+        # batch arrives (e.g. a fresh request hitting a decode-only instance
+        # in PD disaggregated deployments), num_decode_tokens is 0 and
+        # attn_metadata.decode is None, which would cause an AttributeError.
+        # Fall back to the standard _mla_preprocess path which guards decode
+        # access behind `has_decode`.
+        if (
+            self.fa_quant_layer
+            or (self.enable_mlapo and attn_metadata.num_decode_tokens <= MLAPO_MAX_SUPPORTED_TOKENS)
+        ) and attn_metadata.num_prefills == 0:
             hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(
                 hidden_states.contiguous(), need_gather_q_kv
             )

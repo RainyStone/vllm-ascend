@@ -1037,7 +1037,19 @@ class MooncakeConnectorScheduler:
         # Loop through scheduled reqs and convert to ReqMeta.
         for req_id, (req, block_ids, num_external_tokens) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
-            if self.dp_per_domain > 1 and req_id not in scheduler_output.cp_rank_to_req_id:
+            # An empty-recv notification (enqueued by request_finished() when
+            # the consumer aborted before scheduling, e.g. images download
+            # failed on the D node) carries no cp_ranks because the request
+            # was never allocated. Exempt it from the cp_rank gate so every
+            # rank replays its zero-block done signal and the producer's
+            # delayed KV blocks are released promptly instead of waiting
+            # for VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT.
+            is_empty_recv_notification = (not block_ids) and num_external_tokens == 0
+            if (
+                self.dp_per_domain > 1
+                and not is_empty_recv_notification
+                and req_id not in scheduler_output.cp_rank_to_req_id
+            ):
                 continue
             # For the case where there are no remote blocks to pull
             # (block_ids is empty), we don't need to schedule
@@ -1087,6 +1099,30 @@ class MooncakeConnectorScheduler:
         logger.debug(
             "MooncakeConnector request_finished, request_status=%s, kv_transfer_params=%s", request.status, params
         )
+
+        if params is not None and params.get("do_remote_prefill"):
+            # The consumer request finished before update_state_after_alloc()
+            # was called. Enqueue an empty receive so the worker still sends a
+            # completion notification to release the producer's delayed KV
+            # blocks without transferring any data.
+            required_params = (
+                "remote_engine_id",
+                "remote_request_id",
+                "remote_host",
+                "remote_port",
+                "remote_block_ids",
+            )
+            if all(name in params for name in required_params):
+                self._reqs_need_recv[request.request_id] = (request, [], 0)
+            else:
+                logger.warning(
+                    "Cannot notify producer about rejected remote-prefill "
+                    "request %s: invalid KVTransferParams=%s",
+                    request.request_id,
+                    params,
+                )
+            params["do_remote_prefill"] = False
+            return False, None
 
         if (
             params is None
@@ -1659,6 +1695,13 @@ class MooncakeConnectorWorker:
                 self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
 
         for req_id, meta in metadata.requests.items():
+            if self.kv_recv_thread is not None and not meta.local_block_ids and meta.num_external_tokens == 0:
+                # Empty-recv notification (consumer aborted before being
+                # scheduled): it never went through update_state_after_alloc,
+                # so register it here anyway — update_done_task_count() only
+                # counts done signals for requests in reqs_to_process and
+                # would otherwise log a spurious error.
+                self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
@@ -1703,7 +1746,12 @@ class MooncakeConnectorWorker:
                             remote_handshake_port=remote_handshake_port_list[pcp_dcp_rank][i],
                             offset=i,
                             tp_num_need_pulls=tp_num_need_pulls,
-                            remote_port_send_num=self.remote_port_send_num[meta.remote_engine_id],
+                            # KeyError guard: _get_kv_split_metadata's early-return
+                            # path (all CP/DCP sizes == 1, no dycp on either side)
+                            # returns real block lists without seeding this dict.
+                            # None is a legal value (also seeded at L1414) and is
+                            # handled as "no port accounting" in kv_recv_thread.
+                            remote_port_send_num=self.remote_port_send_num.get(meta.remote_engine_id),
                             all_task_done=(
                                 pcp_dcp_rank == len(remote_handshake_port_list) - 1 and i == tp_num_need_pulls - 1
                             ),

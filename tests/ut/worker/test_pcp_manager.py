@@ -516,3 +516,48 @@ def test_split_multi_batch_kv_idx(
     for t, (actual_len, expected_len) in enumerate(
             zip(merged_split_kv_len_2d, expected_merged_len)):
         assert actual_len == expected_len
+
+
+@pytest.mark.parametrize(
+    "num_dycp_dp_tokens", [0, 2])
+def test_get_padded_slot_mapping_all_negative_when_base_reset(
+        num_dycp_dp_tokens):
+    """_dummy_run resets the base block_table slot_mapping to -1 BEFORE
+    _build_attention_metadata() on prefill-CP nodes, so the CP padded slot
+    mapping copied by get_padded_slot_mapping() must stay all -1 and dummy
+    runs cannot pollute the KV cache."""
+    vllm_config = MagicMock()
+    vllm_config.model_config = MagicMock()
+    vllm_config.model_config.use_mla = False
+    vllm_config.model_config.hf_config.model_type = "qwen3"
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = 64
+    vllm_config.speculative_config.num_speculative_tokens = 0
+
+    pcp_manager = PCPManager(pcp_world_size=2,
+                             pcp_rank=0,
+                             dcp_world_size=1,
+                             dcp_rank=0,
+                             max_buffer_num_tokens=10000,
+                             max_num_reqs=1000,
+                             device="cpu",
+                             vllm_config=vllm_config,
+                             use_async_scheduling=False,
+                             pin_memory=False)
+    pcp_manager.num_dycp_dp_tokens = num_dycp_dp_tokens
+    pcp_manager.num_scheduled_pcp_tokens_padded = np.array([2, 4, 4],
+                                                            dtype=np.int32)
+
+    num_tokens_padded = 10
+    base_slot_mapping = torch.full((num_tokens_padded, ),
+                                   -1,
+                                   dtype=torch.int32)
+    padded = pcp_manager.get_padded_slot_mapping(
+        num_tokens_padded, base_slot_mapping)
+    assert torch.all(padded == -1), (
+        "dummy prefill-CP runs must not map any slot into the KV cache")
+
+    # sanity: with real slots copied the same call must propagate them
+    base_slot_mapping = torch.arange(num_tokens_padded, dtype=torch.int32)
+    padded = pcp_manager.get_padded_slot_mapping(
+        num_tokens_padded, base_slot_mapping)
+    assert torch.all(padded[:num_tokens_padded - num_dycp_dp_tokens] >= 0)

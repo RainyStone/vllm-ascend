@@ -2772,6 +2772,15 @@ class NPUModelRunner(GPUModelRunner):
             )
 
             pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
+            if self.use_prefill_cp:
+                # Under prefill-CP (dycp P node), _build_attention_metadata()
+                # copies the current base slot_mapping into the CP padded
+                # slot mapping (see get_padded_slot_mapping), so the reset
+                # must happen BEFORE the metadata is built for the dummy run
+                # not to pollute the KV cache.
+                for kv_cache_gid, _ in enumerate(self.kv_cache_config.kv_cache_groups):
+                    block_table = self.input_batch.block_table[kv_cache_gid]
+                    block_table.slot_mapping.gpu.fill_(-1)
             attn_metadata, _ = self._build_attention_metadata(
                 num_tokens=num_tokens_unpadded,
                 num_tokens_padded=num_tokens_padded,
@@ -2783,6 +2792,9 @@ class NPUModelRunner(GPUModelRunner):
                 total_num_pcp_scheduled_tokens=num_tokens_unpadded,
                 num_dycp_reqs=num_dycp_reqs,
             )
+            for kv_cache_gid, _ in enumerate(self.kv_cache_config.kv_cache_groups):
+                block_table = self.input_batch.block_table[kv_cache_gid]
+                block_table.slot_mapping.gpu.fill_(-1)
 
         with self.maybe_dummy_run_with_lora(
             self.lora_config,

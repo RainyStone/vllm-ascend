@@ -28,6 +28,7 @@ from vllm.entrypoints.openai.chat_completion import serving as chat_serving
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.engine import protocol as engine_protocol
 from vllm.reasoning import minimax_m2_reasoning_parser as minimax_parser
+from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 
 
 class CompletionTokenUsageInfo(engine_protocol.OpenAIBaseModel):
@@ -81,6 +82,20 @@ def _patched_count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
 
 minimax_parser.MiniMaxM2ReasoningParser.count_reasoning_tokens = _patched_count_reasoning_tokens
 minimax_parser.MiniMaxM2AppendThinkReasoningParser.count_reasoning_tokens = _patched_count_reasoning_tokens
+
+
+def _qwen3_count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+    # Qwen3.5 (start-in-prompt: <think> is in the prompt, output has only </think>)
+    # needs sglang-aligned counting: count up to and including the first </think>
+    # marker; truncated output (no </think>) with thinking on counts all tokens;
+    # thinking disabled returns 0. The base override above only counts up to
+    # </think> (exclusive) and returns 0 on truncation.
+    if self.end_token_id in token_ids:
+        return token_ids.index(self.end_token_id) + 1
+    return len(token_ids) if self.thinking_enabled else 0
+
+
+Qwen3ReasoningParser.count_reasoning_tokens = _qwen3_count_reasoning_tokens
 
 
 def _count_reasoning_tokens_for_usage(
