@@ -88,6 +88,10 @@ def setup_moe_comm_method(
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         fused_mc2 = DeepGemmFusedMC2CommImpl if moe_config.deepgemm_mega_moe else FusedMC2CommImpl
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = fused_mc2(moe_config)
+        if get_ascend_config().enable_moonep:
+            from vllm_ascend.ops.fused_moe.moonep_comm import MoonEPCommImpl
+
+            _MoECommMethods[_moe_config_key(MoECommType.SHMEM, moe_config)] = MoonEPCommImpl(moe_config)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 
