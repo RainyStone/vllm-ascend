@@ -10,9 +10,18 @@ if TYPE_CHECKING:
 
 
 class AscendMultiConnector(MultiConnector):
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks | list[KVCacheBlocks]",
+        num_external_tokens: int,
+    ):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
+        if isinstance(blocks, list):
+            # CrossDP supplies one KVCacheBlocks object per CP rank.
+            empty_blocks = [block.new_empty() for block in blocks]
+        else:
+            empty_blocks = blocks.new_empty()
         for i, c in enumerate(self._connectors):
             if i == chosen_connector or isinstance(c, MooncakeLayerwiseConnector):
                 # Forward call to the chosen connector (if any).
@@ -55,3 +64,14 @@ class AscendMultiConnector(MultiConnector):
             if hook is not None:
                 offloaded = bool(hook(request, block_ids, num_computed_tokens)) or offloaded
         return offloaded
+
+    def clear_reqs_need_recv(self) -> None:
+        # The CrossDP scheduler (dycp) calls this unconditionally at the end
+        # of every schedule() step while the upstream MultiConnector does not
+        # define it, which raises AttributeError on the first scheduled step.
+        # Forward to the sub-connectors that keep scheduler-side recv/send
+        # bookkeeping (e.g. kv_p2p MooncakeConnector) and no-op for the rest.
+        for connector in self._connectors:
+            fn = getattr(connector, "clear_reqs_need_recv", None)
+            if fn is not None:
+                fn()

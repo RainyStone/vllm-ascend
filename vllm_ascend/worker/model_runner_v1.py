@@ -473,6 +473,12 @@ class NPUModelRunner(GPUModelRunner):
             self.input_batch.req_id_to_cp_size.get(req_id, 1),
         )
 
+    def _update_cp_size_for_finished_transfers(self, kv_connector_output) -> None:
+        for req_id in kv_connector_output.finished_sending or ():
+            kv_connector_output.req_id_to_cp_size[req_id] = self._get_req_cp_size(req_id)
+        for req_id in kv_connector_output.finished_recving or ():
+            kv_connector_output.req_id_to_cp_size[req_id] = self._get_req_cp_size(req_id)
+
     @contextmanager
     def _dycp_deterministic_sample_generators(
         self,
@@ -1466,14 +1472,9 @@ class NPUModelRunner(GPUModelRunner):
                     modelrunneroutput = self.kv_connector_no_forward(scheduler_output, self.vllm_config)
 
                     if modelrunneroutput.kv_connector_output is not None and self.dycp_size > 1:
-                        for req_id in modelrunneroutput.kv_connector_output.finished_sending:
-                            modelrunneroutput.kv_connector_output.req_id_to_cp_size[req_id] = self._get_req_cp_size(
-                                req_id
-                            )
-                        for req_id in modelrunneroutput.kv_connector_output.finished_recving:
-                            modelrunneroutput.kv_connector_output.req_id_to_cp_size[req_id] = self._get_req_cp_size(
-                                req_id
-                            )
+                        self._update_cp_size_for_finished_transfers(
+                            modelrunneroutput.kv_connector_output
+                        )
 
                     return modelrunneroutput
                 if self.cache_config.kv_sharing_fast_prefill:
