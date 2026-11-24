@@ -549,6 +549,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
                 self.pcp_manager.decode_balance_policy = self.ascend_config.pcp_decode_balance_policy
                 self.pcp_manager.decode_balance_token_factor = self.ascend_config.pcp_decode_balance_token_factor
+                self.pcp_manager.decode_balance_proxy = self.ascend_config.pcp_decode_balance_proxy
+                self.pcp_manager.decode_balance_flatten_guard_tau = self.ascend_config.pcp_decode_balance_flatten_guard_tau
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
