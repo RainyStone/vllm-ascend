@@ -143,6 +143,12 @@ class AscendPCPManager(PCPManager):
     vllm_config: VllmConfig
     decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
     decode_balance_token_factor: float = 1.5
+    decode_balance_proxy: Literal["linear", "dense"] = "linear"
+    # load_balance keeps a layout only when it truly flattens the fleet: the
+    # worst per-rank scan may exceed the fleet mean by at most this fraction.
+    # Measured runs flip sign on this: hot_quarter_245k lands at ratio ~1.02
+    # (+4.0% TPS), single_hot_254k stays at ~3.9 after rebalancing (-2.96%).
+    decode_balance_flatten_guard_tau: float = 0.10
     _decode_partition_plan: PCPDecodePartitionPlan | None = None
     # Temporary owners used only while constructing or consuming a plan.
     _decode_owner_ranks: np.ndarray | None = None
@@ -492,9 +498,17 @@ class AscendPCPManager(PCPManager):
         counts are bounded by a factor of the global per-rank average and local
         buffers. Dispatch reads both plan dimensions, including any larger FULL
         graph demand. An infeasible budget keeps the round-robin layout instead.
-        There is no separate query-token objective; q still enters attention cost.
         Prefill tokens reserve capacity but contribute no attention work.
         Only CPU metadata is read; the runner prepares one plan per step.
+
+        The greedy pass balances (rows, weighted context scan) in lexicographic
+        order: even local row counts keep FULL graph buckets uniform, and the
+        weighted context sum tracks the indexer c-scan that dominates real
+        decode attention cost. A layout is kept only if it lowers the maximum
+        per-rank scan to near the fleet mean (within the guard fraction);
+        layouts that still leave one rank far above average — measured runs
+        show those pay the spread tax without removing the straggler — fall
+        back to round-robin.
         """
         decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
         round_robin = np.full(len(counts), -1, dtype=np.int32)
@@ -529,11 +543,18 @@ class AscendPCPManager(PCPManager):
             return round_robin
         attention_work: dict[int, int] = {}
         baseline_attention_work = [0] * self.pcp_world_size
-        # Sum visible KV positions for each decode query: q*c + q*(q+1)/2.
-        # Python integers avoid overflow for long contexts and large chunks.
+        # Proxy per decode query: the linear proxy sums visible KV positions
+        # (the indexer scans all c positions); the dense proxy keeps the
+        # legacy q*c + q*(q+1)/2 estimate. Python integers avoid overflow for
+        # long contexts and large chunks.
+        dense = self.decode_balance_proxy == "dense"
         for req_idx in decode_indices.tolist():
             query_len = int(counts[req_idx])
-            work = query_len * int(computed[req_idx]) + query_len * (query_len + 1) // 2
+            context = int(computed[req_idx])
+            if dense:
+                work = query_len * context + query_len * (query_len + 1) // 2
+            else:
+                work = context
             attention_work[req_idx] = work
             owner = int(round_robin[req_idx])
             baseline_attention_work[owner] += work
@@ -544,7 +565,9 @@ class AscendPCPManager(PCPManager):
 
         owners = round_robin.copy()
         # Stable request order and rank-order ties make every PCP rank derive
-        # the same owners without another collective.
+        # the same owners without another collective. Rows lead the rank key:
+        # uniform row counts keep graph buckets and dispatch shapes aligned
+        # across ranks; the scan sum breaks row ties.
         for req_idx in sorted(attention_work, key=lambda idx: -attention_work[idx]):
             query_len = int(counts[req_idx])
             owner = min(
@@ -554,7 +577,7 @@ class AscendPCPManager(PCPManager):
                     if prefill_rows[rank] + rank_decode_reqs[rank] < request_capacity
                     and prefill_tokens[rank] + rank_query_tokens[rank] + query_len <= token_capacity
                 ),
-                key=lambda rank: rank_attention_work[rank],
+                key=lambda rank: (rank_decode_reqs[rank], rank_attention_work[rank]),
                 default=None,
             )
             if owner is None:
@@ -568,8 +591,17 @@ class AscendPCPManager(PCPManager):
             rank_attention_work[owner] += attention_work[req_idx]
 
         # Capacity-constrained greedy assignment is a heuristic. Keep the
-        # existing order unless the maximum decode attention work decreases.
-        return owners if max(rank_attention_work) < max(baseline_attention_work) else round_robin
+        # existing order unless the maximum decode attention work drops to
+        # near the fleet mean. Total proxy work is invariant to placement, so
+        # flattening always raises the per-rank mean; a new max still far
+        # above that mean means the peak could not actually be removed and
+        # every rank just paid part of it (the measured single_hot loss).
+        flatten_guard = 1.0 + self.decode_balance_flatten_guard_tau
+        if max(rank_attention_work) >= max(baseline_attention_work):
+            return round_robin
+        if max(rank_attention_work) > flatten_guard * sum(rank_attention_work) / self.pcp_world_size:
+            return round_robin
+        return owners
 
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
