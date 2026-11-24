@@ -19,7 +19,7 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
-def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5):
+def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5, proxy="linear"):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager.pcp_world_size = world
     manager.pcp_rank = rank
@@ -27,6 +27,8 @@ def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5):
     manager.shard_decode_requests = True
     manager.decode_balance_policy = "load_balance"
     manager.decode_balance_token_factor = factor
+    manager.decode_balance_proxy = proxy
+    manager.decode_balance_flatten_guard_tau = 0.10
     manager.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=world, decode_context_parallel_size=1
@@ -63,8 +65,8 @@ class TestDecodeBalance(TestCase):
         self.assertEqual(plan.per_rank_num_local_rows, (2,) * 16)
         work = [0] * 16
         for c, owner in zip(plan.cost_context_lens, plan.owner_ranks):
-            work[owner] += int(c) + 1
-        self.assertEqual(work, [33282] * 16)
+            work[owner] += int(c)
+        self.assertEqual(work, [33280] * 16)
         self.assertEqual(plan.max_num_tokens, 2)
 
     def test_uniform_contexts_keep_round_robin(self):
@@ -72,20 +74,45 @@ class TestDecodeBalance(TestCase):
         prepare(manager, [512] * 6)
         np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0, 1, 0, 1])
 
+    def test_flatten_guard_rejects_unshavable_single_hot(self):
+        # Round-robin stacks all longs on rank 0. Rebalancing spreads them but
+        # leaves the fleet mean far below the new maximum: the guard falls back
+        # to round-robin, while a wide-open guard accepts the spread layout.
+        contexts = [50, 1, 1, 1] * 3
+        rr_owners = np.arange(12) % 4
+        manager = make_manager(4)
+        prepare(manager, contexts)
+        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, rr_owners)
+        manager = make_manager(4)
+        manager.decode_balance_flatten_guard_tau = 10.0
+        prepare(manager, contexts)
+        self.assertFalse(np.array_equal(manager._decode_partition_plan.owner_ranks, rr_owners))
+
+    def test_linear_proxy_ignores_query_lengths_in_placement(self):
+        # q only matters under the dense proxy: the linear cost of a request is
+        # its context alone, so a huge query_len on a tiny context must not
+        # drive placement, and the plan still records the real scheduled tokens.
+        manager = make_manager(factor=2, proxy="linear")
+        prepare(manager, [2048, 2048, 1, 1], [1, 1, 64, 64])
+        plan = manager._decode_partition_plan
+        self.assertEqual(plan.per_rank_num_decode_reqs, (2, 2))
+        self.assertEqual(plan.per_rank_num_tokens, (65, 65))
+        np.testing.assert_array_equal(plan.cost_context_lens, [2048, 2048, 1, 1])
+
     def test_average_token_budget_allows_more_requests(self):
         manager = make_manager(factor=1.5)
-        batch = prepare(manager, [10000, 1, 1, 1])
+        batch = prepare(manager, [5, 4, 4])
         plan = manager._decode_partition_plan
-        self.assertEqual(sorted(plan.per_rank_num_local_rows), [1, 3])
-        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 3)
-        self.assertEqual(manager.get_num_reqs_for_dispatch(3, 1), 3)
-        manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 3, 3, 1))
+        self.assertEqual(sorted(plan.per_rank_num_local_rows), [1, 2])
+        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 2)
+        self.assertEqual(manager.get_num_reqs_for_dispatch(2, 1), 2)
+        manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
 
     def test_old_graph_bucket_is_rejected(self):
         manager = make_manager()
-        prepare(manager, [10000, 1, 1, 1])
+        prepare(manager, [5, 4, 4])
         with self.assertRaisesRegex(RuntimeError, "token capacity"):
-            manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
+            manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1, 1))
         self.assertIsNone(manager._decode_partition_plan)
 
     def test_infeasible_budget_keeps_rr_and_dispatches_its_real_size(self):
@@ -106,16 +133,16 @@ class TestDecodeBalance(TestCase):
         for rows, tokens in ((2, 16), (16, 2)):
             with self.subTest(rows=rows, tokens=tokens):
                 manager = make_manager(rows=rows, tokens=tokens)
-                prepare(manager, [10000, 1, 1, 1])
+                prepare(manager, [5, 4, 4, 4])
                 self.assertEqual(manager._decode_partition_plan.per_rank_num_local_rows, (2, 2))
         manager = make_manager(rows=16)
         manager._local_block_tables = (np.empty((2, 1)),)
-        prepare(manager, [10000, 1, 1, 1])
+        prepare(manager, [5, 4, 4, 4])
         self.assertEqual(manager._decode_partition_plan.max_num_local_rows, 2)
 
     def test_prefill_reserves_segments_and_tokens(self):
         manager = make_manager()
-        prepare(manager, [99999, 1000, 1, 1000, 1], [8, 1, 1, 1, 1], [True, False, False, False, False])
+        prepare(manager, [99999, 4, 1, 4, 1], [8, 1, 1, 1, 1], [True, False, False, False, False])
         plan = manager._decode_partition_plan
         self.assertEqual(plan.per_rank_num_prefill_segments, (2, 2))
         self.assertEqual(plan.per_rank_num_decode_reqs, (2, 2))
@@ -133,7 +160,7 @@ class TestDecodeBalance(TestCase):
 
     def test_plan_does_not_alias_mutable_inputs(self):
         manager = make_manager()
-        batch = prepare(manager, [1000, 1, 1000, 1])
+        batch = prepare(manager, [1000, 1000, 1, 1])
         plan = manager._decode_partition_plan
         batch.req_ids[0] = "changed"
         batch.num_computed_tokens_np[:] = 0
@@ -183,8 +210,8 @@ class TestDecodeBalance(TestCase):
         prepare(manager, [1000, 1, 1000, 1])
         np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0, 1])
 
-    def test_cost_uses_q_and_large_integer_contexts(self):
-        manager = make_manager(factor=2)
+    def test_dense_proxy_uses_q_and_large_integer_contexts(self):
+        manager = make_manager(factor=2, proxy="dense")
         prepare(manager, [2**40, 2**38, 2**40, 2**38], [1, 4, 1, 4])
         plan = manager._decode_partition_plan
         self.assertTrue(np.all(plan.cost_context_lens > 2**31))
@@ -204,27 +231,29 @@ class TestDecodeBalance(TestCase):
             q = rng.integers(0, 9, n)
             c = rng.integers(0, 65536, n)
             prefill = rng.random(n) < 0.25
-            manager = make_manager(world, tokens=1024)
-            batch = prepare(manager, c, q, prefill)
-            plan = manager._decode_partition_plan
-            decode = np.flatnonzero((q > 0) & ~prefill)
-            work, rr = [0] * world, [0] * world
-            for ordinal, i in enumerate(decode):
-                cost = int(q[i]) * int(c[i]) + int(q[i]) * (int(q[i]) + 1) // 2
-                work[plan.owner_ranks[i]] += cost
-                rr[ordinal % world] += cost
-            self.assertLessEqual(max(work), max(rr))
-            manager._decode_owner_ranks = plan.owner_ranks
-            chunks = [list(manager._iter_rank_chunks(r, q, prefill)) for r in range(world)]
-            coverage = np.zeros(n, dtype=np.int64)
-            for rank_chunks in chunks:
-                for i, _, length in rank_chunks:
-                    coverage[i] += length
-            np.testing.assert_array_equal(coverage, q)
-            self.assertEqual(plan.per_rank_num_tokens, tuple(sum(k for _, _, k in cs) for cs in chunks))
-            self.assertEqual(
-                manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, prefill), max(plan.per_rank_num_tokens)
-            )
+            for proxy in ("linear", "dense"):
+                manager = make_manager(world, tokens=1024, proxy=proxy)
+                batch = prepare(manager, c, q, prefill)
+                plan = manager._decode_partition_plan
+                decode = np.flatnonzero((q > 0) & ~prefill)
+                work, rr = [0] * world, [0] * world
+                for ordinal, i in enumerate(decode):
+                    cost = int(c[i]) if proxy == "linear" else int(q[i]) * int(c[i]) + int(q[i]) * (int(q[i]) + 1) // 2
+                    work[plan.owner_ranks[i]] += cost
+                    rr[ordinal % world] += cost
+                self.assertLessEqual(max(work), max(rr))
+                manager._decode_owner_ranks = plan.owner_ranks
+                chunks = [list(manager._iter_rank_chunks(r, q, prefill)) for r in range(world)]
+                coverage = np.zeros(n, dtype=np.int64)
+                for rank_chunks in chunks:
+                    for i, _, length in rank_chunks:
+                        coverage[i] += length
+                np.testing.assert_array_equal(coverage, q)
+                self.assertEqual(plan.per_rank_num_tokens, tuple(sum(k for _, _, k in cs) for cs in chunks))
+                self.assertEqual(
+                    manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, prefill),
+                    max(plan.per_rank_num_tokens),
+                )
 
     def test_partition_checks_structure_but_allows_corrected_execution_lengths(self):
         manager = make_manager()
@@ -328,26 +357,26 @@ class TestBalanceRunner(TestCase):
 
     def test_dispatch_uses_both_plan_dimensions_and_preserves_dp_kwargs(self):
         manager = make_manager()
-        prepare(manager, [10000, 1, 1, 1])
+        prepare(manager, [10000, 8000, 3000, 1000])
         graph = SimpleNamespace(model_runner=SimpleNamespace(pcp_manager=manager), vllm_config=manager.vllm_config)
-        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 4, 4, 1)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1)
         sync = object()
         with patch.object(dispatch_module, "_dispatch_cg_and_sync_dp", return_value=(desc, sync)) as dispatch:
-            result = dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 3, 1, 2, 0, allow_skip_drafts=True)
+            result = dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 2, 1, 2, 0, allow_skip_drafts=True)
         self.assertEqual(result, (desc, sync))
-        self.assertEqual(dispatch.call_args.args[1:], (3, 3, 1, 2, 0))
+        self.assertEqual(dispatch.call_args.args[1:], (2, 2, 1, 2, 0))
         self.assertEqual(dispatch.call_args.kwargs, {"allow_skip_drafts": True})
 
     def test_dispatch_validates_the_final_dp_bucket(self):
         manager = make_manager()
-        prepare(manager, [10000, 1, 1, 1])
+        prepare(manager, [10000, 8000, 3000, 1000])
         graph = SimpleNamespace(model_runner=SimpleNamespace(pcp_manager=manager))
-        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1, 1)
         with (
             patch.object(dispatch_module, "_dispatch_cg_and_sync_dp", return_value=(desc, object())),
             self.assertRaisesRegex(RuntimeError, "token capacity"),
         ):
-            dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 3, 1, 2, 0)
+            dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 2, 1, 2, 0)
 
     def test_unplanned_dispatch_keeps_existing_uniform_and_profile_behavior(self):
         for graph, rows, tokens, q, expected_rows in (
@@ -364,15 +393,19 @@ class TestBalanceConfig(TestCase):
         cfg = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
         self.assertEqual(cfg.pcp_decode_balance_policy, "round_robin")
         self.assertEqual(cfg.pcp_decode_balance_token_factor, 1.5)
-        for value in (1, 1.5, 2.0):
+        self.assertEqual(cfg.pcp_decode_balance_proxy, "linear")
+        self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.10)
+        for proxy, tau in (("dense", 0.0), ("linear", 0.5)):
             cfg = AscendConfig(
                 sparse_kv_offload_config=SimpleNamespace(enabled=False),
                 pcp_decode_balance_policy="load_balance",
-                pcp_decode_balance_token_factor=value,
+                pcp_decode_balance_proxy=proxy,
+                pcp_decode_balance_flatten_guard_tau=tau,
             )
-            self.assertEqual(cfg.pcp_decode_balance_token_factor, value)
+            self.assertEqual(cfg.pcp_decode_balance_proxy, proxy)
+            self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, tau)
 
-    def test_invalid_policy_and_factor(self):
+    def test_invalid_policy_factor_proxy_and_tau(self):
         for value in ("context", "balanced", None):
             with self.assertRaisesRegex(ValueError, "pcp_decode_balance_policy"):
                 AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_policy=value)
@@ -380,4 +413,12 @@ class TestBalanceConfig(TestCase):
             with self.assertRaisesRegex(ValueError, "pcp_decode_balance_token_factor"):
                 AscendConfig(
                     sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_token_factor=value
+                )
+        with self.assertRaisesRegex(ValueError, "pcp_decode_balance_proxy"):
+            AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_proxy="sqrt")
+        for value in (-0.1, float("nan"), float("inf"), True, "0.1"):
+            with self.assertRaisesRegex(ValueError, "pcp_decode_balance_flatten_guard_tau"):
+                AscendConfig(
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                    pcp_decode_balance_flatten_guard_tau=value,
                 )
