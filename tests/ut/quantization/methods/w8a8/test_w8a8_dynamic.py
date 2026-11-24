@@ -55,14 +55,33 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
 
     def test_process_weights_after_loading(self):
         layer = MagicMock()
+        layer._fused_preprocess_managed = False
         layer.weight.data = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
         layer.weight_scale.data = torch.randn(256, 1, dtype=torch.bfloat16)
         layer.weight_offset.data = torch.randn(256, 1, dtype=torch.bfloat16)
-        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+        with patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz",
+            side_effect=lambda x: x,
+        ) as mock_trans_nz:
             self.method.process_weights_after_loading(layer)
+        mock_trans_nz.assert_called_once()
         self.assertEqual(layer.weight_scale_fp32.dtype, torch.float32)
         self.assertEqual(layer.weight_scale.data.shape, (256,))
         self.assertEqual(layer.weight_offset.data.shape, (256,))
+        self.assertEqual(layer.weight.data.shape, (256, 128))
+
+    def test_process_weights_keeps_fused_preprocess_weights_nd(self):
+        layer = MagicMock()
+        layer._fused_preprocess_managed = True
+        layer.weight.data = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
+        layer.weight_scale.data = torch.randn(256, 1, dtype=torch.bfloat16)
+        layer.weight_offset.data = torch.randn(256, 1, dtype=torch.bfloat16)
+        with patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz",
+            side_effect=lambda x: x,
+        ) as mock_trans_nz:
+            self.method.process_weights_after_loading(layer)
+        mock_trans_nz.assert_not_called()
         self.assertEqual(layer.weight.data.shape, (256, 128))
 
 
