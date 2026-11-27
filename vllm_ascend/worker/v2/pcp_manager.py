@@ -542,7 +542,7 @@ class AscendPCPManager(PCPManager):
         for req_idx in decode_indices.tolist():
             attention_work[req_idx] = int(computed[req_idx])
             owner = int(round_robin[req_idx])
-            baseline_attention_work[owner] += work
+            baseline_attention_work[owner] += attention_work[req_idx]
 
         rank_query_tokens = [0] * self.pcp_world_size
         rank_decode_reqs = [0] * self.pcp_world_size
