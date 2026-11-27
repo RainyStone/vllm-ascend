@@ -515,14 +515,6 @@ class AscendPCPManager(PCPManager):
         round_robin[decode_indices] = np.arange(len(decode_indices)) % self.pcp_world_size
         if len(decode_indices) <= 1 or self.pcp_world_size == 1:
             return round_robin
-        if (
-            self.vllm_config.parallel_config.pipeline_parallel_size > 1
-            and self.vllm_config.speculative_config is not None
-        ):
-            # Keep the existing conservative PP/speculation scope until the
-            # target/draft and cross-stage restoration paths have been validated
-            # with nonuniform ownership on all supported models.
-            return round_robin
 
         # Prefill only reserves dispatch space. Tail chunks may have different
         # token counts even though PCP balances the overall prefill work.
@@ -769,6 +761,22 @@ class AscendPCPManager(PCPManager):
             )
         plan = self._decode_partition_plan
         try:
+            if plan is None and (
+                self.decode_balance_enabled
+                and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                and self.vllm_config.speculative_config is not None
+                and bool(np.any((input_batch.num_scheduled_tokens > 0) & ~input_batch.is_prefilling_np))
+            ):
+                # Each PP stage derives its plan independently from shared
+                # scheduler counts, so row alignment across stages only holds
+                # when every stage applies the same deterministic layout. A
+                # stage that lost its plan here would silently dispatch its
+                # decode rows round-robin while other stages still gather by
+                # the planned owners — cross-stage tensors would restore in
+                # the wrong order. Refuse that failure mode loudly instead.
+                raise RuntimeError(
+                    "PCP decode plan lost under PP+speculation; refusing silent round-robin fallback."
+                )
             if plan is not None:
                 if not (
                     plan.req_ids == tuple(input_batch.req_ids)

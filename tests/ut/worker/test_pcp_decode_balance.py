@@ -197,18 +197,70 @@ class TestDecodeBalance(TestCase):
         with self.assertRaisesRegex(RuntimeError, "global request capacity"):
             manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
 
-    def test_disabled_and_pp_speculation_keep_original_policy(self):
+    def test_disabled_p1_and_dcp_keep_original_policy(self):
         for policy, world, dcp in (("round_robin", 2, 1), ("load_balance", 1, 1), ("load_balance", 2, 2)):
             manager = make_manager(world)
             manager.decode_balance_policy = policy
             manager.vllm_config.parallel_config.decode_context_parallel_size = dcp
             prepare(manager, [1000, 1, 1000, 1])
             self.assertIsNone(manager._decode_partition_plan)
+
+    def test_pp2_speculation_applies_load_balance(self):
+        # The PP+speculation gate is removed: ownership only depends on the
+        # scheduled counts, never on PP or speculation. MTP-like verify rows
+        # (q = 1 + k > 1) place exactly like plain decodes.
         manager = make_manager()
         manager.vllm_config.parallel_config.pipeline_parallel_size = 2
         manager.vllm_config.speculative_config = object()
-        prepare(manager, [1000, 1, 1000, 1])
-        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0, 1])
+        batch = prepare(manager, [1000, 1, 1000, 1], [4, 1, 4, 1])
+        plan = manager._decode_partition_plan
+        self.assertIsNotNone(plan)
+        # Rows lead the rank key: after the two long requests spread (one per
+        # rank), the two short ones keep row counts tied and take rank order.
+        np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
+        work = [0, 0]
+        for c, owner in zip(plan.cost_context_lens, plan.owner_ranks):
+            work[owner] += int(c)
+        self.assertEqual(work, [1001, 1001])
+        # Verify rows (q = 1 + k) also pass dispatch validation as a decode
+        # batch: five tokens land on each rank.
+        manager._decode_owner_ranks = plan.owner_ranks
+        manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 10, None))
+
+    def test_partition_fail_loud_when_plan_lost_under_pp_speculation(self):
+        # A stage that lost its plan would silently dispatch its decode rows
+        # round-robin while other stages still gather by the planned owners.
+        manager = make_manager()
+        manager.vllm_config.parallel_config.pipeline_parallel_size = 2
+        manager.vllm_config.speculative_config = object()
+        batch = prepare(manager, [1000, 1, 1000, 1])
+        manager.clear_decode_partition_plan()
+        with (
+            patch.object(PCPManager, "partition_batch", side_effect=AssertionError("parent must not run")),
+            patch.object(pcp_module, "AscendInputBatch", SimpleNamespace),
+            self.assertRaisesRegex(RuntimeError, "plan lost under PP\\+speculation"),
+        ):
+            manager.partition_batch(batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2))
+        self.assertIsNone(manager._decode_partition_plan)
+        self.assertIsNone(manager._decode_owner_ranks)
+
+    def test_partition_plan_loss_is_tolerated_without_pp_or_speculation(self):
+        # Outside the dangerous PP+speculation combination the historical
+        # silent round-robin fallback stays available (DP-only replicas, or a
+        # single-PP deployment where every stage sees the whole batch).
+        for pp, spec in ((1, object()), (2, None)):
+            manager = make_manager()
+            manager.vllm_config.parallel_config.pipeline_parallel_size = pp
+            manager.vllm_config.speculative_config = spec
+            batch = prepare(manager, [1000, 1, 1000, 1])
+            manager.clear_decode_partition_plan()
+            with (
+                patch.object(PCPManager, "partition_batch", return_value=SimpleNamespace()),
+                patch.object(pcp_module, "AscendInputBatch", SimpleNamespace),
+                patch.object(manager, "_finalize_partition", return_value=SimpleNamespace()),
+            ):
+                manager.partition_batch(batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2))
+            self.assertIsNone(manager._decode_partition_plan)
 
     def test_dense_proxy_uses_q_and_large_integer_contexts(self):
         manager = make_manager(factor=2, proxy="dense")
