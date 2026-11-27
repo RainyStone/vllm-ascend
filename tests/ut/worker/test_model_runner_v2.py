@@ -50,7 +50,6 @@ def _make_runner(*args, **kwargs):
     runner.ascend_config = SimpleNamespace(
         pcp_decode_balance_policy="round_robin",
         pcp_decode_balance_token_factor=1.5,
-        pcp_decode_balance_proxy="linear",
         pcp_decode_balance_flatten_guard_tau=0.10,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1646,7 +1645,6 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.pcp_manager.max_num_local_reqs = 16
     runner.ascend_config.pcp_decode_balance_policy = "load_balance"
     runner.ascend_config.pcp_decode_balance_token_factor = 2.0
-    runner.ascend_config.pcp_decode_balance_proxy = "linear"
     runner.ascend_config.pcp_decode_balance_flatten_guard_tau = 0.10
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()

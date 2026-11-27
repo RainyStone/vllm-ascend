@@ -143,7 +143,6 @@ class AscendPCPManager(PCPManager):
     vllm_config: VllmConfig
     decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
     decode_balance_token_factor: float = 1.5
-    decode_balance_proxy: Literal["linear", "dense"] = "linear"
     # load_balance keeps a layout only when it truly flattens the fleet: the
     # worst per-rank scan may exceed the fleet mean by at most this fraction.
     # Measured runs flip sign on this: hot_quarter_245k lands at ratio ~1.02
@@ -535,19 +534,13 @@ class AscendPCPManager(PCPManager):
             return round_robin
         attention_work: dict[int, int] = {}
         baseline_attention_work = [0] * self.pcp_world_size
-        # Proxy per decode query: the linear proxy sums visible KV positions
-        # (the indexer scans all c positions); the dense proxy keeps the
-        # legacy q*c + q*(q+1)/2 estimate. Python integers avoid overflow for
-        # long contexts and large chunks.
-        dense = self.decode_balance_proxy == "dense"
+        # Proxy per decode query: the indexer scans all c visible KV positions,
+        # so the cost of a request is its context length regardless of the
+        # scheduled query tokens (uniform speculation scales every request
+        # alike and cancels in the guard ratio). Python integers avoid
+        # overflow for long contexts and large chunks.
         for req_idx in decode_indices.tolist():
-            query_len = int(counts[req_idx])
-            context = int(computed[req_idx])
-            if dense:
-                work = query_len * context + query_len * (query_len + 1) // 2
-            else:
-                work = context
-            attention_work[req_idx] = work
+            attention_work[req_idx] = int(computed[req_idx])
             owner = int(round_robin[req_idx])
             baseline_attention_work[owner] += work
 
