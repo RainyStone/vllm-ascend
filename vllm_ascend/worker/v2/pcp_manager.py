@@ -534,13 +534,16 @@ class AscendPCPManager(PCPManager):
             return round_robin
         attention_work: dict[int, int] = {}
         baseline_attention_work = [0] * self.pcp_world_size
-        # Proxy per decode query: the indexer scans all c visible KV positions,
-        # so the cost of a request is its context length regardless of the
-        # scheduled query tokens (uniform speculation scales every request
-        # alike and cancels in the guard ratio). Python integers avoid
-        # overflow for long contexts and large chunks.
+        # Proxy per decode request: each of its q scheduled queries scans all c
+        # visible KV positions, so attention work scales with q*c. With uniform
+        # q (plain decode q=1 or GLM MTP verify q=k+1) the shared factor cancels
+        # in both the greedy order and the guard ratio, reproducing the pure
+        # c-scan layout; with mixed q (draft trimming, finishing requests) it
+        # keeps the guard honest instead of reading a proxy-flattened layout as
+        # balanced. Python integers avoid overflow for long contexts and large
+        # chunks.
         for req_idx in decode_indices.tolist():
-            attention_work[req_idx] = int(computed[req_idx])
+            attention_work[req_idx] = int(counts[req_idx]) * int(computed[req_idx])
             owner = int(round_robin[req_idx])
             baseline_attention_work[owner] += attention_work[req_idx]
 
