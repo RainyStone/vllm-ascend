@@ -19,6 +19,25 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
+class _MockParallelConfig(SimpleNamespace):
+    """Carries the pcp_shard_decode_requests property like ParallelConfig."""
+
+    @property
+    def pcp_shard_decode_requests(self) -> bool:
+        return self.prefill_context_parallel_size > 1 and self.decode_context_parallel_size == 1
+
+
+def make_gather_batch_state(n=4, *, has_prefill=False):
+    """A BatchReqState-shaped stub for prepare_pcp_batch_req_state."""
+    return SimpleNamespace(
+        has_prefill=has_prefill,
+        num_scheduled_tokens=np.ones(n, dtype=np.int32),
+        is_prefilling_np=np.zeros(n, dtype=np.bool_),
+        num_computed_prefill_tokens_np=np.array([0] * n, dtype=np.int64),
+        prefill_runs_as_decode_np=None,
+    )
+
+
 def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager.pcp_world_size = world
@@ -28,10 +47,11 @@ def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5):
     manager.decode_balance_policy = "load_balance"
     manager.decode_balance_token_factor = factor
     manager.decode_balance_flatten_guard_tau = 0.10
+    parallel_config = _MockParallelConfig(
+        pipeline_parallel_size=1, prefill_context_parallel_size=world, decode_context_parallel_size=1
+    )
     manager.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1, prefill_context_parallel_size=world, decode_context_parallel_size=1
-        ),
+        parallel_config=parallel_config,
         speculative_config=None,
         model_config=None,
     )
@@ -394,7 +414,11 @@ class TestBalanceRunner(TestCase):
                     scheduled_spec_decode_tokens={"b": [1]} if speculative else {},
                 )
                 with (
-                    patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(object(), None)),
+                    patch.object(
+                        GPUModelRunner,
+                        "gather_batch_req_state",
+                        return_value=(make_gather_batch_state(4, has_prefill=True), None),
+                    ),
                     patch.object(runner_module, "prepare_flashmla_batch_req_state", return_value=(batch, 1)),
                 ):
                     self.assertEqual(runner.gather_batch_req_state(scheduler, False), (batch, 1))
@@ -416,7 +440,11 @@ class TestBalanceRunner(TestCase):
             runner.pcp_manager = manager
             runner._target_uses_flashmla = False
             runner.adaptive_verification = object() if adaptive else None
-            with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(object(), None)):
+            with patch.object(
+                GPUModelRunner,
+                "gather_batch_req_state",
+                return_value=(make_gather_batch_state(4, has_prefill=True), None),
+            ):
                 runner.gather_batch_req_state(SimpleNamespace(scheduled_spec_decode_tokens={"a": [1]}), dummy)
             self.assertIsNone(manager._decode_partition_plan)
 
