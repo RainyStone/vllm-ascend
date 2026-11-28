@@ -386,16 +386,22 @@ class AscendPCPManager(PCPManager):
         self._validate_decode_plan_capacity()
 
     def get_num_tokens_for_dispatch(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> int:
+        """Size dispatch from the same phase classification as partitioning.
+
+        First honor the decode-balance plan (its token maximum sizes the graph);
+        fall back to the shared short-prefill-aware classification.
+        """
         plan = self._decode_partition_plan
-        if plan is None:
-            return super().get_num_tokens_for_dispatch(num_scheduled_tokens, is_prefilling)
-        if not (
-            np.array_equal(plan.num_scheduled_tokens, num_scheduled_tokens)
-            and np.array_equal(plan.is_prefilling_np, is_prefilling)
-        ):
-            self.clear_decode_partition_plan()
-            raise RuntimeError("PCP dispatch metadata changed after decode planning.")
-        return plan.max_num_tokens
+        if plan is not None:
+            if not (
+                np.array_equal(plan.num_scheduled_tokens, num_scheduled_tokens)
+                and np.array_equal(plan.is_prefilling_np, is_prefilling)
+            ):
+                self.clear_decode_partition_plan()
+                raise RuntimeError("PCP dispatch metadata changed after decode planning.")
+            return plan.max_num_tokens
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     def get_num_reqs_for_dispatch(self, num_tokens: int, uniform_token_count: int | None) -> int:
         """Return the same plan's local row maximum for graph/DP dispatch."""
@@ -653,15 +659,6 @@ class AscendPCPManager(PCPManager):
     def is_decode_sharded(self) -> bool:
         """Use the shared policy after the runner injects vllm_config."""
         return self.vllm_config.parallel_config.pcp_shard_decode_requests
-
-    def get_num_tokens_for_dispatch(
-        self,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-    ) -> int:
-        """Size dispatch from the same phase classification as partitioning."""
-        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
-        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @property
     def global_batch(self) -> AscendInputBatch:

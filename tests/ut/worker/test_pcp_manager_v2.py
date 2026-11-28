@@ -807,15 +807,20 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     for rank in range(2):
         manager = AscendPCPManager(2, rank, torch.device("cpu"), max_num_reqs=4, max_num_tokens=4 * query_len)
         manager.vllm_config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
+        # bind_config normally derives this; this test bypasses bind_config.
+        manager.shard_decode_requests = True
         manager.global_input_buffers = buffers
         manager.decode_balance_policy = "load_balance"
         manager.prepare_decode_partition(
             batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, scheduler_context
         )
         plan = manager._decode_partition_plan
-        np.testing.assert_array_equal(plan.owner_ranks, [0, 1, 1, 1])
-        assert plan.per_rank_num_local_rows == (1, 3)
-        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 3 * query_len
+        # The flatten guard rejects the 10000-vs-10 context spread (max scan
+        # stays far above the fleet mean), so the layout falls back to
+        # round-robin instead of forcing a straggle-free-looking split.
+        np.testing.assert_array_equal(plan.owner_ranks, [0, 1, 0, 1])
+        assert plan.per_rank_num_local_rows == (2, 2)
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 2 * query_len
         with (
             patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
             patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
@@ -824,7 +829,11 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
         expected = np.flatnonzero(plan.owner_ranks == rank)
         assert local.req_ids == [batch.req_ids[i] for i in expected]
         assert local.num_tokens == len(expected) * query_len
-        assert local.num_tokens_after_padding == padded_rows * query_len
+        # With the round-robin fallback, both ranks keep 2 rows; only FULL graphs
+        # pad up to the requested row count.
+        assert local.num_tokens_after_padding == (
+            padded_rows * query_len if graph_mode == CUDAGraphMode.FULL else len(expected) * query_len
+        )
         assert local.num_reqs_after_padding == (padded_rows if graph_mode == CUDAGraphMode.FULL else len(expected))
         np.testing.assert_array_equal(local.seq_lens_np[: len(expected)], seq_lens[expected])
         assert torch.equal(local.seq_lens[: len(expected)], torch.from_numpy(seq_lens[expected]))
