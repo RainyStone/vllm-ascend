@@ -88,15 +88,53 @@ class TestDecodeBalance(TestCase):
         self.assertFalse(np.array_equal(manager._decode_partition_plan.owner_ranks, rr_owners))
 
     def test_linear_proxy_ignores_query_lengths_in_placement(self):
-        # The cost of a request is its context alone: a huge query_len on a
-        # tiny context must not drive placement, and the plan still records
-        # the real scheduled tokens.
+        # The cost of a request is its context alone under uniform q: a huge
+        # query_len on a tiny context must not drive placement, and the plan
+        # still records the real scheduled tokens.
         manager = make_manager(factor=2)
         prepare(manager, [2048, 2048, 1, 1], [1, 1, 64, 64])
         plan = manager._decode_partition_plan
         self.assertEqual(plan.per_rank_num_decode_reqs, (2, 2))
         self.assertEqual(plan.per_rank_num_tokens, (65, 65))
         np.testing.assert_array_equal(plan.cost_context_lens, [2048, 2048, 1, 1])
+
+    def test_uniform_query_factor_reproduces_plain_context_layout(self):
+        # Multiplying every q by the same factor (the MTP verify step, q=k+1)
+        # rescales the proxy by a positive affine factor: the greedy order and
+        # the guard ratio are unchanged, so owners must match the q=1 layout.
+        contexts = [1000, 1, 1000, 1, 500, 500, 2, 3]
+        manager = make_manager()
+        prepare(manager, contexts, [1] * len(contexts))
+        plain = manager._decode_partition_plan.owner_ranks.copy()
+        manager = make_manager()
+        prepare(manager, contexts, [4] * len(contexts))
+        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, plain)
+
+    def test_mixed_query_lengths_drive_placement_by_true_work(self):
+        # With mixed q the true per-request cost is q*c. Round-robin pairs
+        # (req0, req2)/(req1, req3) here give true work 2250 vs 6000—the big
+        # q=8 sits on the small context, so only the q-weighted proxy sees
+        # the imbalance. The c-only proxy reads this batch as nearly flat and
+        # keeps the greedy spread, which the old guard would have accepted.
+        manager = make_manager()
+        # req0: q=1, c=250 -> work 250; req1: q=4, c=500 -> work 2000;
+        # req2: q=8, c=250 -> work 2000; req3: q=8, c=500 -> work 4000.
+        # RR owners (0,1,0,1): true work 2250 vs 6000 — badly imbalanced.
+        prepare(manager, [250, 500, 250, 500], [1, 4, 8, 8])
+        plan = manager._decode_partition_plan
+        work = [0, 0]
+        for c, q, owner in zip(plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks):
+            work[owner] += int(c) * int(q)
+        # The greedy flattens the true work: req3 (4000) to rank0, req1/req2
+        # (2000 each) split across ranks; rank0 also takes req0 to even rows.
+        self.assertEqual(sorted(work), [4000, 4250])
+        rr_work = [
+            1 * 250 + 8 * 250,  # rr owners 0,2
+            4 * 500 + 8 * 500,  # rr owners 1,3
+        ]
+        self.assertLess(max(work), rr_work[1])
+        # The kept layout is near-flat: max within the guard fraction of mean.
+        self.assertLessEqual(max(work), 1.1 * sum(work) / 2)
 
     def test_average_token_budget_allows_more_requests(self):
         manager = make_manager(factor=1.5)
@@ -218,9 +256,9 @@ class TestDecodeBalance(TestCase):
         # rank), the two short ones keep row counts tied and take rank order.
         np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
         work = [0, 0]
-        for c, owner in zip(plan.cost_context_lens, plan.owner_ranks):
-            work[owner] += int(c)
-        self.assertEqual(work, [1001, 1001])
+        for c, q, owner in zip(plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks):
+            work[owner] += int(c) * int(q)
+        self.assertEqual(work, [4001, 4001])
         # Verify rows (q = 1 + k) also pass dispatch validation as a decode
         # batch: five tokens land on each rank.
         manager._decode_owner_ranks = plan.owner_ranks
@@ -275,7 +313,7 @@ class TestDecodeBalance(TestCase):
             decode = np.flatnonzero((q > 0) & ~prefill)
             work, rr = [0] * world, [0] * world
             for ordinal, i in enumerate(decode):
-                cost = int(c[i])
+                cost = int(c[i]) * int(q[i])
                 work[plan.owner_ranks[i]] += cost
                 rr[ordinal % world] += cost
             self.assertLessEqual(max(work), max(rr))
