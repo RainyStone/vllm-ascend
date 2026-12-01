@@ -1,0 +1,24 @@
+Subject: [PATCH] shmem: keep the internal device getter local to libshmem
+
+SHMEM and memfabric export the same legacy HybmGetInitDeviceId() symbol.
+ELF interposition can make SHMEM read memfabric's uninitialized device
+state. Hide SHMEM's internal declaration so calls bind to its own DSO;
+leave memfabric and SHMEM's public API unchanged.
+
+Applies to official SHMEM v1.8.0 (ed07fa687d1ca30e636b5a86e1e6ceba82d88535).
+Maintained by ascend-moonep; no upstream submodule commit is required.
+
+diff --git a/src/host/entity/mem_entity_inter.h b/src/host/entity/mem_entity_inter.h
+index c1051f9..3237142 100644
+--- a/src/host/entity/mem_entity_inter.h
++++ b/src/host/entity/mem_entity_inter.h
+@@ -15,6 +15,8 @@
+
+ #include "mem_entity_def.h"
+
+-int32_t HybmGetInitDeviceId();
++// This getter owns SHMEM-local state. memfabric exports the same legacy name;
++// keep internal calls bound to this DSO in either library load order.
++__attribute__((visibility("hidden"))) int32_t HybmGetInitDeviceId();
+
+ bool HybmHasInited();

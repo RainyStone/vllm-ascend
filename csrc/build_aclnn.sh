@@ -17,8 +17,8 @@ setup_catlass_dependency() {
     catlass_commit=$(git config -f "${ROOT_DIR}/.gitmodules" --get submodule.csrc/third_party/catlass.commit)
     if [[ ! -d "${catlass_path}" ]]; then
         echo "dependency catlass is missing, try to fetch it..."
-        git submodule sync
-        if ! git submodule update --init --recursive; then
+        git -C "${ROOT_DIR}" submodule sync -- csrc/third_party/catlass
+        if ! git -C "${ROOT_DIR}" submodule update --init -- csrc/third_party/catlass; then
             log "fetch failed"
             exit 1
         fi
@@ -220,6 +220,22 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "k2q_csr"
         "qsa_union_inputs"
         "hisparse_resolve_residency"
+        "moonep_combine_publish"
+        "moonep_prefetch"
+        "moonep_wire_pack"
+        "moonep_wire_unpack"
+        "moonep_home_gmm_bf16"
+        "moonep_home_gmm_mxfp4"
+        "moonep_planning"
+        "moonep_dispatch"
+        "moonep_dispatch_mxfp8"
+        "moonep_combine"
+        "moonep_combine_weighted"
+        "moonep_dispatch_udma"
+        "moonep_dispatch_udma_profile"
+        "moonep_dispatch_mxfp8_udma"
+        "moonep_combine_udma"
+        "moonep_combine_udma_weighted"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -248,6 +264,10 @@ log_selected_ops
   set -euo pipefail
 
   : "${ROOT_DIR:?ROOT_DIR is not set}"
+
+  if [[ "$SOC_ARG" == ascend950 || "$SOC_ARG" == ascend910* ]]; then
+    bash "${ROOT_DIR}/csrc/moonep/build_shmem.sh" "$SOC_ARG"
+  fi
 
   log "subshell cwd before cd=$(pwd)"
   cd "${ROOT_DIR}/csrc"

@@ -677,6 +677,30 @@ function(add_bin_compile_target)
                 list(APPEND _CACHE_SHARED_COMPILER_INPUTS ${VLLM_ASCEND_CANN_COMPAT_HEADER})
             endif()
 
+            if (op_file MATCHES "^moonep_")
+                # MoonEP compile options reference shared headers outside the
+                # per-operator source directory.
+                foreach(_moon_header_dir
+                        moonep/include
+                        moonep/kernels
+                        moe/moonep_dispatch/op_kernel
+                        moe/moonep_dispatch_udma/op_kernel
+                        moe/moonep_combine/op_kernel
+                        moe/moonep_combine_udma/op_kernel
+                        moe/moonep_home_gmm_bf16/op_kernel
+                        moe/moonep_wire_pack/op_kernel
+                        third_party/shmem/install/shmem/include
+                        third_party/shmem/install/shmem/src)
+                    if (IS_DIRECTORY "${CMAKE_SOURCE_DIR}/${_moon_header_dir}")
+                        list(APPEND _CACHE_SHARED_COMPILER_INPUTS
+                             "${CMAKE_SOURCE_DIR}/${_moon_header_dir}")
+                    endif()
+                endforeach()
+                if (op_file STREQUAL "moonep_planning")
+                    list(APPEND _CACHE_SHARED_COMPILER_INPUTS "${CMAKE_SOURCE_DIR}/third_party/catlass/include")
+                endif()
+            endif()
+
             set(
                 _CACHE_PREPARED_INPUTS
                 ${_CACHE_OPERATOR_GENERATED_INPUTS}

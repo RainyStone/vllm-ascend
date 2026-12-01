@@ -45,9 +45,9 @@ from vllm_ascend.ops.fused_moe.moonep_mlp import apply_slot_mlp, home_gemm_apply
 from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
-    from ascend_moonep.planning import MoonEPCommPlan
+    from vllm_ascend.moonep.planning import MoonEPCommPlan
 
-# prefetch kernel 的 UB 约束（ascend-moonep/kernels/prefetch.cpp:100-105）：
+# Prefetch kernel 的 UB 约束。
 # ``elements_per_row`` 就是载体的 Hp，且要求 ub_bytes / sizeof(bfloat16) / Hp >= 1
 # （UB 内部暂存区 < 188 KiB），所以 Hp 最多 32768 个 2 字节元素 = 64 KiB 字节。
 _MAX_CARRIER_ROW_ELEMS = 32768
@@ -363,7 +363,7 @@ class _SharedSlots:
             if pool is not None and pool["cache_layers"] != cache_layers:
                 raise RuntimeError("MoonEP Slot cache pool layer count changed after allocation")
             if pool is None:
-                from ascend_moonep.buffer_c import create_vmm_physical
+                from vllm_ascend.moonep.buffer_c import create_vmm_physical
 
                 # 每个 payload 单独一块槽：四个 payload 的逐专家字节数互不相同。
                 slots = {}
@@ -403,7 +403,7 @@ class _LayerWeightState:
         cache_layer_index: int,
         cache_layer_count: int,
     ):
-        from ascend_moonep.buffer_c import (
+        from vllm_ascend.moonep.buffer_c import (
             attach_local_source_vas,
             create_full_projection_tensor,
             create_vmm_physical,
@@ -577,7 +577,7 @@ class _LayerWeightState:
     def home_gmm_runner(self):
         """Share the native entry points within this existing shape/device pool."""
         if self._home_gmm_runner is None:
-            from ascend_moonep.home_gmm import HomeGmmRange
+            from vllm_ascend.moonep.home_gmm import HomeGmmRange
 
             with _SharedSlots._lock:
                 runner = self._shared.get("home_gmm_range")
@@ -610,7 +610,7 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     Rebuild packed NZ tensors from their pre-transpose shape and format.
     For ND tensors, reuse the within-row strides and start at the alias base.
     """
-    from ascend_moonep.buffer_c import (
+    from vllm_ascend.moonep.buffer_c import (
         VmmProjection,
         acl_vmm_granularity,
         acl_vmm_map,
@@ -621,7 +621,7 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     )
 
     try:
-        from ascend_moonep.buffer_c import acl_vmm_access_device_id
+        from vllm_ascend.moonep.buffer_c import acl_vmm_access_device_id
     except ImportError:  # 上游 buffer_c（无重映射修复）：逻辑号即物理号
         acl_vmm_access_device_id = int
 

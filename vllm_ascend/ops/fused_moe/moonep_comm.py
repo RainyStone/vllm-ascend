@@ -58,8 +58,8 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import MoETokenDispatcher
 class MoonEPCombineMetadata:
     """Plan, weights, and row counts shared by one dispatch, MLP, and combine."""
 
-    plan: object  # ascend_moonep MoonEPCommPlan
-    buffer: object  # ascend_moonep Buffer used for this call
+    plan: object  # MoonEPCommPlan
+    buffer: object  # MoonEP Buffer used for this call
     num_tokens: int  # actual (pre-pad) token count of this MoE call
     hidden_shape: torch.Size  # original hidden_states shape (for restore)
     group_list: torch.Tensor  # Home and Slot row counts for fused publication
@@ -271,7 +271,7 @@ def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: 
         bootstrap,
     )
     if bootstrap == "ipport":
-        from ascend_moonep.buffer_c import symmetric_descriptors
+        from vllm_ascend.moonep.buffer_c import symmetric_descriptors
         from vllm.config import get_current_vllm_config
 
         port = envs.MOONEP_SHMEM_BOOTSTRAP_PORT
@@ -335,14 +335,13 @@ class _MoonEPRuntime:
             self._ready = True
 
     def _initialize_locked(self):
-        # Lazy imports: the ascend-moonep package must not be required on
-        # configurations where MoonEP is never selected.
-        from ascend_moonep import Buffer, ShmemRuntime
+        # Initialize the native MoonEP package only when the runtime is selected.
+        from vllm_ascend.moonep import Buffer, ShmemRuntime
 
         from vllm_ascend.ops.fused_moe.moonep_weight_manager import _build_slot_states, resolve_slot_count
 
         if ShmemRuntime.is_initialized():
-            raise RuntimeError("MoonEP: ascend_moonep ShmemRuntime already initialized outside the MoonEP runtime.")
+            raise RuntimeError("MoonEP: ShmemRuntime already initialized outside the MoonEP runtime.")
         ep_group = get_ep_group()
         group = ep_group.device_group
         R = ep_group.world_size
@@ -612,7 +611,7 @@ def _moonep_dispatch_transport(quant, hidden_states) -> str:
     # These dependencies stay lazy: native Off and BF16-only models do not
     # need to load the SDK wire module or MXFP dtype compatibility helpers.
     FLOAT8_E8M0FNU_DTYPE = getattr(torch, "float8_e8m0fnu", None)
-    from ascend_moonep.mxfp8_transport import wire_geometry
+    from vllm_ascend.moonep.mxfp8_transport import wire_geometry
 
     if FLOAT8_E8M0FNU_DTYPE is None:
         raise NotImplementedError("MXFP8 dispatch requires E8M0 scale dtype support")

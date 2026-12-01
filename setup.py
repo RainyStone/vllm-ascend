@@ -22,6 +22,7 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 from sysconfig import get_paths
 
 from setuptools import Command, Extension, find_packages, setup
@@ -284,6 +285,7 @@ class cmake_build_ext(build_ext):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
         # add CMAKE_INSTALL_PATH
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
+        self.moonep_install_dir = Path(install_path) / "moonep"
 
         cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
 
@@ -379,11 +381,24 @@ class cmake_build_ext(build_ext):
 
             for root, _, files in os.walk(self.build_temp):
                 for file in files:
+                    if file.startswith("_C.cpython-") or file in ("_C.so", "libascend_moonep_kernels.so"):
+                        continue
                     if file.endswith(".so"):
                         src_path = os.path.join(root, file)
                         dst_path = os.path.join(self.build_lib, "vllm_ascend", file)
                         shutil.copy(src_path, dst_path)
                         print(f"Copy: {src_path} -> {dst_path}")
+
+        # Keep the extension and its private libraries in the Python
+        # subpackage. The native extension resolves its dependencies via $ORIGIN/lib.
+        moonep_dst = Path(self.build_lib) / "vllm_ascend" / "moonep"
+        if self.moonep_install_dir.is_dir() and self.moonep_install_dir.resolve() != moonep_dst.resolve():
+            import shutil
+
+            for native_lib in self.moonep_install_dir.rglob("*.so*"):
+                target = moonep_dst / native_lib.relative_to(self.moonep_install_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(native_lib, target)
 
         # copy back _cann_ops_custom directory
         src_cann_ops_custom = os.path.join(ROOT_DIR, "vllm_ascend", "_cann_ops_custom")
