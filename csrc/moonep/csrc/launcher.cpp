@@ -243,34 +243,31 @@ void LaunchMoonEPCombineWeightedKernel(
     torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
     torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
     const ascend_moonep::MoonEPCombineTilingData& tiling) {
-    auto buf_hidden_buf = ByteView(hidden_buf);
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_dst = ByteView(dst);
     auto buf_dup_groups = ByteView(dup_groups);
     auto buf_dup_loffs = ByteView(dup_loffs);
     auto buf_dup_counts = ByteView(dup_counts);
     auto buf_hidden_sk_out = ByteView(hidden_sk_out);
-    const std::array<int64_t, 9> config = {
+    const std::array<int64_t, 7> config = {
         tiling.rank, tiling.world_size, tiling.num_tokens, tiling.hidden,
-        tiling.num_topk, tiling.block_dim, tiling.with_weight, tiling.reserved,
-        tiling.num_valid_tokens
+        tiling.num_topk, tiling.num_valid_tokens, 0,
     };
     at::IntArrayRef launch_config(config);
+    const at::Tensor unused;
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
-        buf_hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, launch_config, buf_hidden_sk_out);
+        hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
+        buf_dup_counts, launch_config, buf_hidden_sk_out, unused, unused, unused, unused);
 }
 
 void LaunchMoonEPUdmaWeightedCombineKernel(
     torch::Tensor hidden_nvsh,
-    torch::Tensor route_weights_nvs,
     torch::Tensor sync_buffer,
     torch::Tensor dst,
     torch::Tensor dup_groups,
     torch::Tensor dup_loffs,
     torch::Tensor dup_counts,
     torch::Tensor output_sh,
-    torch::Tensor output_sk,
     void* bandwidth_scratch,
     const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     void* local_workspace,
@@ -284,25 +281,23 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
                 "bandwidth_scratch must not be null");
 
     auto buf_hidden_nvsh = ByteView(hidden_nvsh);
-    auto buf_route_weights_nvs = ByteView(route_weights_nvs);
     auto buf_dst = ByteView(dst);
     auto buf_dup_groups = ByteView(dup_groups);
     auto buf_dup_loffs = ByteView(dup_loffs);
     auto buf_dup_counts = ByteView(dup_counts);
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_output_sh = ByteView(output_sh);
-    auto buf_output_sk = ByteView(output_sk);
     auto buf_sync_buffer = ByteView(sync_buffer);
     auto buf_local_workspace = ByteView(local_workspace, local_workspace_bytes);
     auto buf_bandwidth_scratch = ByteView(bandwidth_scratch, ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes);
     auto buf_normalized_dst = ByteView(normalized_dst, normalized_dst_bytes);
-    const std::array<int64_t, 8> config = {
-        tiling.S, tiling.H, tiling.K, tiling.R,
-        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, static_cast<int64_t>(invocation_magic),
+    const std::array<int64_t, 7> config = {
+        tiling.rank, tiling.R, tiling.S, tiling.H, tiling.K,
+        tiling.num_valid_tokens, static_cast<int64_t>(invocation_magic),
     };
     at::IntArrayRef launch_config(config);
-    EXEC_NPU_CMD(aclnnMoonepCombineUdmaWeighted,
-        buf_hidden_nvsh, buf_route_weights_nvs, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, buf_source_topk_weights_sk, launch_config, buf_output_sh, buf_output_sk,
-        buf_sync_buffer, buf_local_workspace, buf_bandwidth_scratch, buf_normalized_dst);
+    EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
+        buf_hidden_nvsh, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
+        buf_dup_counts, launch_config, buf_output_sh, buf_sync_buffer,
+        buf_local_workspace, buf_bandwidth_scratch, buf_normalized_dst);
 }

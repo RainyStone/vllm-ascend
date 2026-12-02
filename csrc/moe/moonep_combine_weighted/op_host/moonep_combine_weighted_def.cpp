@@ -6,20 +6,22 @@ class MoonepCombineWeighted : public OpDef {
 public:
     explicit MoonepCombineWeighted(const char* name) : OpDef(name)
     {
+        const std::initializer_list<ge::DataType> bytes{ge::DT_UINT8, ge::DT_UINT8};
+        const std::initializer_list<ge::Format> nd{ge::FORMAT_ND, ge::FORMAT_ND};
+        // The BF16 descriptor selects MTE. UDMA uses the existing byte view of
+        // the same BF16 SHMEM storage. Neither descriptor copies the payload.
         this->Input("hidden_buf").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("source_topk_weights_sk").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dst").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_groups").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_loffs").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_counts").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Output("hidden_sk_out").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+            .DataType({ge::DT_BF16, ge::DT_UINT8}).Format(nd).UnknownShapeFormat(nd);
+        this->Input("source_topk_weights_sk").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dst").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_groups").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_loffs").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_counts").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("output_sh").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("sync_buffer").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("local_workspace").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("bandwidth_scratch").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("normalized_dst").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Attr("launch_config").AttrType(REQUIRED).ListInt();
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicRankSupportFlag(true).DynamicShapeSupportFlag(true);

@@ -162,8 +162,7 @@ void MoonEPUdmaCombineWeighted(
 
     void* normalized_dst = workspace_ptr + hidden_bytes;
     LaunchMoonEPUdmaWeightedCombineKernel(
-        hidden_nvsh, hidden_nvsh, sync_buffer, dst,
-        dup_groups, dup_loffs, dup_counts, output_sh, output_sh,
+        hidden_nvsh, sync_buffer, dst, dup_groups, dup_loffs, dup_counts, output_sh,
         bandwidth_scratch, tiling, local_workspace.data_ptr(), static_cast<int64_t>(bandwidth_offset),
         NextCombineSyncEpoch(), source_topk_weights_sk, normalized_dst, static_cast<int64_t>(routing_bytes));
 }

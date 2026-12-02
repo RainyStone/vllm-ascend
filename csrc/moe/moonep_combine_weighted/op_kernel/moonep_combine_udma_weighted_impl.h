@@ -2034,10 +2034,10 @@ void moonep_udma_combine_weighted_kernel_do(
         invocation_magic,
         source_topk_weights_sk, normalized_dst);
 }
-#endif
 
 extern "C" __attribute__((visibility("default")))
 int moonep_udma_weight_reuse_fix_abi() {
     return ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE |
         (ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE << 1);
 }
+#endif
