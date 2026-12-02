@@ -776,11 +776,15 @@ class Buffer:
     def dispatch_mxfp8(self, hidden_sh, route_weights_sk=None, topk_experts_sk=None,
                       tokens_per_expert=None, *, num_tokens=None, quantize=None,
                       wire_library=None, wire_storage=None):
-        """Quantize once and transport paired FP8/scale packets; BF16 combine unchanged."""
+        """Quantize once and transport paired FP8/scale packets with fused Dispatch."""
+        if wire_library is not None:
+            raise ValueError("Omit wire_library to use the installed fused MoonEP MXFP8 Dispatch")
+
         from .mxfp8_transport import Mxfp8Transport
+
         transport = getattr(self, "_mxfp8_transport", None)
         if transport is None:
-            transport = Mxfp8Transport(self, wire_library, wire_storage)
+            transport = Mxfp8Transport(self, wire_storage=wire_storage)
             self._mxfp8_transport = transport
         return transport.dispatch(hidden_sh, route_weights_sk, topk_experts_sk,
                                   tokens_per_expert, num_tokens=num_tokens, quantize=quantize)

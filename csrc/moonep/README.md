@@ -11,6 +11,9 @@ device entry point in `op_kernel/`. Kernels receive descriptors for the
 existing Buffer storage and use the current NPU stream. The Ascend910 native
 build uses the existing launcher and shared device implementation.
 
+MXFP8 always uses fused Dispatch, including packing and unpacking on device.
+Omit the legacy `wire_library` argument when calling `Buffer.dispatch_mxfp8()`.
+
 Both MXFP8 Dispatch variants accept source-side deduplication with
 `MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=1`. Start all expert-parallel ranks
 with the same setting. Dispatch expands duplicate packets before unpacking,

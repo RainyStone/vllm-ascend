@@ -182,27 +182,22 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup):
 
     launch_fused.assert_called_once()
     args = launch_fused.call_args.args
-    assert transport.wire is None
     assert (args[6] is not None) == use_udma
     assert torch.equal(args[5], prefix[-1:])
     assert args[-1] is plan
 
 
-def test_mxfp8_transport_constructs_independent_wire_when_fusion_is_unavailable(monkeypatch):
+def test_mxfp8_transport_requires_fused_dispatch(monkeypatch):
     from vllm_ascend.moonep import launchers
-    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport, Mxfp8Wire
+    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
 
-    storage = torch.empty(8, 1024, dtype=torch.bfloat16)
-    ctx = {
-        "H": 1024,
-        "S": 4,
-        "NvS": 8,
-        "_dispatch_use_udma": False,
-        "hidden_buf": storage,
-        "hidden_buf_local": storage,
-    }
-    buffer = SimpleNamespace(_require_ctx=lambda: ctx, _ensure_shmem_views=lambda: None)
     monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: False)
+    with pytest.raises(RuntimeError, match="fused Dispatch support"):
+        Mxfp8Transport(SimpleNamespace())
 
-    transport = Mxfp8Transport(buffer)
-    assert isinstance(transport.wire, Mxfp8Wire)
+
+def test_mxfp8_dispatch_rejects_legacy_wire_library():
+    from vllm_ascend.moonep import Buffer
+
+    with pytest.raises(ValueError, match="Omit wire_library"):
+        Buffer.dispatch_mxfp8(SimpleNamespace(), None, wire_library="old.so")
