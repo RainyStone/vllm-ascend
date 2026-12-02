@@ -208,8 +208,7 @@ void MoonEPMxfp8Dispatch(
     constexpr int64_t group_size = 32;
     constexpr int64_t hidden_alignment = 1024;
     constexpr int64_t max_hidden = 16384;
-    TORCH_CHECK(PlanningSkipsSourceDup(),
-                "Fused MXFP8 dispatch requires source deduplication disabled");
+    const bool use_source_dedup = !PlanningSkipsSourceDup();
     TORCH_CHECK(packed_input.has_value() == use_udma,
                 "Only UDMA MXFP8 dispatch requires packed input workspace");
     TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::ScalarType::Float8_e4m3fn,
@@ -254,7 +253,10 @@ void MoonEPMxfp8Dispatch(
     }
     LaunchMoonEPMxfp8DispatchKernel(
         input, input_scales, output, output_scales, row_bound, packed_input, args.route_weights,
-        dst, hidden_buf, args.route_weights_buf, sync_buffer, args.tiling,
+        dst, use_source_dedup ? dup_groups : at::Tensor{},
+        use_source_dedup ? dup_loffs : at::Tensor{},
+        use_source_dedup ? dup_counts : at::Tensor{},
+        hidden_buf, args.route_weights_buf, sync_buffer, args.tiling,
         use_udma ? NextDispatchMagic() : 0);
 }
 

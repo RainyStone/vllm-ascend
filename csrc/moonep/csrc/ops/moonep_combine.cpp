@@ -6,7 +6,6 @@
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/ops/tensor_checks.h"
 #include "csrc/launcher.h"
-#include "csrc/ops/planning.h"
 
 namespace {
 
@@ -149,8 +148,6 @@ void MoonEPCombineWeighted(
     torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
     int64_t S, int64_t num_valid_tokens, int64_t H, int64_t K,
     int64_t R, int64_t rank) {
-    TORCH_CHECK(PlanningSkipsSourceDup(),
-                "weighted combine requires MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=0 before planning");
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && K <= 16 && R > 0,
                 "weighted combine requires positive S/H/K/R and K<=16");
     TORCH_CHECK(rank >= 0 && rank < R, "invalid weighted combine rank");

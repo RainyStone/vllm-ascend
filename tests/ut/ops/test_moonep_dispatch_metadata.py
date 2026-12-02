@@ -137,3 +137,72 @@ def test_moonep_selects_same_capacity_across_ranks(
             buffer, capacity, _ = moonep_comm._select_buffer_for_step(*key, tokens)
         assert capacity == expected
         assert buffer is pool[expected]
+
+
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
+@pytest.mark.parametrize("skip_dedup", [False, True], ids=["dedup", "no-dedup"])
+def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup):
+    from vllm_ascend.moonep import launchers, planning
+    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
+
+    capacity, top_k, hidden = 4, 2, 1024
+    storage = torch.empty(capacity * top_k, hidden, dtype=torch.bfloat16)
+    ctx = {
+        "H": hidden,
+        "S": capacity,
+        "K": top_k,
+        "E": 4,
+        "NvS": capacity * top_k,
+        "planning_skips_source_dup": skip_dedup,
+        "_dispatch_use_udma": use_udma,
+        "hidden_buf": storage,
+        "hidden_buf_local": storage,
+        "rank": 0,
+    }
+    plan = object()
+    prefix = torch.tensor([0, 2, 4], dtype=torch.int32)
+    buffer = SimpleNamespace(
+        _require_ctx=lambda: ctx,
+        _ensure_shmem_views=lambda: None,
+        _reused_plan_outputs=lambda _: (plan, prefix),
+    )
+    monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: True)
+    monkeypatch.setattr(launchers, "_env_use_udma", lambda _: use_udma)
+    monkeypatch.setattr(planning, "run_dispatch_planning", Mock())
+    launch_fused = Mock()
+    monkeypatch.setattr(launchers, "launch_fused_mxfp8_dispatch", launch_fused)
+
+    transport = Mxfp8Transport(buffer)
+    hidden_states = torch.zeros(2, hidden, dtype=torch.bfloat16)
+    topk = torch.zeros(capacity, top_k, dtype=torch.int32)
+    expert_counts = torch.zeros(ctx["E"], dtype=torch.int32)
+    activation = torch.zeros(2, hidden, dtype=torch.float8_e4m3fn)
+    scales = torch.zeros(2, hidden // 64, 2, dtype=torch.uint8)
+    transport.dispatch(hidden_states, None, topk, expert_counts, quantize=lambda _: (activation, scales))
+
+    launch_fused.assert_called_once()
+    args = launch_fused.call_args.args
+    assert transport.wire is None
+    assert (args[6] is not None) == use_udma
+    assert torch.equal(args[5], prefix[-1:])
+    assert args[-1] is plan
+
+
+def test_mxfp8_transport_constructs_independent_wire_when_fusion_is_unavailable(monkeypatch):
+    from vllm_ascend.moonep import launchers
+    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport, Mxfp8Wire
+
+    storage = torch.empty(8, 1024, dtype=torch.bfloat16)
+    ctx = {
+        "H": 1024,
+        "S": 4,
+        "NvS": 8,
+        "_dispatch_use_udma": False,
+        "hidden_buf": storage,
+        "hidden_buf_local": storage,
+    }
+    buffer = SimpleNamespace(_require_ctx=lambda: ctx, _ensure_shmem_views=lambda: None)
+    monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: False)
+
+    transport = Mxfp8Transport(buffer)
+    assert isinstance(transport.wire, Mxfp8Wire)

@@ -6,7 +6,6 @@
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/ops/tensor_checks.h"
 #include "csrc/launcher.h"
-#include "csrc/ops/planning.h"
 
 namespace {
 
@@ -116,8 +115,6 @@ static void MoonEPUdmaCombineImpl(
     const bool apply_source_weights = source_topk_weights_sk.has_value();
     const bool with_weights = route_weights_nvs.has_value();
     if (apply_source_weights) {
-        TORCH_CHECK(PlanningSkipsSourceDup(),
-                    "UDMA weighted combine requires MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=0 before planning");
         TORCH_CHECK(num_valid_tokens > 0,
                     "UDMA weighted combine requires explicit real tokens in [1,S]");
         TORCH_CHECK(!with_weights && !output_sk.has_value(),
