@@ -187,48 +187,6 @@ def launch_fused_mxfp8_dispatch(
     )
 
 
-def launch_dispatch_profile_op(
-    hidden_sh: torch.Tensor,
-    route_weights: torch.Tensor | None,
-    dst: torch.Tensor,
-    dup_groups: torch.Tensor,
-    dup_loffs: torch.Tensor,
-    dup_counts: torch.Tensor,
-    hidden_buf: torch.Tensor,
-    route_weights_buf: torch.Tensor | None,
-    sync_buffer: torch.Tensor,
-    profile_cycles: torch.Tensor,
-    num_tokens: int,
-    num_valid_tokens: int,
-    hidden_size: int,
-    num_topk: int,
-    world_size: int,
-    rank: int,
-) -> None:
-    global _DISPATCH
-    if _DISPATCH is None:
-        _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
-    _DISPATCH.compute_profile(
-        hidden_sh,
-        route_weights,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_buf,
-        route_weights_buf,
-        sync_buffer,
-        profile_cycles,
-        num_tokens,
-        num_valid_tokens,
-        hidden_size,
-        num_topk,
-        world_size,
-        rank,
-        _env_use_udma('dispatch'),
-    )
-
-
 def launch_planning(ctx: dict, topk_flat, tokens_per_expert, cu_seqlens, plan) -> None:
     """Mirror ``moonep.launch_planning``; returns None (the tests assert this)."""
     ctx['kernels']['planning'].compute(
@@ -249,22 +207,6 @@ def launch_dispatch(
     """Mirror ``moonep.launch_dispatch``. ``pdl_trigger`` is CUDA-only and ignored."""
     ctx['kernels']['dispatch'].compute(
         ctx, hidden_sh, route_weights_sk, plan,
-        build_dedup_map=build_dedup_map, shmem_instance_id=0)
-    return None
-
-
-def launch_dispatch_profile(
-    ctx: dict,
-    hidden_sh,
-    route_weights_sk,
-    plan,
-    profile_cycles,
-    build_dedup_map: bool = True,
-    pdl_trigger: bool = False,
-) -> None:
-    """Mirror ``moonep.launch_dispatch_profile``. ``pdl_trigger`` is CUDA-only and ignored."""
-    ctx['kernels']['dispatch'].compute_profile(
-        ctx, hidden_sh, route_weights_sk, plan, profile_cycles,
         build_dedup_map=build_dedup_map, shmem_instance_id=0)
     return None
 

@@ -228,7 +228,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "moonep_dispatch_mxfp8"
         "moonep_combine_weighted"
         "moonep_dispatch_udma"
-        "moonep_dispatch_udma_profile"
         "moonep_dispatch_mxfp8_udma"
     )
 
