@@ -10,6 +10,11 @@ APIs from the `custom_transformer` CANN operator package. Each operator under
 device entry point in `op_kernel/`. Kernels receive descriptors for the
 existing Buffer storage and use the current NPU stream.
 
+The A5 package registers one ACLNN operator, MoonepDispatch, with four device
+binaries for BF16 and MXFP8 on MTE and UDMA. The host selects the variant
+using the activation dtype and the destination descriptor. MTE passes the
+INT32 routing table directly. UDMA uses a UINT8 view of the same storage.
+
 MXFP8 always uses fused Dispatch, including packing and unpacking on device.
 Omit the legacy `wire_library` argument when calling `Buffer.dispatch_mxfp8()`.
 

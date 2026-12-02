@@ -170,18 +170,11 @@ MoonEPDispatch(
 
     if (use_udma) {
         args.tiling.udma_dispatch_qp_count = CurrentUdmaQpLayout().dispatch_qp_count;
-        LaunchMoonEPDispatchUdmaKernel(
-            hidden_sh, args.route_weights, dst,
-            dup_groups, dup_loffs, dup_counts,
-            hidden_buf, args.route_weights_buf, sync_buffer,
-            args.tiling, NextDispatchMagic());
-    } else {
-        LaunchMoonEPDispatchKernel(
-            hidden_sh, args.route_weights, dst,
-            dup_groups, dup_loffs, dup_counts,
-            hidden_buf, args.route_weights_buf,
-            args.tiling);
     }
+    LaunchMoonEPDispatchKernel(
+        hidden_sh, {}, {}, args.route_weights, dst, dup_groups, dup_loffs, dup_counts,
+        {}, {}, {}, hidden_buf, args.route_weights_buf, sync_buffer,
+        args.tiling, use_udma, use_udma ? NextDispatchMagic() : 0);
 }
 
 void MoonEPMxfp8Dispatch(
@@ -251,13 +244,14 @@ void MoonEPMxfp8Dispatch(
         CheckSameDevice(sync_buffer, input, "sync_buffer");
         args.tiling.udma_dispatch_qp_count = CurrentUdmaQpLayout().dispatch_qp_count;
     }
-    LaunchMoonEPMxfp8DispatchKernel(
-        input, input_scales, output, output_scales, row_bound, packed_input, args.route_weights,
-        dst, use_source_dedup ? dup_groups : at::Tensor{},
+    LaunchMoonEPDispatchKernel(
+        input, input_scales, row_bound, args.route_weights, dst,
+        use_source_dedup ? dup_groups : at::Tensor{},
         use_source_dedup ? dup_loffs : at::Tensor{},
         use_source_dedup ? dup_counts : at::Tensor{},
+        output, output_scales, packed_input.value_or(at::Tensor{}),
         hidden_buf, args.route_weights_buf, sync_buffer, args.tiling,
-        use_udma ? NextDispatchMagic() : 0);
+        use_udma, use_udma ? NextDispatchMagic() : 0);
 }
 
 }  // namespace ascend_moonep::ops

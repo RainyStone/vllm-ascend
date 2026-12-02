@@ -687,7 +687,6 @@ function(add_bin_compile_target)
                         moonep/include
                         moonep/kernels
                         moe/moonep_dispatch/op_kernel
-                        moe/moonep_dispatch_udma/op_kernel
                         third_party/shmem/install/shmem/include
                         third_party/shmem/install/shmem/src)
                     if (IS_DIRECTORY "${CMAKE_SOURCE_DIR}/${_moon_header_dir}")

@@ -23,126 +23,46 @@ void SynchronizeCurrentNpuStream() {
 }
 
 void LaunchMoonEPDispatchKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling) {
-    auto buf_hidden_sh = ByteView(hidden_sh);
-    auto buf_route_weights = ByteView(route_weights);
-    auto buf_dst = ByteView(dst);
-    auto buf_dup_groups = ByteView(dup_groups);
-    auto buf_dup_loffs = ByteView(dup_loffs);
-    auto buf_dup_counts = ByteView(dup_counts);
-    auto buf_hidden_buf = ByteView(hidden_buf);
-    auto buf_route_weights_buf = ByteView(route_weights_buf);
-    const std::array<int64_t, 8> config = {
-        tiling.S, tiling.H, tiling.K, tiling.R,
-        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count
-    };
-    at::IntArrayRef launch_config(config);
-    EXEC_NPU_CMD(aclnnMoonepDispatch,
-        buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf);
-}
-
-void LaunchMoonEPDispatchUdmaKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    torch::Tensor sync_buffer,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling,
-    uint64_t magic) {
-    auto buf_hidden_sh = ByteView(hidden_sh);
-    auto buf_route_weights = ByteView(route_weights);
-    auto buf_dst = ByteView(dst);
-    auto buf_dup_groups = ByteView(dup_groups);
-    auto buf_dup_loffs = ByteView(dup_loffs);
-    auto buf_dup_counts = ByteView(dup_counts);
-    auto buf_hidden_buf = ByteView(hidden_buf);
-    auto buf_route_weights_buf = ByteView(route_weights_buf);
-    auto buf_sync_buffer = ByteView(sync_buffer);
-    const std::array<int64_t, 9> config = {
-        tiling.S, tiling.H, tiling.K, tiling.R,
-        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count,
-        static_cast<int64_t>(magic),
-    };
-    at::IntArrayRef launch_config(config);
-    EXEC_NPU_CMD(aclnnMoonepDispatchUdma,
-        buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf, buf_sync_buffer);
-}
-
-void LaunchMoonEPMxfp8DispatchKernel(
     const torch::Tensor& input,
     const torch::Tensor& input_scales,
-    const torch::Tensor& output,
-    const torch::Tensor& output_scales,
     const torch::Tensor& row_bound,
-    const c10::optional<torch::Tensor>& packed_input,
     const torch::Tensor& weights,
     const torch::Tensor& dst,
     const torch::Tensor& dup_groups,
     const torch::Tensor& dup_loffs,
     const torch::Tensor& dup_counts,
+    const torch::Tensor& output,
+    const torch::Tensor& output_scales,
+    const torch::Tensor& packed_input,
     const torch::Tensor& hidden_buf,
     const torch::Tensor& weights_buf,
     const torch::Tensor& sync_buffer,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    bool use_udma,
     uint64_t magic) {
-    const auto buf_dup_groups = ByteView(dup_groups);
-    const auto buf_dup_loffs = ByteView(dup_loffs);
-    const auto buf_dup_counts = ByteView(dup_counts);
-    if (!packed_input) {
-        auto buf_input = ByteView(input);
-        auto buf_input_scales = ByteView(input_scales);
-        auto buf_row_bound = ByteView(row_bound);
-        auto buf_weights = ByteView(weights);
-        auto buf_dst = ByteView(dst);
-        auto buf_output = ByteView(output);
-        auto buf_output_scales = ByteView(output_scales);
-        auto buf_hidden_buf = ByteView(hidden_buf);
-        auto buf_weights_buf = ByteView(weights_buf);
-        const std::array<int64_t, 8> config = {
-            tiling.S, tiling.H, tiling.K, tiling.R,
-            tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count
-        };
-        at::IntArrayRef launch_config(config);
-        EXEC_NPU_CMD(aclnnMoonepDispatchMxfp8,
-            buf_input, buf_input_scales, buf_row_bound, buf_weights, buf_dst,
-            buf_dup_groups, buf_dup_loffs, buf_dup_counts, launch_config, buf_output, buf_output_scales, buf_hidden_buf, buf_weights_buf);
-        return;
-    }
-    auto buf_input = ByteView(input);
-    auto buf_input_scales = ByteView(input_scales);
-    auto buf_row_bound = ByteView(row_bound);
-    auto buf_weights = ByteView(weights);
-    auto buf_dst = ByteView(dst);
-    auto buf_output = ByteView(output);
-    auto buf_output_scales = ByteView(output_scales);
-    auto buf_packed_input = ByteView(*packed_input);
-    auto buf_hidden_buf = ByteView(hidden_buf);
-    auto buf_weights_buf = ByteView(weights_buf);
-    auto buf_sync_buffer = ByteView(sync_buffer);
+    const auto input_scales_desc = ByteView(input_scales);
+    const auto row_bound_desc = ByteView(row_bound);
+    const auto weights_desc = ByteView(weights);
+    const auto dst_desc = use_udma ? ByteView(dst) : dst;
+    const auto dup_groups_desc = ByteView(dup_groups);
+    const auto dup_loffs_desc = ByteView(dup_loffs);
+    const auto dup_counts_desc = ByteView(dup_counts);
+    const auto output_desc = ByteView(output);
+    const auto output_scales_desc = ByteView(output_scales);
+    const auto packed_input_desc = ByteView(packed_input);
+    const auto hidden_buf_desc = ByteView(hidden_buf);
+    const auto weights_buf_desc = ByteView(weights_buf);
+    const auto sync_desc = use_udma ? ByteView(sync_buffer) : torch::Tensor{};
     const std::array<int64_t, 9> config = {
         tiling.S, tiling.H, tiling.K, tiling.R,
         tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count,
         static_cast<int64_t>(magic),
     };
     at::IntArrayRef launch_config(config);
-    EXEC_NPU_CMD(aclnnMoonepDispatchMxfp8Udma,
-        buf_input, buf_input_scales, buf_row_bound, buf_weights, buf_dst,
-        buf_dup_groups, buf_dup_loffs, buf_dup_counts, launch_config, buf_output, buf_output_scales, buf_packed_input, buf_hidden_buf,
-        buf_weights_buf, buf_sync_buffer);
+    EXEC_NPU_CMD(aclnnMoonepDispatch,
+        input, input_scales_desc, row_bound_desc, weights_desc, dst_desc,
+        dup_groups_desc, dup_loffs_desc, dup_counts_desc, launch_config,
+        output_desc, output_scales_desc, packed_input_desc, hidden_buf_desc, weights_buf_desc, sync_desc);
 }
 
 void LaunchPlanningKernel(

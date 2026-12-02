@@ -225,10 +225,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "moonep_home_gmm"
         "moonep_planning"
         "moonep_dispatch"
-        "moonep_dispatch_mxfp8"
         "moonep_combine_weighted"
-        "moonep_dispatch_udma"
-        "moonep_dispatch_mxfp8_udma"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

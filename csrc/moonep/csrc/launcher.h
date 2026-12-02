@@ -9,45 +9,22 @@
 void SynchronizeCurrentNpuStream();
 
 void LaunchMoonEPDispatchKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling);
-
-void LaunchMoonEPDispatchUdmaKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    torch::Tensor sync_buffer,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling,
-    uint64_t magic);
-
-void LaunchMoonEPMxfp8DispatchKernel(
     const torch::Tensor& input,
     const torch::Tensor& input_scales,
-    const torch::Tensor& output,
-    const torch::Tensor& output_scales,
     const torch::Tensor& row_bound,
-    const c10::optional<torch::Tensor>& packed_input,
     const torch::Tensor& weights,
     const torch::Tensor& dst,
     const torch::Tensor& dup_groups,
     const torch::Tensor& dup_loffs,
     const torch::Tensor& dup_counts,
+    const torch::Tensor& output,
+    const torch::Tensor& output_scales,
+    const torch::Tensor& packed_input,
     const torch::Tensor& hidden_buf,
     const torch::Tensor& weights_buf,
     const torch::Tensor& sync_buffer,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    bool use_udma,
     uint64_t magic);
 
 void LaunchPlanningKernel(
