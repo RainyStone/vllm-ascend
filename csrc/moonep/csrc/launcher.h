@@ -96,14 +96,12 @@ void LaunchMoonEPCombineWeightedKernel(
 
 void LaunchMoonEPUdmaWeightedCombineKernel(
     torch::Tensor hidden_nvsh,
-    torch::Tensor route_weights_nvs,
     torch::Tensor sync_buffer,
     torch::Tensor dst,
     torch::Tensor dup_groups,
     torch::Tensor dup_loffs,
     torch::Tensor dup_counts,
     torch::Tensor output_sh,
-    torch::Tensor output_sk,
     void* bandwidth_scratch,
     const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     void* local_workspace,

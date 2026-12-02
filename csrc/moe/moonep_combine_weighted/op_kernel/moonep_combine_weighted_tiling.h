@@ -6,3 +6,8 @@
 struct MoonepCombineWeightedTiling {
     ascend_moonep::MoonEPCombineTilingData config;
 };
+
+struct MoonepCombineUdmaWeightedTiling {
+    ascend_moonep::MoonEPUdmaCombineTilingData config;
+    uint64_t invocation_magic;
+};
