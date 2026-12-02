@@ -1910,9 +1910,11 @@ __aicore__ inline void MoonEPUdmaCombineImpl(
         const_cast<__gm__ bf16_t*>(hidden_nvsh);
     __gm__ float* published_weights = const_cast<__gm__ float*>(rw);
 
-    PlanProloguePhase<bf16_t>(
-        ub_base, published_hidden, dgrp, dloff, dcnt,
-        H, NvS, core_idx, kCombineAivNum);
+    if constexpr (!ApplySourceWeights) {
+        PlanProloguePhase<bf16_t>(
+            ub_base, published_hidden, dgrp, dloff, dcnt,
+            H, NvS, core_idx, kCombineAivNum);
+    }
 
     // Every prologue GM write is already completed by the MTE3 dependency in
     // CombineStoreAccAsBf16, and PlanProloguePhase ends with PIPE_ALL. Avoid

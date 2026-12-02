@@ -189,8 +189,10 @@ public:
 
     __aicore__ inline void Process()
     {
-        if (n_groups_ > 0) {
-            ProcessPrologue();
+        if constexpr (!ApplySourceWeights) {
+            if (n_groups_ > 0) {
+                ProcessPrologue();
+            }
         }
         // Peers can gather a primary row only after its owner has reduced all duplicates.
         PipeBarrier<PIPE_ALL>();
@@ -744,7 +746,7 @@ private:
         int32_t n_src = 0;
         for (int32_t k = 0; k < K_; ++k) {
             if constexpr (ApplySourceWeights) {
-                // A negative dst aliases an existing expert row. Each k still
+                // A negative dst encodes its own expert row. Each k still
                 // has its own source weight and must contribute independently.
                 if (!WeightRouteValid(drank[k], loff[k])) continue;
             } else {

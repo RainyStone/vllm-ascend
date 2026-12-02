@@ -946,7 +946,7 @@ class Buffer:
         num_tokens, inter_rank_sync=True, zero_copy=False,
         fused_publish=False, row_counts=None, clear_publish_tail=True,
     ):
-        """FP32 multiply/accumulate, one final BF16 cast (MTE/UDMA, SKIP_DUP=1).
+        """FP32 multiply/accumulate, one final BF16 cast (MTE/UDMA).
         source weights are local to the original token rank; no weight RMA.
         Calls and scratch reuse must remain ordered on the current NPU stream.
         Fused publication copies valid BF16 rows to SHMEM. Optional int64

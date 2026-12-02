@@ -64,17 +64,19 @@ ASCEND_MOONEP_EXPORT void moonep_dispatch_udma_kernel_do(
     uint8_t* tiling_host,
     uint64_t magic);
 
-// MXFP8 variants with source deduplication disabled. The UDMA transport
+// MXFP8 variants accept optional source deduplication metadata. The UDMA transport
 // stages one contiguous packet per token in packed_input before sending.
 ASCEND_MOONEP_EXPORT void moonep_dispatch_mxfp8_mte_kernel_do(
     void* stream, uint8_t* input, uint8_t* input_scales, uint8_t* output, uint8_t* output_scales,
-    uint8_t* row_bound, uint8_t* weights, uint8_t* dst, uint8_t* hidden_buf, uint8_t* weights_buf,
+    uint8_t* row_bound, uint8_t* weights, uint8_t* dst, uint8_t* dup_groups, uint8_t* dup_loffs,
+    uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
     uint8_t* tiling_host);
 
 ASCEND_MOONEP_EXPORT void moonep_dispatch_mxfp8_udma_kernel_do(
     void* stream, uint8_t* input, uint8_t* input_scales, uint8_t* output, uint8_t* output_scales,
-    uint8_t* row_bound, uint8_t* packed_input, uint8_t* weights, uint8_t* dst, uint8_t* hidden_buf,
-    uint8_t* weights_buf, uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic);
+    uint8_t* row_bound, uint8_t* packed_input, uint8_t* weights, uint8_t* dst, uint8_t* dup_groups,
+    uint8_t* dup_loffs, uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
+    uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic);
 
 ASCEND_MOONEP_EXPORT void moonep_dispatch_udma_profile_kernel_do(
     void* stream,

@@ -86,12 +86,8 @@ class Mxfp8Transport:
         self.capacity = int(ctx["S"])
         self.rows = int(ctx["NvS"])
         _, wire_bytes, carrier_width = wire_geometry(self.hidden)
-        self.fused = (
-            library_path is None
-            and ctx.get("planning_skips_source_dup", False)
-            and fused_mxfp8_dispatch_available()
-        )
-        self.wire = None if self.fused else Mxfp8Wire(library_path)
+        self.fused = library_path is None and fused_mxfp8_dispatch_available()
+        self.wire = None if self.fused else Mxfp8Wire()
         device = ctx["hidden_buf"].device
         self.packet = None
         if not self.fused or ctx["_dispatch_use_udma"]:

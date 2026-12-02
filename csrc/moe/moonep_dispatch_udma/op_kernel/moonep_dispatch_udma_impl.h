@@ -1383,7 +1383,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
 
         // Scatter 步骤 3：所有远端输出可见后，在本 rank 的 Hidden window 内展开 duplicate。
         const uint64_t duplicate_start_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
-        if constexpr (!FusedMxfp8) {
+        if (!FusedMxfp8 || (dup_groups_gm != nullptr && dup_loffs_gm != nullptr && dup_counts_gm != nullptr)) {
             DispatchMoonep::DispatchEpilogue(
                 hidden_buf_gm, dup_groups_gm, dup_loffs_gm, dup_counts_gm,
                 nvs_slots, hidden_dim,
@@ -1567,7 +1567,6 @@ void moonep_dispatch_udma_profile_kernel_do(
 }
 #endif
 
-// The SDK selects this path for plans with source deduplication disabled.
 #if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
 #else
@@ -1575,10 +1574,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
 #endif
 moonep_dispatch_mxfp8_udma_kernel(
     GM_ADDR input, GM_ADDR input_scales, GM_ADDR output, GM_ADDR output_scales, GM_ADDR row_bound,
-    GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR hidden_buf, GM_ADDR weights_buf,
+    GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR dup_groups, GM_ADDR dup_loffs,
+    GM_ADDR dup_counts, GM_ADDR hidden_buf, GM_ADDR weights_buf,
     GM_ADDR sync_buffer, ascend_moonep::MoonEPDispatchTilingData tiling, uint64_t magic) {
     MoonEPDispatchUdmaKernelImpl<false, true>(
-        packed_input, weights, dst, nullptr, nullptr, nullptr,
+        packed_input, weights, dst, dup_groups, dup_loffs, dup_counts,
         hidden_buf, weights_buf, sync_buffer, nullptr, tiling, magic,
         input, input_scales, output, output_scales, row_bound);
 }
@@ -1586,11 +1586,12 @@ moonep_dispatch_mxfp8_udma_kernel(
 #if !defined(MOONEP_OPP_KERNEL)
 extern "C" __attribute__((visibility("default"))) void moonep_dispatch_mxfp8_udma_kernel_do(
     void* stream, uint8_t* input, uint8_t* input_scales, uint8_t* output, uint8_t* output_scales,
-    uint8_t* row_bound, uint8_t* packed_input, uint8_t* weights, uint8_t* dst, uint8_t* hidden_buf,
-    uint8_t* weights_buf, uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic) {
+    uint8_t* row_bound, uint8_t* packed_input, uint8_t* weights, uint8_t* dst, uint8_t* dup_groups,
+    uint8_t* dup_loffs, uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
+    uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic) {
     const auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
     moonep_dispatch_mxfp8_udma_kernel<<<ascend_moonep::kMoonEPAivNum, nullptr, stream>>>(
         input, input_scales, output, output_scales, row_bound, packed_input, weights, dst,
-        hidden_buf, weights_buf, sync_buffer, *td, magic);
+        dup_groups, dup_loffs, dup_counts, hidden_buf, weights_buf, sync_buffer, *td, magic);
 }
 #endif

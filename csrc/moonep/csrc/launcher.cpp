@@ -178,12 +178,18 @@ void LaunchMoonEPMxfp8DispatchKernel(
     const c10::optional<torch::Tensor>& packed_input,
     const torch::Tensor& weights,
     const torch::Tensor& dst,
+    const torch::Tensor& dup_groups,
+    const torch::Tensor& dup_loffs,
+    const torch::Tensor& dup_counts,
     const torch::Tensor& hidden_buf,
     const torch::Tensor& weights_buf,
     const torch::Tensor& sync_buffer,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
     uint64_t magic) {
 #if defined(VLLM_MOONEP_ACLNN)
+    const auto buf_dup_groups = ByteView(dup_groups);
+    const auto buf_dup_loffs = ByteView(dup_loffs);
+    const auto buf_dup_counts = ByteView(dup_counts);
     if (!packed_input) {
         auto buf_input = ByteView(input);
         auto buf_input_scales = ByteView(input_scales);
@@ -201,7 +207,7 @@ void LaunchMoonEPMxfp8DispatchKernel(
         at::IntArrayRef launch_config(config);
         EXEC_NPU_CMD(aclnnMoonepDispatchMxfp8,
             buf_input, buf_input_scales, buf_row_bound, buf_weights, buf_dst,
-            launch_config, buf_output, buf_output_scales, buf_hidden_buf, buf_weights_buf);
+            buf_dup_groups, buf_dup_loffs, buf_dup_counts, launch_config, buf_output, buf_output_scales, buf_hidden_buf, buf_weights_buf);
         return;
     }
     auto buf_input = ByteView(input);
@@ -223,25 +229,28 @@ void LaunchMoonEPMxfp8DispatchKernel(
     at::IntArrayRef launch_config(config);
     EXEC_NPU_CMD(aclnnMoonepDispatchMxfp8Udma,
         buf_input, buf_input_scales, buf_row_bound, buf_weights, buf_dst,
-        launch_config, buf_output, buf_output_scales, buf_packed_input, buf_hidden_buf,
+        buf_dup_groups, buf_dup_loffs, buf_dup_counts, launch_config, buf_output, buf_output_scales, buf_packed_input, buf_hidden_buf,
         buf_weights_buf, buf_sync_buffer);
 #else
     const auto stream = GetCurrentAclStream();
     auto* params = reinterpret_cast<uint8_t*>(
         const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling));
+    auto* groups = dup_groups.defined() ? BytePtr(dup_groups.data_ptr()) : nullptr;
+    auto* loffs = dup_loffs.defined() ? BytePtr(dup_loffs.data_ptr()) : nullptr;
+    auto* counts = dup_counts.defined() ? BytePtr(dup_counts.data_ptr()) : nullptr;
     if (packed_input) {
         moonep_dispatch_mxfp8_udma_kernel_do(
             stream, BytePtr(input.data_ptr()), BytePtr(input_scales.data_ptr()),
             BytePtr(output.data_ptr()), BytePtr(output_scales.data_ptr()), BytePtr(row_bound.data_ptr()),
             BytePtr(packed_input->data_ptr()), BytePtr(weights.data_ptr()), BytePtr(dst.data_ptr()),
-            BytePtr(hidden_buf.data_ptr()), BytePtr(weights_buf.data_ptr()), BytePtr(sync_buffer.data_ptr()),
+            groups, loffs, counts, BytePtr(hidden_buf.data_ptr()), BytePtr(weights_buf.data_ptr()), BytePtr(sync_buffer.data_ptr()),
             params, magic);
     } else {
         moonep_dispatch_mxfp8_mte_kernel_do(
             stream, BytePtr(input.data_ptr()), BytePtr(input_scales.data_ptr()),
             BytePtr(output.data_ptr()), BytePtr(output_scales.data_ptr()), BytePtr(row_bound.data_ptr()),
-            BytePtr(weights.data_ptr()), BytePtr(dst.data_ptr()), BytePtr(hidden_buf.data_ptr()),
-            BytePtr(weights_buf.data_ptr()), params);
+            BytePtr(weights.data_ptr()), BytePtr(dst.data_ptr()), groups, loffs, counts,
+            BytePtr(hidden_buf.data_ptr()), BytePtr(weights_buf.data_ptr()), params);
     }
 #endif
 }
