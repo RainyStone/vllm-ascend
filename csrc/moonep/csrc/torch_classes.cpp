@@ -244,47 +244,6 @@ public:
             dst, dup_groups, dup_loffs, dup_counts, hidden_buf, route_weights_buf, sync_buffer,
             S, num_valid_tokens, K, R, rank, use_udma);
     }
-
-    void compute_profile(
-        torch::Tensor hidden_sh,
-        c10::optional<torch::Tensor> route_weights,
-        torch::Tensor dst,
-        torch::Tensor dup_groups,
-        torch::Tensor dup_loffs,
-        torch::Tensor dup_counts,
-        torch::Tensor hidden_buf,
-        c10::optional<torch::Tensor> route_weights_buf,
-        torch::Tensor sync_buffer,
-        torch::Tensor profile_cycles,
-        int64_t num_tokens,
-        int64_t num_valid_tokens,
-        int64_t hidden_size,
-        int64_t num_topk,
-        int64_t world_size,
-        int64_t rank,
-        bool use_udma) {
-        TORCH_CHECK(
-            rank == aclshmem_my_pe(),
-            "rank does not match the active CANN-SHMEM PE");
-        ascend_moonep::ops::MoonEPDispatchProfile(
-            hidden_sh,
-            route_weights,
-            dst,
-            dup_groups,
-            dup_loffs,
-            dup_counts,
-            hidden_buf,
-            route_weights_buf,
-            sync_buffer,
-            profile_cycles,
-            num_tokens,
-            num_valid_tokens,
-            hidden_size,
-            num_topk,
-            world_size,
-            rank,
-            use_udma);
-    }
 };
 
 class Combine : public torch::jit::CustomClassHolder {
@@ -411,8 +370,7 @@ static auto dispatch_registry =
     torch::jit::class_<ascend_moonep::torch_classes::Dispatch>("AscendMoonEP", "Dispatch")
         .def(torch::jit::init<>())
         .def("compute", &ascend_moonep::torch_classes::Dispatch::compute)
-        .def("compute_mxfp8", &ascend_moonep::torch_classes::Dispatch::compute_mxfp8)
-        .def("compute_profile", &ascend_moonep::torch_classes::Dispatch::compute_profile);
+        .def("compute_mxfp8", &ascend_moonep::torch_classes::Dispatch::compute_mxfp8);
 
 static auto combine_registry =
     torch::jit::class_<ascend_moonep::torch_classes::Combine>("AscendMoonEP", "Combine")

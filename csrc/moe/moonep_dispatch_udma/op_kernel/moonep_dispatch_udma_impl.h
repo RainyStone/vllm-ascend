@@ -39,16 +39,6 @@ inline constexpr aclshmemx_udma_op_config_t kUdmaDataRoCqeConfig{1U, 0U, 0U, ACL
 inline constexpr aclshmemx_udma_op_config_t kUdmaSyncSoCqeConfig{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
 #endif
 
-// Profile 由模板参数 bool 控制（参考 ascend-moonep-timing 分支 UBMEM 版
-// kernels/moonep_dispatch.cpp）：MoonEPDispatchUdmaKernelImpl<Profile> 一次性
-// 实例化两个 kernel ——
-//   moonep_dispatch_udma_kernel          (Profile=false，热路径零计时开销)
-//   moonep_dispatch_udma_profile_kernel  (Profile=true，各阶段计时 + 数据量)
-// 一次编译两个 launcher 均可用，运行期按需选择，免去手动改开关后重编两次。
-// Profile=true 时统计结果写入 GM profile_cycles_gm
-// （int64 [kMoonEPAivNum, kMoonEPDispatchUdmaProfileFields]），由 Host 侧读取
-// 并打印；kernel 内不再使用 AscendC::printf，避免 32 AIV x R rank 日志淹没结果。
-
 // UB空间分配
 constexpr uint32_t kUdmaWqeScratchBytes = kUdmaWqeBatchSize * kUdmaWqeBytes;
 // 一个 SIMT thread block 对应一个 512B weight 冲突窗口。
@@ -140,46 +130,8 @@ static_assert(kUdmaWqeScratchBytes + kMteUbBytes + kLocalCopyTileBytes + kSlotSe
 
 // 单次处理route数
 constexpr uint32_t kVectorSlotSelectCountAlign = 64;
-// hidden 以 BF16 原始字节搬运，统一通过 DataType 推导行宽和理论数据量。
+// hidden 以 BF16 原始字节搬运，统一通过 DataType 推导行宽。
 using DataType = uint16_t;
-// 模板参数 Profile 的计时辅助（参考 timing 分支 UBMEM 版 DispatchProfileStart/
-// DispatchProfileAccumulate）：Profile=false 时整体编译为 no-op，热路径零开销；
-// Profile=true 时才调用 GetSystemCycle 并累加周期数。
-template <bool Profile>
-__forceinline__ __aicore__ uint64_t UdmaProfileStart() {
-    if constexpr (Profile) {
-        return AscendC::GetSystemCycle();
-    }
-    return 0;
-}
-
-// 内层 detailed 计时开关（wqe_submit / sync 的 GetSystemCycle）。
-// 默认 false：外层 bracket（token_scatter / weight_scatter / duplicate / total）
-// 不受内层 GetSystemCycle 调用开销污染，各阶段时延与 2 个 bw 精确。用户改为
-// true + 重编后，wqe_submit/sync 的逐核分解值才非 0（此时外层 bracket 会再次
-// 包含内层计时开销而偏大——不可兼得）。仅影响 GetSystemCycle 调用；字节/包数
-// 计数仍由外层 Profile 门控，2 个 bw 所需数据不受影响。
-constexpr bool kEnableDetailedProfile = false;
-
-// 内层 detailed 专用 helper：gate on Profile && kEnableDetailedProfile。
-// 调用方仅限 DispatchScatterToken 内的 wqe_submit / sync 计时。
-template <bool Profile>
-__forceinline__ __aicore__ uint64_t UdmaDetailedProfileStart() {
-    if constexpr (Profile && kEnableDetailedProfile) {
-        return AscendC::GetSystemCycle();
-    }
-    return 0;
-}
-
-template <bool Profile>
-__forceinline__ __aicore__ void UdmaDetailedProfileAccumulate(
-    uint64_t start,
-    uint64_t& cycles) {
-    if constexpr (Profile && kEnableDetailedProfile) {
-        cycles += AscendC::GetSystemCycle() - start;
-    }
-}
-
 // 2 QP 性能实验按四个 chunk 为一组，将前三个交给 QP0，最后一个交给 QP1。
 __aicore__ inline uint32_t GetChunkQpSlot(int64_t chunk_index, uint32_t active_qp_count)
 {
@@ -717,10 +669,7 @@ __aicore__ inline bool CanUseVectorSlotSelect(int64_t route_count)
 }
 
 // 第一阶段函数：向量筛选 primary dst，并聚合下发 token WQE。
-// template <bool Profile>：与 UBMEM 版一致，用模板参数取代 constexpr 开关；
-// Profile=false 时 GetSystemCycle 计时全部编译为 no-op，计数通过引用参数带回。
-template <bool Profile>
-__aicore__ inline uint64_t DispatchScatterToken(
+__aicore__ inline void DispatchScatterToken(
     GM_ADDR hidden_gm,
     GM_ADDR dst_gm,
     GM_ADDR hidden_buf_gm,
@@ -728,9 +677,6 @@ __aicore__ inline uint64_t DispatchScatterToken(
     int64_t num_tokens, int64_t hidden_dim, int64_t num_topk,
     int64_t nvs_slots, uint64_t magic,
     uint32_t active_qp_count,
-    uint64_t &wqe_submit_cycles,
-    uint64_t &wqe_submit_packets,
-    uint64_t &sync_cycles,
     __ubuf__ uint8_t *udma_wqe_buffer,
     AscendC::TBuf<AscendC::QuePosition::VECCALC> &local_copy_buffer,
     AscendC::TBuf<AscendC::QuePosition::VECCALC> &slot_select_buffer)
@@ -756,7 +702,6 @@ __aicore__ inline uint64_t DispatchScatterToken(
     const uint32_t current_rank_index = GetGroupRankIndex(current_rank, world_size);
     // 卡数在 kernel 运行期间不变，只计算一次严格 group 同步开关。
     const bool enable_strict_group_sync = world_size <= kStrictGroupSyncMaxWorldSize;
-    uint64_t transferred_bytes = 0;
 
     // 步骤 0：Token AIV 初始化独占信号，并在局部严格同步后开始下发。
     PrepareTokenScatterPeerSignals(
@@ -839,19 +784,8 @@ __aicore__ inline uint64_t DispatchScatterToken(
 
                 // 每个 peer 固定由唯一 sender 处理完整筛选列表，保留全局 QP 流量配比和完整 WQE batch。
                 const uint64_t local_selected_count = selected_route_count;
-                // 本核数据量按实际负责的 primary route 累加，同时包含本地复制和远端发送。
-                transferred_bytes += local_selected_count * static_cast<uint64_t>(hidden_row_bytes);
 
                 // 步骤 4：整个 chunk 使用同一个 QP，筛选列表内只负责生成并批量提交 WQE。
-                const bool profile_wqe_submit = dst_rank != current_rank && local_selected_count > 0;
-                uint64_t wqe_submit_start_cycle = UdmaDetailedProfileStart<Profile>();
-                if constexpr (Profile && kEnableDetailedProfile) {
-                    // 只统计远端 WQE 生成和提交，本地拷贝不属于发包路径。
-                    if (profile_wqe_submit) {
-                        wqe_submit_start_cycle = AscendC::GetSystemCycle();
-                    }
-                }
-
                 // dst_rank 在整个筛选列表内不变，整体分流避免每条 route 重复判断。
                 if (dst_rank == current_rank) {
                     // 本端拷贝，ubmem逻辑 -> 感觉可以并到duplicate阶段 -> 此处不做是因为单核ubmem会拖慢带宽
@@ -908,28 +842,15 @@ __aicore__ inline uint64_t DispatchScatterToken(
                             EVENT_ID0, submit_action);
                     }
                 }
-                if constexpr (Profile) {
-                    // selected_route_count 同时就是本轮远端 WQE 数。
-                    if (profile_wqe_submit) {
-                        wqe_submit_packets += local_selected_count;
-                    }
-                }
-                if constexpr (Profile && kEnableDetailedProfile) {
-                    if (profile_wqe_submit) {
-                        wqe_submit_cycles += AscendC::GetSystemCycle() - wqe_submit_start_cycle;
-                    }
-                }
             }
 
             // 步骤 5：向同一 dst/QP 追加 completion SO，等齐入向 completion、转发下一轮 credit 后统一回收 CQE。
-            uint64_t sync_start_cycle = UdmaDetailedProfileStart<Profile>();
             CompleteTokenScatterPeerWithSignal(group, dst_rank,
                 current_rank, world_size, group_rank_index, current_rank_index,
                 magic, active_qp_count, enable_strict_group_sync, sync_buffer, group_sync_buffer,
                 udma_wqe_buffer, local_copy_buffer);
-            UdmaDetailedProfileAccumulate<Profile>(sync_start_cycle, sync_cycles);
         }
-        return transferred_bytes;
+        return;
     }
 
     // 非 2 次幂 route_count 无法用右移提取 rank，标量 fallback 沿用相同 peer 流控。
@@ -957,8 +878,6 @@ __aicore__ inline uint64_t DispatchScatterToken(
             const int64_t token_index = route_index / num_topk;
             const uint32_t qp_slot = GetChunkQpSlot(route_index, active_qp_count);
             const uint32_t qp_idx = kActiveUdmaQpIndices[qp_slot];
-            // 标量路径命中本核负责的目标 rank 后，累加本核实际处理的数据量。
-            transferred_bytes += static_cast<uint64_t>(hidden_row_bytes);
 
             __gm__ uint8_t *hidden_destination =
                 hidden_window + destination_local_offset * hidden_row_bytes;
@@ -967,27 +886,17 @@ __aicore__ inline uint64_t DispatchScatterToken(
                 CopyLocalBytes(reinterpret_cast<GM_ADDR>(hidden_destination),
                     reinterpret_cast<GM_ADDR>(hidden_source), hidden_row_bytes, local_copy_buffer);
             } else {
-                uint64_t wqe_submit_start_cycle = UdmaDetailedProfileStart<Profile>();
                 aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
                     udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), route_dst_rank, qp_idx, EVENT_ID0);
-                if constexpr (Profile) {
-                    ++wqe_submit_packets;
-                }
-                if constexpr (Profile && kEnableDetailedProfile) {
-                    wqe_submit_cycles += AscendC::GetSystemCycle() - wqe_submit_start_cycle;
-                }
             }
         }
 
         // 标量路径沿用相同 completion SO 和独立 credit 两阶段同步。
-        uint64_t sync_start_cycle = UdmaDetailedProfileStart<Profile>();
         CompleteTokenScatterPeerWithSignal(group, dst_rank,
             current_rank, world_size, group_rank_index, current_rank_index,
             magic, active_qp_count, enable_strict_group_sync, sync_buffer, group_sync_buffer,
             udma_wqe_buffer, local_copy_buffer);
-        UdmaDetailedProfileAccumulate<Profile>(sync_start_cycle, sync_cycles);
     }
-    return transferred_bytes;
 }
 
 // 每个 SIMT thread 负责冲突窗口中的一个 weight，并直接写入目标 rank 的最终输出。
@@ -1037,14 +946,13 @@ DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_dest
 }
 
 // 每个 AIV 只启动一次 VF，128 个 thread 以 group-stride 覆盖本核的完整 route 范围。
-template <bool Profile>
-__aicore__ inline uint64_t DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR dst_gm,
+__aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR dst_gm,
     GM_ADDR weights_buf_gm, int64_t route_count, int64_t nvs_slots,
     int64_t aiv_index, int64_t aiv_count)
 {
     // 非法 AIV 序号和空输入不进入分片及取模流程。
     if (route_count <= 0 || aiv_count <= 0 || aiv_index < 0 || aiv_index >= aiv_count) {
-        return 0;
+        return;
     }
 
     int64_t route_begin = 0;
@@ -1052,7 +960,7 @@ __aicore__ inline uint64_t DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADD
     DispatchSplitWeightRange(route_count, aiv_count, aiv_index, route_begin, route_end);
     // route group 少于 AIV 数时，部分 AIV 没有工作。
     if (route_begin >= route_end) {
-        return 0;
+        return;
     }
 
     // 移位解码语义挂在 nvs_slots（容量步长）上；route_count 只是行走边界。
@@ -1087,11 +995,6 @@ __aicore__ inline uint64_t DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADD
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-    // 普通 kernel 不生成 Profile 数据量统计代码。
-    if constexpr (Profile) {
-        return static_cast<uint64_t>(local_route_count) * sizeof(float);
-    }
-    return 0;
 }
 
 // 第三阶段函数：直接在本 rank 的 symmetric hidden 输出上按 plan 展开 duplicate hidden。
@@ -1234,13 +1137,10 @@ __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_group
 } // namespace DispatchMoonep
 
 // ============================================================
-// Dispatch kernel body —— 模板参数 bool Profile 控制计时（参考 ascend-moonep-timing
-// 分支 UBMEM 版 MoonEPDispatchKernelImpl）。一次编译同时产出两个 extern entry：
-//   moonep_dispatch_udma_kernel         (Profile=false)
-//   moonep_dispatch_udma_profile_kernel (Profile=true)
+// Shared UDMA Dispatch implementation for BF16 and fused MXFP8.
 // ============================================================
 
-template <bool Profile, bool FusedMxfp8 = false>
+template <bool FusedMxfp8>
 __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
     GM_ADDR hidden_gm,
     GM_ADDR weights_gm,
@@ -1251,7 +1151,6 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
     GM_ADDR hidden_buf_gm,
     GM_ADDR weights_buf_gm,
     GM_ADDR sync_buffer_gm,
-    GM_ADDR profile_cycles_gm,   // int64 [kMoonEPAivNum, kMoonEPDispatchUdmaProfileFields]，仅 profile kernel 使用
     ascend_moonep::MoonEPDispatchTilingData tiling,
     uint64_t magic,
     GM_ADDR mxfp8_input = nullptr,
@@ -1311,9 +1210,6 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         const int64_t weight_aiv_index = aiv_index - token_aiv_count;
         const int64_t weight_aiv_count = aiv_count - token_aiv_count;
 
-        // Profile=true 时统计各阶段耗时与数据量，结果写入 GM profile buffer；
-        // Profile=false 时 UdmaProfileStart<Profile>() 编译为常量 0，零开销。
-        const uint64_t operator_start_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
         AscendC::TPipe pipe;
         AscendC::TBuf<AscendC::TPosition::VECOUT> udma_wqe_buffer;
         AscendC::TBuf<AscendC::QuePosition::VECCALC> mte_buffer;
@@ -1347,20 +1243,12 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         aclshmemx_sync_vec_all();
 
         // Scatter 步骤 1：前 16 个 AIV 聚合下发 Token，后 16 个非 Token AIV 保留给 Weight。
-        uint64_t token_wqe_submit_cycles = 0;
-        uint64_t token_wqe_submit_packets = 0;
-        uint64_t token_sync_cycles = 0;
-        const uint64_t token_scatter_start_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
-        uint64_t token_scatter_bytes = 0;
         if (token_worker) {
-            token_scatter_bytes = DispatchMoonep::DispatchScatterToken<Profile>(
+            DispatchMoonep::DispatchScatterToken(
                 hidden_gm, dst_gm, hidden_buf_gm, sync_buffer_gm,
                 num_tokens, hidden_dim, num_topk, nvs_slots, magic, active_qp_count,
-                token_wqe_submit_cycles, token_wqe_submit_packets, token_sync_cycles,
                 udma_wqe, local_copy_buffer, slot_select_buffer);
         }
-        const uint64_t token_scatter_end_cycle = token_worker ?
-            DispatchMoonep::UdmaProfileStart<Profile>() : token_scatter_start_cycle;
 
         // 串行模式先汇合 Token；默认并行模式让后 16 个 AIV 直接进入 Weight。
         if constexpr (!DispatchMoonep::kEnableParallelTokenWeight) {
@@ -1368,28 +1256,22 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         }
 
         // Scatter 步骤 2：只由非 Token AIV 执行 SIMT Weight，128P 下固定为后 16 个 AIV。
-        const uint64_t weight_scatter_start_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
-        uint64_t weight_scatter_bytes = 0;
         if (weight_worker && with_weights != 0) {
-            weight_scatter_bytes = DispatchMoonep::DispatchScatterWeightsSimt<Profile>(
+            DispatchMoonep::DispatchScatterWeightsSimt(
                 weights_gm, dst_gm, weights_buf_gm,
                 route_count, nvs_slots, weight_aiv_index, weight_aiv_count);
         }
-        const uint64_t weight_scatter_end_cycle = weight_worker ?
-            DispatchMoonep::UdmaProfileStart<Profile>() : weight_scatter_start_cycle;
 
         // 并行模式在这里汇合 Token/Weight；串行模式汇合 Weight 和空闲的 Token AIV。
         aclshmemx_sync_vec_all();
 
         // Scatter 步骤 3：所有远端输出可见后，在本 rank 的 Hidden window 内展开 duplicate。
-        const uint64_t duplicate_start_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
         if (!FusedMxfp8 || (dup_groups_gm != nullptr && dup_loffs_gm != nullptr && dup_counts_gm != nullptr)) {
             DispatchMoonep::DispatchEpilogue(
                 hidden_buf_gm, dup_groups_gm, dup_loffs_gm, dup_counts_gm,
                 nvs_slots, hidden_dim,
                 mte_buffer, local_copy_buffer, slot_select_buffer);
         }
-        const uint64_t duplicate_end_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
 
         // 所有 rank 完成普通 GM 输出后一起退出，Host 不承担 phase 同步。
         aclshmemx_sync_vec_all();
@@ -1399,41 +1281,11 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
                             BoundedRows(static_cast<uint32_t>(nvs_slots), mxfp8_row_bound),
                             logical_hidden, static_cast<uint32_t>(aiv_count));
         }
-        const uint64_t operator_end_cycle = DispatchMoonep::UdmaProfileStart<Profile>();
-
-        if constexpr (Profile) {
-            // 各阶段周期数与数据量先写 UB，再经 MTE3 DataCopy 下发 GM，最后
-            // PipeBarrier 等 MTE3 完成，保证 host 可见。直接 __gm__ 标量写不走
-            // pipe，PipeBarrier/dcci 无法保证其落盘，会导致 host 读回 -1 哨兵。
-            AscendC::LocalTensor<int64_t> profile_ub = local_copy_buffer.Get<int64_t>();
-            profile_ub.SetValue(0, static_cast<int64_t>(operator_end_cycle - operator_start_cycle));
-            profile_ub.SetValue(1, static_cast<int64_t>(token_scatter_end_cycle - token_scatter_start_cycle));
-            profile_ub.SetValue(2, static_cast<int64_t>(token_wqe_submit_cycles));
-            profile_ub.SetValue(3, static_cast<int64_t>(token_sync_cycles));
-            profile_ub.SetValue(4, static_cast<int64_t>(token_scatter_bytes));
-            profile_ub.SetValue(5, static_cast<int64_t>(token_wqe_submit_packets));
-            profile_ub.SetValue(
-                6, static_cast<int64_t>(weight_scatter_end_cycle - weight_scatter_start_cycle));
-            profile_ub.SetValue(7, static_cast<int64_t>(weight_scatter_bytes));
-            profile_ub.SetValue(8, static_cast<int64_t>(duplicate_end_cycle - duplicate_start_cycle));
-
-            // 一行 9 个 int64 = 72 字节，简单 DataCopy 的 32B 粒度会丢掉最后一个
-            // 字段；复用 IssueUbBytesToGm 的 DataCopyPad 按字节下发，再用
-            // PipeBarrier 等 MTE3 完成，保证 host 读到完整 9 个字段。
-            DispatchMoonep::IssueUbBytesToGm(
-                profile_cycles_gm +
-                    static_cast<uint64_t>(AscendC::GetBlockIdx()) *
-                        ascend_moonep::kMoonEPDispatchUdmaProfileFields * sizeof(int64_t),
-                profile_ub.ReinterpretCast<uint8_t>(),
-                static_cast<uint32_t>(
-                    ascend_moonep::kMoonEPDispatchUdmaProfileFields * sizeof(int64_t)));
-            AscendC::PipeBarrier<PIPE_ALL>();
-        }
     }
 }
 
 // ============================================================
-// AscendC kernel entry points —— template<Profile> 两个实例化
+// AscendC kernel entry points
 // ============================================================
 
 #if defined(MOONEP_OPP_KERNEL)
@@ -1458,34 +1310,6 @@ moonep_dispatch_udma_kernel(
         hidden_gm, weights_gm, dst_gm,
         dup_groups_gm, dup_loffs_gm, dup_counts_gm,
         hidden_buf_gm, weights_buf_gm, sync_buffer_gm,
-        hidden_buf_gm,   // dummy profile_cycles_gm: Profile=false 时永不解引用
-        tiling, magic);
-}
-
-#if defined(MOONEP_OPP_KERNEL)
-__aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
-moonep_dispatch_udma_profile_kernel(
-    GM_ADDR hidden_gm,
-    GM_ADDR weights_gm,
-    GM_ADDR dst_gm,
-    GM_ADDR dup_groups_gm,
-    GM_ADDR dup_loffs_gm,
-    GM_ADDR dup_counts_gm,
-    GM_ADDR hidden_buf_gm,
-    GM_ADDR weights_buf_gm,
-    GM_ADDR sync_buffer_gm,
-    GM_ADDR profile_cycles_gm,   // int64 [kMoonEPAivNum, kMoonEPDispatchUdmaProfileFields]
-    ascend_moonep::MoonEPDispatchTilingData tiling,
-    uint64_t magic)
-{
-    MoonEPDispatchUdmaKernelImpl<true>(
-        hidden_gm, weights_gm, dst_gm,
-        dup_groups_gm, dup_loffs_gm, dup_counts_gm,
-        hidden_buf_gm, weights_buf_gm, sync_buffer_gm,
-        profile_cycles_gm,
         tiling, magic);
 }
 
@@ -1528,45 +1352,6 @@ void moonep_dispatch_udma_kernel_do(
 }
 #endif
 
-// Profile kernel launcher —— 与普通版本差异仅为多一个 profile_cycles 输出缓冲
-// （int64 [kMoonEPAivNum, kMoonEPDispatchUdmaProfileFields]），供 Host 侧读取
-// 各 AIV 的阶段周期数与数据量。参考 timing 分支 moonep_dispatch_profile_kernel_do。
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default")))
-void moonep_dispatch_udma_profile_kernel_do(
-    void* stream,
-    uint8_t* hidden_sh,
-    uint8_t* route_weights,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* hidden_buf,
-    uint8_t* weights_buf,
-    uint8_t* sync_buffer,
-    uint8_t* profile_cycles,
-    uint8_t* tiling_host,
-    uint64_t magic)
-{
-    auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
-
-    const uint32_t block_dim = ascend_moonep::kMoonEPAivNum;
-    moonep_dispatch_udma_profile_kernel<<<block_dim, nullptr, stream>>>(
-        hidden_sh,
-        route_weights,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_buf,
-        weights_buf,
-        sync_buffer,
-        profile_cycles,
-        *td,
-        magic);
-}
-#endif
-
 #if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
 #else
@@ -1577,9 +1362,9 @@ moonep_dispatch_mxfp8_udma_kernel(
     GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR dup_groups, GM_ADDR dup_loffs,
     GM_ADDR dup_counts, GM_ADDR hidden_buf, GM_ADDR weights_buf,
     GM_ADDR sync_buffer, ascend_moonep::MoonEPDispatchTilingData tiling, uint64_t magic) {
-    MoonEPDispatchUdmaKernelImpl<false, true>(
+    MoonEPDispatchUdmaKernelImpl<true>(
         packed_input, weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, weights_buf, sync_buffer, nullptr, tiling, magic,
+        hidden_buf, weights_buf, sync_buffer, tiling, magic,
         input, input_scales, output, output_scales, row_bound);
 }
 

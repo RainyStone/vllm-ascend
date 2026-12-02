@@ -58,26 +58,6 @@ struct alignas(8) MoonEPDispatchTilingData {
     uint32_t udma_dispatch_qp_count;
 };
 
-// Udma dispatch profile ABI (mirrors the UBMEM template-<bool Profile> pattern
-// from the timing branch): moonep_dispatch_udma_profile_kernel writes each AIV's
-// metrics as an int64 row into a [kMoonEPAivNum, kMoonEPDispatchUdmaProfileFields]
-// GM buffer (profile_cycles_gm); the host reads the buffer back instead of
-// kernel printf. Plain (non-profile) kernel passes a dummy pointer that is
-// never dereferenced when Profile=false.
-inline constexpr uint32_t kMoonEPDispatchUdmaProfileFields = 9;
-
-enum MoonEPDispatchUdmaProfileField : uint32_t {
-    kDispatchUdmaProfileTotal = 0,      // full operator wall cycles (incl. barriers)
-    kDispatchUdmaProfileTokenScatter,   // token scatter stage cycles
-    kDispatchUdmaProfileTokenWqeSubmit, // accumulated WQE fill/submit cycles
-    kDispatchUdmaProfileTokenSync,      // token scatter completion sync cycles
-    kDispatchUdmaProfileTokenBytes,     // bytes actually handled by this AIV (token)
-    kDispatchUdmaProfileWqePackets,     // WQE packets issued by this AIV
-    kDispatchUdmaProfileWeightScatter,  // weight scatter stage cycles
-    kDispatchUdmaProfileWeightBytes,    // weight bytes scattered by this AIV
-    kDispatchUdmaProfileDuplicate,      // duplicate expansion stage cycles
-};
-
 // Preserve the existing byte encoding for auto (0) and forced push (1).
 // Host extension and device library must both understand forced pull (2).
 enum class PlanningLoadStatsBarrierMode : uint8_t {

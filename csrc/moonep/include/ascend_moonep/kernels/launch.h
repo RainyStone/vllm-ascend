@@ -50,21 +50,6 @@ ASCEND_MOONEP_EXPORT void moonep_dispatch_mxfp8_udma_kernel_do(
     uint8_t* dup_loffs, uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
     uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic);
 
-ASCEND_MOONEP_EXPORT void moonep_dispatch_udma_profile_kernel_do(
-    void* stream,
-    uint8_t* hidden_sh,
-    uint8_t* route_weights,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* hidden_buf,
-    uint8_t* weights_buf,
-    uint8_t* sync_buffer,
-    uint8_t* profile_cycles,
-    uint8_t* tiling_host,
-    uint64_t magic);
-
 ASCEND_MOONEP_EXPORT void planning_kernel_do(
     void* stream,
     uint8_t* topk_idx,

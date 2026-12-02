@@ -260,47 +260,4 @@ void MoonEPMxfp8Dispatch(
         use_udma ? NextDispatchMagic() : 0);
 }
 
-void
-MoonEPDispatchProfile(
-    torch::Tensor hidden_sh,
-    c10::optional<torch::Tensor> route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    c10::optional<torch::Tensor> route_weights_buf,
-    torch::Tensor sync_buffer,
-    torch::Tensor profile_cycles,
-    int64_t S,
-    int64_t num_valid_tokens,
-    int64_t H,
-    int64_t K,
-    int64_t R,
-    int64_t rank,
-    bool use_udma) {
-
-    auto args = CheckDispatchArgs(
-        hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank);
-    CheckNpuContiguous(profile_cycles, "profile_cycles");
-    CheckSameDevice(profile_cycles, hidden_sh, "profile_cycles");
-
-    if (use_udma) {
-        args.tiling.udma_dispatch_qp_count = CurrentUdmaQpLayout().dispatch_qp_count;
-        TORCH_CHECK(profile_cycles.scalar_type() == torch::kInt64 &&
-                    profile_cycles.dim() == 2 &&
-                    profile_cycles.size(0) == kMoonEPAivNum &&
-                    profile_cycles.size(1) == kMoonEPDispatchUdmaProfileFields,
-                    "profile_cycles must be int64 [32, ",
-                    kMoonEPDispatchUdmaProfileFields, "]");
-
-        LaunchMoonEPDispatchUdmaProfileKernel(
-            hidden_sh, args.route_weights, dst,
-            dup_groups, dup_loffs, dup_counts,
-            hidden_buf, args.route_weights_buf, sync_buffer, profile_cycles,
-            args.tiling, NextDispatchMagic());
-    }
-}
-
 }  // namespace ascend_moonep::ops

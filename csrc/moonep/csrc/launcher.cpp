@@ -145,41 +145,6 @@ void LaunchMoonEPMxfp8DispatchKernel(
         buf_weights_buf, buf_sync_buffer);
 }
 
-void LaunchMoonEPDispatchUdmaProfileKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    torch::Tensor sync_buffer,
-    torch::Tensor profile_cycles,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling,
-    uint64_t magic) {
-    auto buf_hidden_sh = ByteView(hidden_sh);
-    auto buf_route_weights = ByteView(route_weights);
-    auto buf_dst = ByteView(dst);
-    auto buf_dup_groups = ByteView(dup_groups);
-    auto buf_dup_loffs = ByteView(dup_loffs);
-    auto buf_dup_counts = ByteView(dup_counts);
-    auto buf_hidden_buf = ByteView(hidden_buf);
-    auto buf_route_weights_buf = ByteView(route_weights_buf);
-    auto buf_sync_buffer = ByteView(sync_buffer);
-    auto buf_profile_cycles = ByteView(profile_cycles);
-    const std::array<int64_t, 9> config = {
-        tiling.S, tiling.H, tiling.K, tiling.R,
-        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count,
-        static_cast<int64_t>(magic),
-    };
-    at::IntArrayRef launch_config(config);
-    EXEC_NPU_CMD(aclnnMoonepDispatchUdmaProfile,
-        buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf, buf_sync_buffer,
-        buf_profile_cycles);
-}
-
 void LaunchPlanningKernel(
     torch::Tensor topk_idx,
     torch::Tensor dst,

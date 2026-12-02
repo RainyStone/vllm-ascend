@@ -50,20 +50,6 @@ void LaunchMoonEPMxfp8DispatchKernel(
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
     uint64_t magic);
 
-void LaunchMoonEPDispatchUdmaProfileKernel(
-    torch::Tensor hidden_sh,
-    torch::Tensor route_weights,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_buf,
-    torch::Tensor route_weights_buf,
-    torch::Tensor sync_buffer,
-    torch::Tensor profile_cycles,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling,
-    uint64_t magic);
-
 void LaunchPlanningKernel(
     torch::Tensor topk_idx,
     torch::Tensor dst,

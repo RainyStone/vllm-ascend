@@ -12,7 +12,6 @@ from .kernel_op import KernelOp
 from .launchers import (
     launch_combine_weighted_op,
     launch_dispatch_op,
-    launch_dispatch_profile_op,
     launch_planning_op,
     launch_prefetch,
 )
@@ -94,43 +93,31 @@ class PlanningOp(KernelOp):
         )
 
 
-def _launch_dispatch_from_plan(launch_op, ctx, hidden_sh, route_weights_sk, plan, *profile_output):
-    weights_buf = (
-        ctx["weights_buf"].view(torch.float32)
-        if route_weights_sk is not None else None
-    )
-    launch_op(
-        hidden_sh,
-        route_weights_sk,
-        plan.dst,
-        plan.dup_groups,
-        plan.dup_loffs,
-        plan.dup_counts,
-        ctx["hidden_buf"],
-        weights_buf,
-        ctx["dispatch_sync_buffer"],
-        *profile_output,  # Only the profiling ABI takes a counter buffer before S.
-        int(ctx["S"]),
-        _num_valid_tokens(ctx),
-        int(ctx["H"]),
-        int(ctx["K"]),
-        int(ctx["R"]),
-        int(ctx["rank"]),
-    )
-
-
 class DispatchOp(KernelOp):
     """Scatter activations and optional route weights using the tables produced by planning."""
 
     def compute(self, ctx, hidden_sh, route_weights_sk, plan, build_dedup_map=True,
                 shmem_instance_id: int = 0):
-        _launch_dispatch_from_plan(launch_dispatch_op, ctx, hidden_sh, route_weights_sk, plan)
-
-    def compute_profile(self, ctx, hidden_sh, route_weights_sk, plan,
-                        profile_cycles, build_dedup_map=True,
-                        shmem_instance_id: int = 0):
-        _launch_dispatch_from_plan(
-            launch_dispatch_profile_op, ctx, hidden_sh, route_weights_sk, plan, profile_cycles
+        weights_buf = (
+            ctx["weights_buf"].view(torch.float32)
+            if route_weights_sk is not None else None
+        )
+        launch_dispatch_op(
+            hidden_sh,
+            route_weights_sk,
+            plan.dst,
+            plan.dup_groups,
+            plan.dup_loffs,
+            plan.dup_counts,
+            ctx["hidden_buf"],
+            weights_buf,
+            ctx["dispatch_sync_buffer"],
+            int(ctx["S"]),
+            _num_valid_tokens(ctx),
+            int(ctx["H"]),
+            int(ctx["K"]),
+            int(ctx["R"]),
+            int(ctx["rank"]),
         )
 
 
