@@ -12,20 +12,6 @@
 
 using namespace AscendC;
 
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT bool prefetch_udma_direct_qp_supported()
-{
-#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510) && !defined(ACLSHMEM_RELAY_SUPPORT)
-    return true;
-#else
-    return false;
-#endif
-}
-
-#endif
-
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-
 namespace {
 
 constexpr int32_t kUdmaCannShmemInternalUbStartBytes = 188 * 1024;
@@ -239,36 +225,6 @@ extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
         hidden_prime,
         num_slots,
         prefetch_qp);
-}
-
-#endif
-
-#elif !defined(MOONEP_OPP_KERNEL)
-
-extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
-    void* stream,
-    uint8_t* remote_expert,
-    uint8_t* prefetch_buffers,
-    uint8_t* experts_to_copy,
-    int64_t num_experts,
-    int64_t hidden,
-    int64_t hidden_prime,
-    int64_t num_slots,
-    int64_t block_dim,
-    int64_t prefetch_qp)
-{
-    // The Python policy never selects UDMA on non-Ascend950 devices. Keep a
-    // defensive MTE fallback so the shared host extension has one stable ABI.
-    prefetch_weight_kernel_do(
-        stream,
-        remote_expert,
-        prefetch_buffers,
-        experts_to_copy,
-        num_experts,
-        hidden,
-        hidden_prime,
-        num_slots,
-        block_dim);
 }
 
 #endif

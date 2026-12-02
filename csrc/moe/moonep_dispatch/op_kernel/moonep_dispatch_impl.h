@@ -4,7 +4,7 @@
 // UBMEM implementation — uses SHMEM symmetric window and DataCopyPad + UB/MTE.
 // No URMA/UDMA, no zero-fill.
 //
-// Architecture: A2/A5, fixed kMoonEPAivNum AIV cores.
+// Ascend950 uses kMoonEPAivNum AIV cores.
 //
 // Single-kernel design:
 //   Phase 1 (Scatter): cores split routed slots N=S*K.
@@ -36,11 +36,7 @@ static constexpr uint32_t kWeightBatchStageBytes =
     kMaxBatchedWeights * kWeightAlignedSlotBytes;
 static constexpr uint32_t kWeightStagingBytes = 2 * kWeightBatchStageBytes;
 static constexpr uint32_t kDstStagingOffset = kUbHiddenRowBytes + kWeightStagingBytes;
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
 static constexpr uint32_t kDstStagingBytes = 64 * 1024;
-#else
-static constexpr uint32_t kDstStagingBytes = 32 * 1024;
-#endif
 static constexpr uint32_t kDispatchUbBytes = kDstStagingOffset + kDstStagingBytes;
 static constexpr uint32_t kScatterHiddenStageBytes = kUbHiddenRowBytes / 2;
 static constexpr uint32_t kDupGroupFields = 3;

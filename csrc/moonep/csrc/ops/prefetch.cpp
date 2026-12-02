@@ -4,17 +4,12 @@
 #include <algorithm>
 #include <cstdint>
 
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-
-#include "ascend_moonep/kernels/launch.h"
 #include "csrc/ops/tensor_checks.h"
 #include "csrc/common/check.h"
 #include "csrc/shmem_instance.h"
 #include "csrc/acl_shared_buffer.h"
 
-#if defined(VLLM_MOONEP_ACLNN)
 #include "../../../aclnn_torch_adapter/op_api_common.h"
-#endif
 
 namespace ascend_moonep::ops {
 
@@ -87,31 +82,8 @@ torch::Tensor LaunchPrefetch(
         return aicore_count;
     }();
 
-#if defined(VLLM_MOONEP_ACLNN)
     const int64_t qp = use_udma ? CurrentUdmaQpLayout().prefetch_qp : -1;
     EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, experts_to_copy, block_dim, qp, use_udma, prefetch_buffers);
-#else
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    // Prefetch never participates in the cross-rank barrier generation.
-    // Sources are published home weights, immutable while GETs are in flight.
-    // The kernel completes its transfers before returning on this stream;
-    // callers must order cross-stream consumers and slot reuse with events.
-    if (use_udma) {
-        prefetch_weight_kernel_udma_do(
-            stream,
-            static_cast<uint8_t*>(remote_expert.data_ptr()),
-            static_cast<uint8_t*>(prefetch_buffers.data_ptr()),
-            static_cast<uint8_t*>(experts_to_copy.data_ptr()),
-            E, H, Hp, B, block_dim, CurrentUdmaQpLayout().prefetch_qp);
-    } else {
-        prefetch_weight_kernel_do(
-            stream,
-            static_cast<uint8_t*>(remote_expert.data_ptr()),
-            static_cast<uint8_t*>(prefetch_buffers.data_ptr()),
-            static_cast<uint8_t*>(experts_to_copy.data_ptr()),
-            E, H, Hp, B, block_dim);
-    }
-#endif
     return prefetch_buffers;
 }
 
