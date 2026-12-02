@@ -30,54 +30,14 @@ def carrier_view(storage, rows: int, hidden: int):
     return storage.view(-1)[: rows * carrier_width].view(rows, carrier_width)
 
 
-class Mxfp8Wire:
-    def __init__(self):
-        self.blocks = 32
-
-    def _check(self, x, scale, wire):
-        if x.ndim != 2 or x.dtype != torch.float8_e4m3fn or not x.is_contiguous():
-            raise ValueError("Expected contiguous E4M3FN activations")
-        rows, hidden = x.shape
-        scale_bytes, _, carrier_width = wire_geometry(hidden)
-        if scale.element_size() != 1 or not scale.is_contiguous() or scale.numel() != rows * scale_bytes:
-            raise ValueError("Expected contiguous raw byte-sized group32 scales")
-        if wire.dtype != torch.bfloat16 or not wire.is_contiguous() or tuple(wire.shape) != (rows, carrier_width):
-            raise ValueError("Invalid packed carrier geometry")
-        if x.device.type not in ("npu", "privateuseone") or any(t.device != x.device for t in (scale, wire)):
-            raise ValueError("Wire tensors must be on the same NPU")
-        return rows, hidden
-
-    def pack(self, x, scale, wire):
-        rows, hidden = self._check(x, scale, wire)
-        if rows != 0:
-            torch.ops._C_ascend.moonep_wire_pack(
-                x, scale, rows, hidden, self.blocks, wire
-            )
-
-    def unpack(self, wire, x, scale):
-        self._unpack(wire, x, scale, None)
-
-    def unpack_bounded(self, wire, x, scale, rows_gm):
-        """Read the valid row count on device and preserve the remaining rows."""
-        if rows_gm.dtype != torch.int32 or rows_gm.numel() != 1 or not rows_gm.is_contiguous():
-            raise ValueError("Row bound must be one contiguous int32")
-        if rows_gm.device != x.device:
-            raise ValueError("Row bound must live on the wire device")
-        self._unpack(wire, x, scale, rows_gm)
-
-    def _unpack(self, wire, x, scale, rows_gm):
-        rows, hidden = self._check(x, scale, wire)
-        if rows != 0:
-            torch.ops._C_ascend.moonep_wire_unpack(
-                wire, rows_gm, rows, hidden, self.blocks, x, scale
-            )
-
-
 class Mxfp8Transport:
     """One in-flight dispatch per Buffer; returned tensors expire at next dispatch."""
 
-    def __init__(self, buffer, library_path=None, wire_storage=None):
+    def __init__(self, buffer, wire_storage=None):
         from .launchers import fused_mxfp8_dispatch_available
+
+        if not fused_mxfp8_dispatch_available():
+            raise RuntimeError("MoonEP MXFP8 requires a matching native extension with fused Dispatch support")
 
         ctx = buffer._require_ctx()
         buffer._ensure_shmem_views()
@@ -86,18 +46,16 @@ class Mxfp8Transport:
         self.capacity = int(ctx["S"])
         self.rows = int(ctx["NvS"])
         _, wire_bytes, carrier_width = wire_geometry(self.hidden)
-        self.fused = library_path is None and fused_mxfp8_dispatch_available()
-        self.wire = None if self.fused else Mxfp8Wire()
         device = ctx["hidden_buf"].device
         self.packet = None
-        if not self.fused or ctx["_dispatch_use_udma"]:
+        if ctx["_dispatch_use_udma"]:
             self.packet = (
                 carrier_view(wire_storage, self.capacity, self.hidden)
                 if wire_storage is not None
                 else torch.empty(self.capacity, carrier_width, dtype=torch.bfloat16, device=device)
             )
-        self.received = carrier_view(ctx["hidden_buf_local"], self.rows, self.hidden)
-        self.wire_ctx = dict(ctx, H=carrier_width, hidden_buf=self.received, hidden_buf_local=self.received)
+        received = carrier_view(ctx["hidden_buf_local"], self.rows, self.hidden)
+        self.wire_ctx = dict(ctx, H=carrier_width, hidden_buf=received, hidden_buf_local=received)
         self.activation = torch.empty(self.rows, self.hidden, dtype=torch.float8_e4m3fn, device=device)
         self.scales = None
         self.weights = None
@@ -106,8 +64,7 @@ class Mxfp8Transport:
 
     def dispatch(self, hidden, route_weights_sk, topk_experts_sk, tokens_per_expert, *, num_tokens=None, quantize=None):
         import torch_npu
-        from .dispatch import launch_dispatch
-        from .launchers import _env_use_udma
+        from .launchers import _env_use_udma, launch_fused_mxfp8_dispatch
         from .planning import run_dispatch_planning
 
         ctx = self.buffer._require_ctx()
@@ -162,19 +119,11 @@ class Mxfp8Transport:
         if self.scales.dtype != activation_scales.dtype:
             raise ValueError("Quantizer scale dtype changed")
 
-        # Both transport paths consume the unpack bound directly from device memory.
         row_bound = cu_seqlens.reshape(-1)[-1:]
-        if self.fused:
-            from .launchers import launch_fused_mxfp8_dispatch
-
-            launch_fused_mxfp8_dispatch(
-                self.wire_ctx, quantized_hidden, activation_scales, self.activation, self.scales,
-                row_bound, self.packet, route_weights_sk, plan,
-            )
-        else:
-            self.wire.pack(quantized_hidden, activation_scales, self.packet[:valid_tokens])
-            launch_dispatch(self.wire_ctx, self.packet, route_weights_sk, plan)
-            self.wire.unpack_bounded(self.received, self.activation, self.scales, row_bound)
+        launch_fused_mxfp8_dispatch(
+            self.wire_ctx, quantized_hidden, activation_scales, self.activation, self.scales,
+            row_bound, self.packet, route_weights_sk, plan,
+        )
 
         if route_weights_sk is not None:
             if self.weights is None:
@@ -185,7 +134,7 @@ class Mxfp8Transport:
             print(
                 f"[moonep-activation-transport r{ctx['rank']}] mode=mxfp8 backend={backend} "
                 f"logical_h={self.hidden} carrier_h={self.wire_ctx['H']} row_bytes={self.wire_bytes} "
-                f"scale_group=32 quant_once=1 fused_wire={int(self.fused)}",
+                "scale_group=32 quant_once=1 fused_wire=1",
                 flush=True,
             )
             self.activation_logged = True

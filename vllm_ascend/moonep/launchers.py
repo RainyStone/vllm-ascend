@@ -169,7 +169,10 @@ def launch_dispatch_op(
 def fused_mxfp8_dispatch_available() -> bool:
     global _DISPATCH
     if _DISPATCH is None:
-        _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
+        try:
+            _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
+        except RuntimeError:
+            return False
     return hasattr(_DISPATCH, "compute_mxfp8")
 
 

@@ -11,24 +11,6 @@ void CombinePublish(const at::Tensor& source, const std::optional<at::Tensor>& c
     EXEC_NPU_CMD(aclnnMoonepCombinePublish, source, counts,
                  clear_tail, destination);
 }
-void WirePack(const at::Tensor& activation, const at::Tensor& scale,
-              int64_t rows, int64_t hidden, int64_t blocks, at::Tensor& wire)
-{
-    auto activation_bytes = ByteView(activation);
-    auto scale_bytes = ByteView(scale);
-    auto wire_bytes = ByteView(wire);
-    EXEC_NPU_CMD(aclnnMoonepWirePack, activation_bytes, scale_bytes, rows, hidden, blocks, wire_bytes);
-}
-
-void WireUnpack(const at::Tensor& wire, const std::optional<at::Tensor>& row_bound,
-                int64_t rows, int64_t hidden, int64_t blocks, at::Tensor& activation, at::Tensor& scale)
-{
-    auto activation_bytes = ByteView(activation);
-    auto scale_bytes = ByteView(scale);
-    auto wire_bytes = ByteView(wire);
-    EXEC_NPU_CMD(aclnnMoonepWireUnpack, wire_bytes, row_bound, rows, hidden, blocks,
-                 activation_bytes, scale_bytes);
-}
 int64_t HomeGmmCoreCount()
 {
     int32_t device = 0;
@@ -64,11 +46,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
 {
     library.def("moonep_combine_publish(Tensor source, Tensor? counts, bool clear_tail, Tensor(a!) destination) -> ()");
     library.impl("moonep_combine_publish", torch::kPrivateUse1, &CombinePublish);
-    library.def("moonep_wire_pack(Tensor activation, Tensor scale, int rows, int hidden, int blocks, Tensor(a!) wire) -> ()");
-    library.impl("moonep_wire_pack", torch::kPrivateUse1, &WirePack);
-    library.def("moonep_wire_unpack(Tensor wire, Tensor? row_bound, int rows, int hidden, int blocks, "
-                "Tensor(a!) activation, Tensor(b!) scale) -> ()");
-    library.impl("moonep_wire_unpack", torch::kPrivateUse1, &WireUnpack);
     library.def("moonep_home_gmm_core_count() -> int", &HomeGmmCoreCount);
     library.def("moonep_home_gmm_bf16(Tensor x, Tensor weight, Tensor counts, int[] config, "
                 "bool transposed, bool nz, Tensor(a!) output) -> ()");
