@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
 #include "csrc/common/check.h"
 #include "csrc/shmem_instance.h"
@@ -83,7 +84,8 @@ torch::Tensor LaunchPrefetch(
     }();
 
     const int64_t qp = use_udma ? CurrentUdmaQpLayout().prefetch_qp : -1;
-    EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, experts_to_copy, block_dim, qp, use_udma, prefetch_buffers);
+    const auto plan = use_udma ? ByteView(experts_to_copy) : experts_to_copy;
+    EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, plan, block_dim, qp, use_udma, prefetch_buffers);
     return prefetch_buffers;
 }
 

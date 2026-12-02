@@ -10,10 +10,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
 {
     const auto* source = context->GetInputShape(0);
     const auto* plan = context->GetInputShape(1);
+    const auto* plan_desc = context->GetInputDesc(1);
     const auto* dest = context->GetOutputShape(0);
     const auto* attrs = context->GetAttrs();
     auto* data = context->GetTilingData<MoonepPrefetchTiling>();
-    if (source == nullptr || plan == nullptr || dest == nullptr || attrs == nullptr || data == nullptr) {
+    if (source == nullptr || plan == nullptr || plan_desc == nullptr || dest == nullptr ||
+        attrs == nullptr || data == nullptr) {
         return ge::GRAPH_FAILED;
     }
     const auto& src = source->GetOriginShape();
@@ -23,8 +25,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     if (src.GetDim(0) <= 0 || src.GetDim(1) <= 0 || src.GetDim(2) <= 0 || dst.GetDim(0) <= 0 ||
-        src.GetDim(1) != dst.GetDim(1) || src.GetDim(2) != dst.GetDim(2) ||
-        selection.GetDim(0) != dst.GetDim(0)) {
+        src.GetDim(1) != dst.GetDim(1) || src.GetDim(2) != dst.GetDim(2)) {
         return ge::GRAPH_FAILED;
     }
     const auto* blocks = attrs->GetAttrPointer<int64_t>(0);
@@ -35,7 +36,14 @@ ge::graphStatus Tile(gert::TilingContext* context)
         qp == nullptr || *qp < -1 || udma == nullptr || workspace == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    *data = {src.GetDim(0), src.GetDim(1), src.GetDim(2), dst.GetDim(0), *qp, *udma};
+    const auto expected_dtype = *udma ? ge::DT_UINT8 : ge::DT_INT32;
+    const auto plan_elements_per_id = *udma ? static_cast<int64_t>(sizeof(int32_t)) : 1;
+    const int64_t plan_size = selection.GetDim(0);
+    if (plan_desc->GetDataType() != expected_dtype || plan_size % plan_elements_per_id != 0 ||
+        plan_size / plan_elements_per_id != dst.GetDim(0)) {
+        return ge::GRAPH_FAILED;
+    }
+    *data = {src.GetDim(0), src.GetDim(1), src.GetDim(2), dst.GetDim(0), *qp};
     context->SetBlockDim(static_cast<uint32_t>(*blocks));
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
