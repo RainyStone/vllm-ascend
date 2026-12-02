@@ -807,6 +807,8 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
+        if self.enable_moonep and not is_950():
+            raise ValueError("enable_moonep requires Ascend950 (A5).")
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):

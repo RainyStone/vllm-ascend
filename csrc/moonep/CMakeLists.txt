@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 
+set(ASCEND_MOONEP_BISHENG_ARCH "a5" CACHE STRING "MoonEP device architecture")
+set_property(CACHE ASCEND_MOONEP_BISHENG_ARCH PROPERTY STRINGS a5)
+if(NOT ASCEND_MOONEP_BISHENG_ARCH STREQUAL "a5")
+    message(FATAL_ERROR "MoonEP supports Ascend950 only, got ${ASCEND_MOONEP_BISHENG_ARCH}")
+endif()
+
 # CANN environment.
 if(NOT DEFINED ASCEND_HOME_PATH)
     if(DEFINED ENV{ASCEND_HOME_PATH})
@@ -37,16 +43,6 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-set(ASCEND_MOONEP_BISHENG_ARCH "a2" CACHE STRING "Target architecture: a2 or a5")
-set_property(CACHE ASCEND_MOONEP_BISHENG_ARCH PROPERTY STRINGS a2 a5)
-if(ASCEND_MOONEP_BISHENG_ARCH STREQUAL "a5")
-    set(ASCEND_MOONEP_CATLASS_ARCH 3510)
-elseif(ASCEND_MOONEP_BISHENG_ARCH STREQUAL "a2")
-    set(ASCEND_MOONEP_CATLASS_ARCH 2201)
-else()
-    message(FATAL_ERROR "Unsupported ASCEND_MOONEP_BISHENG_ARCH=${ASCEND_MOONEP_BISHENG_ARCH}")
-endif()
-
 # SHMEM is managed as a submodule and built into 3rdparty/shmem/install by default.
 set(ASCEND_MOONEP_SHMEM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../third_party/shmem" CACHE PATH "SHMEM source directory")
 execute_process(
@@ -71,7 +67,7 @@ endif()
 if(NOT EXISTS "${SHMEM_HOME_PATH}/shmem/include/shmem.h")
     message(FATAL_ERROR
         "SHMEM installation not found under ${SHMEM_HOME_PATH}. "
-        "Run scripts/build_shmem.sh first.")
+        "Run csrc/moonep/build_shmem.sh first.")
 endif()
 
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
@@ -97,7 +93,7 @@ ascend_moonep_add_kernel_library(
         include
         kernels
     COMPILE_DEFINITIONS
-        CATLASS_ARCH=${ASCEND_MOONEP_CATLASS_ARCH}
+        CATLASS_ARCH=3510
         USE_SIMT
 )
 

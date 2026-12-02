@@ -1,5 +1,5 @@
 """
-MoonEP expert-parallel communication runtime for Ascend NPUs.
+MoonEP expert-parallel communication runtime for Ascend950 (A5).
 
 Two usage paths share this package:
 

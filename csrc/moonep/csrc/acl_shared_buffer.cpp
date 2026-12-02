@@ -12,7 +12,6 @@
 
 #include "acl/acl.h"
 #include "shmem.h"
-#include "ascend_moonep/kernels/launch.h"
 
 namespace ascend_moonep {
 
@@ -37,18 +36,6 @@ InitPath g_init_path = InitPath::NONE;
 int g_finalize_failure_rc = 0;
 // Published only after successful collective init; immutable until finalize.
 UdmaQpLayout g_udma_qp_layout;
-
-void ValidateUdmaPrefetchOverlap(bool enabled) {
-    if (!enabled) {
-        return;
-    }
-#if !defined(VLLM_MOONEP_ACLNN)
-    TORCH_CHECK(prefetch_udma_direct_qp_supported(),
-                "UDMA prefetch overlap requires an Ascend950 direct-mode kernel build");
-#endif
-    // Prefetch is barrier-free unconditionally; direct-QP capability is
-    // still mandatory before dedicated overlap queues may be initialized.
-}
 
 static_assert(sizeof(aclshmemx_buffer_optional_attr_t) == 64,
               "unexpected aclshmemx_buffer_optional_attr_t ABI size");
@@ -464,14 +451,7 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source
     TORCH_CHECK(size > 0 && size % gran == 0,
                 "vmm source size must be a positive multiple of granularity ",
                 gran, ", got ", size);
-    // Ascend950（Fabric）：同一物理句柄只能导出一次。buffer-backed shmem init 若
-    // 在 descriptor 里收到 fabric_handle 就**不再 re-export**（见 shmem 的
-    // ExportUserBufferHeap：has_fabric_handle 时直接用传入值），所以这里直接导出
-    // Fabric V2 handle 交给 init_with_buffers；不再导 legacy V1。910/legacy 才导出
-    // V1 shareable（供框架 legacy arena 登记用）。
-    const char* soc = aclrtGetSocName();
-    const bool fabric_soc = soc != nullptr &&
-        std::string(soc).find("950") != std::string::npos;
+    // 导出一次 Fabric V2 句柄，SHMEM 初始化直接使用 descriptor 中的句柄。
     int64_t handle = 0;
     int64_t va = 0;
     bool mapped = false;
@@ -481,12 +461,7 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source
         acl_vmm_map(va, size, handle, 0);
         mapped = true;
         acl_vmm_set_access(va, size, device_id);
-        if (fabric_soc) {
-            std::string fabric = acl_vmm_export_fabric(handle);
-            return {va, handle, 0, size, std::move(fabric)};
-        }
-        const int64_t shareable = acl_vmm_export_shareable(handle);
-        return {va, handle, shareable, size, std::string()};
+        return {va, handle, 0, size, acl_vmm_export_fabric(handle)};
     } catch (...) {
         if (mapped) {
             try { acl_vmm_unmap(va); } catch (...) {}
@@ -577,7 +552,6 @@ static int init_with_buffers_impl(
     uint32_t qp_count,
     bool prefetch_overlap) {
     const auto layout = MakeUdmaQpLayout(enable_udma, qp_count, prefetch_overlap);
-    ValidateUdmaPrefetchOverlap(prefetch_overlap);
     if (!acquire_init_path(path)) {
         TORCH_CHECK(SameUdmaQpLayout(layout, g_udma_qp_layout),
                     "SHMEM already initialized with a different UDMA QP layout; restart required");
@@ -718,7 +692,6 @@ const UdmaQpLayout& CurrentUdmaQpLayout() {
 std::vector<int64_t> acl_shmem_plan_udma_qp_layout(
     bool enable_udma, uint32_t qp_count, bool prefetch_overlap) {
     const auto layout = MakeUdmaQpLayout(enable_udma, qp_count, prefetch_overlap);
-    ValidateUdmaPrefetchOverlap(prefetch_overlap);
     return {layout.qp_count, layout.dispatch_qp_count, layout.prefetch_qp};
 }
 

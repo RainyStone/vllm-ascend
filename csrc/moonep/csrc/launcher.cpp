@@ -3,26 +3,18 @@
 #include <acl/acl.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
-#include "ascend_moonep/kernels/launch.h"
 #include "csrc/common/check.h"
 
-#if defined(VLLM_MOONEP_ACLNN)
 #include <array>
 
 #include "aclnn_buffer.h"
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#endif
 
 namespace {
 
 aclrtStream GetCurrentAclStream() {
     return c10_npu::getCurrentNPUStream().stream();
 }
-
-uint8_t* BytePtr(void* ptr) {
-    return static_cast<uint8_t*>(ptr);
-}
-
 
 }  // namespace
 
@@ -40,7 +32,6 @@ void LaunchMoonEPDispatchKernel(
     torch::Tensor hidden_buf,
     torch::Tensor route_weights_buf,
     const ascend_moonep::MoonEPDispatchTilingData& tiling) {
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_hidden_sh = ByteView(hidden_sh);
     auto buf_route_weights = ByteView(route_weights);
     auto buf_dst = ByteView(dst);
@@ -57,21 +48,6 @@ void LaunchMoonEPDispatchKernel(
     EXEC_NPU_CMD(aclnnMoonepDispatch,
         buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf);
-#else
-    aclrtStream stream = GetCurrentAclStream();
-    moonep_dispatch_kernel_do(
-        stream,
-        BytePtr(hidden_sh.data_ptr()),
-        BytePtr(route_weights.data_ptr()),
-        BytePtr(dst.data_ptr()),
-        BytePtr(dup_groups.data_ptr()),
-        BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()),
-        BytePtr(hidden_buf.data_ptr()),
-        BytePtr(route_weights_buf.data_ptr()),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)));
-#endif
 }
 
 void LaunchMoonEPDispatchUdmaKernel(
@@ -86,7 +62,6 @@ void LaunchMoonEPDispatchUdmaKernel(
     torch::Tensor sync_buffer,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
     uint64_t magic) {
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_hidden_sh = ByteView(hidden_sh);
     auto buf_route_weights = ByteView(route_weights);
     auto buf_dst = ByteView(dst);
@@ -105,23 +80,6 @@ void LaunchMoonEPDispatchUdmaKernel(
     EXEC_NPU_CMD(aclnnMoonepDispatchUdma,
         buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf, buf_sync_buffer);
-#else
-    aclrtStream stream = GetCurrentAclStream();
-    moonep_dispatch_udma_kernel_do(
-        stream,
-        BytePtr(hidden_sh.data_ptr()),
-        BytePtr(route_weights.data_ptr()),
-        BytePtr(dst.data_ptr()),
-        BytePtr(dup_groups.data_ptr()),
-        BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()),
-        BytePtr(hidden_buf.data_ptr()),
-        BytePtr(route_weights_buf.data_ptr()),
-        BytePtr(sync_buffer.data_ptr()),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)),
-        magic);
-#endif
 }
 
 void LaunchMoonEPMxfp8DispatchKernel(
@@ -141,7 +99,6 @@ void LaunchMoonEPMxfp8DispatchKernel(
     const torch::Tensor& sync_buffer,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
     uint64_t magic) {
-#if defined(VLLM_MOONEP_ACLNN)
     const auto buf_dup_groups = ByteView(dup_groups);
     const auto buf_dup_loffs = ByteView(dup_loffs);
     const auto buf_dup_counts = ByteView(dup_counts);
@@ -186,28 +143,6 @@ void LaunchMoonEPMxfp8DispatchKernel(
         buf_input, buf_input_scales, buf_row_bound, buf_weights, buf_dst,
         buf_dup_groups, buf_dup_loffs, buf_dup_counts, launch_config, buf_output, buf_output_scales, buf_packed_input, buf_hidden_buf,
         buf_weights_buf, buf_sync_buffer);
-#else
-    const auto stream = GetCurrentAclStream();
-    auto* params = reinterpret_cast<uint8_t*>(
-        const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling));
-    auto* groups = dup_groups.defined() ? BytePtr(dup_groups.data_ptr()) : nullptr;
-    auto* loffs = dup_loffs.defined() ? BytePtr(dup_loffs.data_ptr()) : nullptr;
-    auto* counts = dup_counts.defined() ? BytePtr(dup_counts.data_ptr()) : nullptr;
-    if (packed_input) {
-        moonep_dispatch_mxfp8_udma_kernel_do(
-            stream, BytePtr(input.data_ptr()), BytePtr(input_scales.data_ptr()),
-            BytePtr(output.data_ptr()), BytePtr(output_scales.data_ptr()), BytePtr(row_bound.data_ptr()),
-            BytePtr(packed_input->data_ptr()), BytePtr(weights.data_ptr()), BytePtr(dst.data_ptr()),
-            groups, loffs, counts, BytePtr(hidden_buf.data_ptr()), BytePtr(weights_buf.data_ptr()), BytePtr(sync_buffer.data_ptr()),
-            params, magic);
-    } else {
-        moonep_dispatch_mxfp8_mte_kernel_do(
-            stream, BytePtr(input.data_ptr()), BytePtr(input_scales.data_ptr()),
-            BytePtr(output.data_ptr()), BytePtr(output_scales.data_ptr()), BytePtr(row_bound.data_ptr()),
-            BytePtr(weights.data_ptr()), BytePtr(dst.data_ptr()), groups, loffs, counts,
-            BytePtr(hidden_buf.data_ptr()), BytePtr(weights_buf.data_ptr()), params);
-    }
-#endif
 }
 
 void LaunchMoonEPDispatchUdmaProfileKernel(
@@ -223,7 +158,6 @@ void LaunchMoonEPDispatchUdmaProfileKernel(
     torch::Tensor profile_cycles,
     const ascend_moonep::MoonEPDispatchTilingData& tiling,
     uint64_t magic) {
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_hidden_sh = ByteView(hidden_sh);
     auto buf_route_weights = ByteView(route_weights);
     auto buf_dst = ByteView(dst);
@@ -244,24 +178,6 @@ void LaunchMoonEPDispatchUdmaProfileKernel(
         buf_hidden_sh, buf_route_weights, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, launch_config, buf_hidden_buf, buf_route_weights_buf, buf_sync_buffer,
         buf_profile_cycles);
-#else
-    aclrtStream stream = GetCurrentAclStream();
-    moonep_dispatch_udma_profile_kernel_do(
-        stream,
-        BytePtr(hidden_sh.data_ptr()),
-        BytePtr(route_weights.data_ptr()),
-        BytePtr(dst.data_ptr()),
-        BytePtr(dup_groups.data_ptr()),
-        BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()),
-        BytePtr(hidden_buf.data_ptr()),
-        BytePtr(route_weights_buf.data_ptr()),
-        BytePtr(sync_buffer.data_ptr()),
-        BytePtr(profile_cycles.data_ptr()),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)),
-        magic);
-#endif
 }
 
 void LaunchPlanningKernel(
@@ -289,7 +205,6 @@ void LaunchPlanningKernel(
     const c10::optional<torch::Tensor>& local_counts) {
     TORCH_CHECK(symmetric_buffer != nullptr,
                 "planning symmetric_buffer must not be null");
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_topk_idx = ByteView(topk_idx);
     auto buf_local_counts = local_counts ? ByteView(*local_counts) : at::Tensor{};
     auto buf_symmetric_buffer = ByteView(symmetric_buffer, symmetric_buffer_bytes);
@@ -321,33 +236,6 @@ void LaunchPlanningKernel(
         buf_cu_seqlens, buf_experts_to_copy, buf_dup_groups, buf_dup_loffs, buf_dup_counts,
         buf_tpe_all, buf_tpe_prefix, buf_balance, buf_z_tensor, buf_alloc_tensor,
         buf_alloc_cumsum, buf_expert_offsets, buf_core_expert_counts, buf_dup_workspace, buf_dup_key_workspace);
-#else
-    aclrtStream stream = GetCurrentAclStream();
-    planning_kernel_with_local_counts_do(
-        stream,
-        BytePtr(topk_idx.data_ptr()),
-        BytePtr(symmetric_buffer),
-        BytePtr(dst.data_ptr()),
-        BytePtr(cu_seqlens.data_ptr()),
-        BytePtr(experts_to_copy.data_ptr()),
-        BytePtr(dup_groups.data_ptr()),
-        BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()),
-        BytePtr(tpe_all.data_ptr()),
-        BytePtr(tpe_prefix.data_ptr()),
-        BytePtr(balance.data_ptr()),
-        BytePtr(z_tensor.data_ptr()),
-        BytePtr(alloc_tensor.data_ptr()),
-        BytePtr(alloc_cumsum.data_ptr()),
-        BytePtr(expert_offsets.data_ptr()),
-        BytePtr(core_expert_counts.data_ptr()),
-        BytePtr(dup_workspace.data_ptr()),
-        BytePtr(dup_key_workspace.data_ptr()),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::PlanningTilingData*>(&tiling)),
-        ffts_addr,
-        local_counts ? static_cast<uint8_t*>(local_counts->data_ptr()) : nullptr);
-#endif
 }
 
 void LaunchMoonEPCombineWeightedKernel(
@@ -355,7 +243,6 @@ void LaunchMoonEPCombineWeightedKernel(
     torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
     torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
     const ascend_moonep::MoonEPCombineTilingData& tiling) {
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_hidden_buf = ByteView(hidden_buf);
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_dst = ByteView(dst);
@@ -372,15 +259,6 @@ void LaunchMoonEPCombineWeightedKernel(
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
         buf_hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, launch_config, buf_hidden_sk_out);
-#else
-    moonep_combine_weighted_kernel_do(
-        GetCurrentAclStream(), BytePtr(hidden_buf.data_ptr()),
-        BytePtr(source_topk_weights_sk.data_ptr()), BytePtr(dst.data_ptr()),
-        BytePtr(dup_groups.data_ptr()), BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()), BytePtr(hidden_sk_out.data_ptr()),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPCombineTilingData*>(&tiling)));
-#endif
 }
 
 void LaunchMoonEPUdmaWeightedCombineKernel(
@@ -405,7 +283,6 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     TORCH_CHECK(bandwidth_scratch != nullptr,
                 "bandwidth_scratch must not be null");
 
-#if defined(VLLM_MOONEP_ACLNN)
     auto buf_hidden_nvsh = ByteView(hidden_nvsh);
     auto buf_route_weights_nvs = ByteView(route_weights_nvs);
     auto buf_dst = ByteView(dst);
@@ -428,25 +305,4 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
         buf_hidden_nvsh, buf_route_weights_nvs, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, buf_source_topk_weights_sk, launch_config, buf_output_sh, buf_output_sk,
         buf_sync_buffer, buf_local_workspace, buf_bandwidth_scratch, buf_normalized_dst);
-#else
-    aclrtStream stream = GetCurrentAclStream();
-    moonep_udma_combine_weighted_kernel_do(
-        stream,
-        BytePtr(hidden_nvsh.data_ptr()),
-        BytePtr(route_weights_nvs.data_ptr()),
-        BytePtr(sync_buffer.data_ptr()),
-        BytePtr(dst.data_ptr()),
-        BytePtr(dup_groups.data_ptr()),
-        BytePtr(dup_loffs.data_ptr()),
-        BytePtr(dup_counts.data_ptr()),
-        BytePtr(output_sh.data_ptr()),
-        BytePtr(output_sk.data_ptr()),
-        BytePtr(local_workspace),
-        BytePtr(bandwidth_scratch),
-        reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(&tiling)),
-        invocation_magic,
-        BytePtr(source_topk_weights_sk.data_ptr()),
-        BytePtr(normalized_dst));
-#endif
 }

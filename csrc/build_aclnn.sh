@@ -260,7 +260,7 @@ log_selected_ops
 
   : "${ROOT_DIR:?ROOT_DIR is not set}"
 
-  if [[ "$SOC_ARG" == ascend950 || "$SOC_ARG" == ascend910* ]]; then
+  if [[ "$SOC_ARG" == ascend950 ]]; then
     bash "${ROOT_DIR}/csrc/moonep/build_shmem.sh" "$SOC_ARG"
   fi
 

@@ -150,8 +150,6 @@ ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_do(
     int64_t num_slots,
     int64_t block_dim);
 
-ASCEND_MOONEP_EXPORT bool prefetch_udma_direct_qp_supported();
-
 ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
     void* stream,
     uint8_t* remote_expert,

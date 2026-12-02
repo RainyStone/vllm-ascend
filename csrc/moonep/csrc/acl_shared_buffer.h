@@ -69,10 +69,8 @@ int64_t acl_vmm_import_shareable(int64_t shareable, int64_t device_id);
 // 返回 64 字节 aclrtMemFabricHandle 的原始字节。
 std::string acl_vmm_export_fabric(int64_t handle);
 // 高层事务：malloc→reserve→map→set_access→export（任一步失败回滚 unmap→release→free）。
-// 返回 (source_va, mem_handle, shareable_handle, size, fabric_bytes)：
-//   - Ascend950（Fabric）：shareable_handle=0（不导 V1），fabric_bytes 为 64B Fabric
-//     handle（shmem init_with_buffers 直接用它，不再 re-export）；
-//   - 910/legacy：shareable_handle 为 V1，fabric_bytes 为空。
+// 返回 (source_va, mem_handle, 0, size, fabric_bytes)。第三个字段保留用于接口兼容。
+// fabric_bytes 是供 SHMEM 初始化使用的 64 字节 Fabric V2 句柄。
 std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source(
     int64_t size, int64_t device_id);
 void acl_vmm_free_source(int64_t va, int64_t handle);

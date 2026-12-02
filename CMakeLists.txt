@@ -270,6 +270,6 @@ else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
 
-if(SOC_VERSION MATCHES "^ascend(950|910)")
+if(SOC_VERSION MATCHES "^ascend950")
   include(csrc/moonep/cmake/vllm_moonep.cmake)
 endif()

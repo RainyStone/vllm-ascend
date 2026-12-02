@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
+soc_version=${1:-ascend950}
+if [[ "$soc_version" != ascend950* ]]; then
+    echo "MoonEP SHMEM requires Ascend950, got $soc_version" >&2
+    exit 1
+fi
+
 RUNTIME_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "${RUNTIME_DIR}/../.." && pwd)
 SUBMODULE=csrc/third_party/shmem
@@ -17,10 +23,6 @@ else
     git -C "${SHMEM_DIR}" apply --reverse --check "${PATCH}"
 fi
 
-args=()
-if [[ "${1:-}" == ascend950* ]]; then
-    args=(-soc_type Ascend950)
-fi
 cd "${SHMEM_DIR}"
-bash scripts/build.sh "${args[@]}"
+bash scripts/build.sh -soc_type Ascend950
 test -s install/shmem/lib/libshmem.so

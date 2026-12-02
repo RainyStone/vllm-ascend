@@ -1,6 +1,12 @@
 # MoonEP on vLLM Ascend main
 
-## Current main2main baseline
+## Current build
+
+MoonEP is available on Ascend950 (A5). The vLLM Ascend build includes the
+MoonEP CANN operators, native extension and pinned SHMEM runtime. The
+integration uses the bundled `vllm_ascend.moonep` package.
+
+## Historical main2main baseline
 
 The integration branch `moonep_main` replays the six MoonEP commits through
 `moonep_v0.30.0` (`8d173bb61238`) on vllm-ascend main (`4e11513255d8`).
@@ -109,8 +115,7 @@ MoonEP allocates one set of symmetric communication buffers for the largest
 capacity in each expert geometry. Smaller capacities use prefix views of these
 buffers and retain their own planning grid, route indices and cached outputs.
 Ranks select the smallest configured capacity that fits the shared step token
-count. When that count is unavailable, all ranks use the largest capacity. This requires an
-`ascend-moonep` SDK with `Buffer.create_capacity_pool` support.
+count. When that count is unavailable, all ranks use the largest capacity.
 
 The engine switch defaults to false. MoonEP also reads these environment
 parameters:
@@ -127,8 +132,8 @@ parameters:
 | MOONEP_POOL_MAX_TIER_COUNT | 32 |
 | MOONEP_POOL_MEMORY_BUDGET_MB | 2048 MiB per-shape estimate, not a global VRAM limit |
 
-SDK-owned planning/deduplication and barrier settings remain documented in
-the companion SDK. Collective settings must agree across EP ranks.
+MoonEP planning settings are documented with the native operators in `csrc/moonep/README.md`.
+Collective settings must agree across EP ranks.
 UDMA overlap retains the dedicated-QP requirement. The existing SDK runtime
 rejects expandable NPU allocator segments; keep
 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` for MoonEP.
@@ -138,9 +143,9 @@ rejects expandable NPU allocator segments; keep
 SHMEM's device-state getter must have local symbol binding when memfabric is
 loaded in the same worker. Both libraries otherwise export the legacy
 `HybmGetInitDeviceId()` name, allowing SHMEM to read memfabric's uninitialized
-device number and fail initialization. The SDK applies the SHMEM internal visibility patch at build time. It also applies
-a device-ID normalization patch for SHMEM user buffers. Build the SDK with both
-patches and keep memfabric normally importable.
+device number and fail initialization. The integrated build applies the SHMEM
+internal visibility patch at build time. The companion SDK used for the
+v0.30.0 migration also applied a device-ID normalization patch.
 
 ## Previous v0.30.0 validation environment
 

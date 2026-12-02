@@ -285,7 +285,6 @@ class cmake_build_ext(build_ext):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
         # add CMAKE_INSTALL_PATH
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
-        self.moonep_install_dir = Path(install_path) / "moonep"
 
         cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
 
@@ -295,6 +294,7 @@ class cmake_build_ext(build_ext):
             "310p": "ascend310p1",
         }
         CANN_SOC_VERSION = soc_version_map.get(envs.SOC_VERSION, envs.SOC_VERSION)
+        self.moonep_install_dir = Path(install_path) / "moonep" if CANN_SOC_VERSION.startswith("ascend950") else None
         cmake_args += [f"-DSOC_VERSION={CANN_SOC_VERSION}"]
 
         # Override the base directory for FetchContent downloads to $ROOT/.deps
@@ -392,7 +392,11 @@ class cmake_build_ext(build_ext):
         # Keep the extension and its private libraries in the Python
         # subpackage. The native extension resolves its dependencies via $ORIGIN/lib.
         moonep_dst = Path(self.build_lib) / "vllm_ascend" / "moonep"
-        if self.moonep_install_dir.is_dir() and self.moonep_install_dir.resolve() != moonep_dst.resolve():
+        if (
+            self.moonep_install_dir is not None
+            and self.moonep_install_dir.is_dir()
+            and self.moonep_install_dir.resolve() != moonep_dst.resolve()
+        ):
             import shutil
 
             for native_lib in self.moonep_install_dir.rglob("*.so*"):

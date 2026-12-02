@@ -256,8 +256,8 @@ class VmmAllocation:
     对照 ``moonep.ascend_vmm.AscendPhysicalAllocation``：
       - ``source_va``        : 登记进对称 arena 的映射 VA（注册一次）
       - ``mem_handle``       : 原始 ``aclrtMallocPhysical`` 句柄（即 ``owned_handle``）
-      - ``shareable_handle`` : 为 descriptor 导出的 legacy V1 shareable 句柄
-      - ``fabric_handle``    : Fabric V2 句柄（legacy-V1 路径下为 None）
+      - ``shareable_handle`` : 兼容字段，MoonEP 分配时传 0
+      - ``fabric_handle_bytes`` : 供 SHMEM 初始化使用的 Fabric V2 句柄
       - ``size``             : 字节数
     ``destroy()`` 按依赖顺序释放：unmap -> release -> free_physical（VMM 逆操作，
     不是 ``aclshmem_free``）。
@@ -268,8 +268,7 @@ class VmmAllocation:
         self.source_va = int(source_va)
         self.mem_handle = mem_handle
         self.shareable_handle = int(shareable_handle) if shareable_handle else None
-        # 64B aclrtMemFabricHandle 原始字节（Ascend950）；shmem init_with_buffers
-        # 收到后直接用它，不再 re-export。910/legacy 为空。
+        # SHMEM 初始化直接使用传入的 64 字节 Fabric V2 句柄。
         self.fabric_handle_bytes = bytes(fabric_handle_bytes or b"")
         self.size = int(size)
         self.device_id = int(device_id)
@@ -466,10 +465,7 @@ def _alloc_vmm_source_split_id(alloc_size: int, malloc_device: int,
         acl_vmm_map(va, alloc_size, handle, 0)
         mapped = True
         acl_vmm_set_access(va, alloc_size, access_device)
-        soc = torch.npu.get_device_name(malloc_device) or ""
-        if "950" in soc:
-            return va, handle, 0, alloc_size, acl_vmm_export_fabric(handle)
-        return va, handle, acl_vmm_export_shareable(handle), alloc_size, b""
+        return va, handle, 0, alloc_size, acl_vmm_export_fabric(handle)
     except Exception:
         if mapped:
             try:

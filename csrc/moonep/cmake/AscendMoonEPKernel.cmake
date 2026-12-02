@@ -49,34 +49,17 @@ function(ascend_moonep_add_kernel_library TARGET)
         message(FATAL_ERROR "${TARGET}: SOURCES must not be empty")
     endif()
 
-    set(FFTS_COMPILE_FLAG)
-    set(FFTS_COMPILE_DEFINITION)
-    if(ASCEND_MOONEP_BISHENG_ARCH STREQUAL "a5")
-        set(CCE_AICORE_ARCH_BASE dav-c310)
-        set(ASCEND_NPU_ARCH dav-3510)
-    elseif(ASCEND_MOONEP_BISHENG_ARCH STREQUAL "a2")
-        set(CCE_AICORE_ARCH_BASE dav-c220)
-        set(ASCEND_NPU_ARCH dav-2201)
-        set(FFTS_COMPILE_DEFINITION FFTS_CONFIG=1)
-        if(ASCEND_MOONEP_USE_XASC)
-            set(FFTS_COMPILE_FLAG --cce-auto-set-ffts=false)
-        endif()
-    else()
-        message(FATAL_ERROR "Unsupported ASCEND_MOONEP_BISHENG_ARCH=${ASCEND_MOONEP_BISHENG_ARCH}")
-    endif()
-
     if(ASCEND_MOONEP_USE_XASC)
         set(ASCENDC_DRIVER_COMPILE_OPTIONS
             -xasc
-            "--npu-arch=${ASCEND_NPU_ARCH}"
+            "--npu-arch=dav-3510"
             --cce-auto-infer-kernel-type=false
-            ${FFTS_COMPILE_FLAG}
         )
         set(ASCENDC_DRIVER_LINK_OPTIONS)
     else()
         set(ASCENDC_DRIVER_COMPILE_OPTIONS
             -xcce
-            "--cce-aicore-arch=${CCE_AICORE_ARCH_BASE}"
+            "--cce-aicore-arch=dav-c310"
             "SHELL:-mllvm -cce-aicore-stack-size=0x8000"
             "SHELL:-mllvm -cce-aicore-function-stack-size=0x8000"
             "SHELL:-mllvm -cce-aicore-record-overflow=true"
@@ -84,7 +67,7 @@ function(ascend_moonep_add_kernel_library TARGET)
             "SHELL:-mllvm -cce-aicore-dcci-insert-for-scalar=false"
         )
         set(ASCENDC_DRIVER_LINK_OPTIONS
-            "--cce-aicore-arch=${CCE_AICORE_ARCH_BASE}"
+            "--cce-aicore-arch=dav-c310"
         )
     endif()
 
@@ -277,7 +260,6 @@ function(ascend_moonep_add_kernel_library TARGET)
     target_compile_definitions(${TARGET}
         PRIVATE
             L2_CACHE_HINT
-            ${FFTS_COMPILE_DEFINITION}
     )
     target_include_directories(${TARGET}
         PRIVATE
