@@ -5,4 +5,5 @@
 
 struct MoonepDispatchTiling {
     ascend_moonep::MoonEPDispatchTilingData config;
+    uint64_t magic;
 };

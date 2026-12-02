@@ -6,22 +6,29 @@ class MoonepDispatch : public OpDef {
 public:
     explicit MoonepDispatch(const char* name) : OpDef(name)
     {
-        this->Input("hidden_sh").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("route_weights").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        const std::initializer_list<ge::DataType> bytes{
+            ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8};
+        const std::initializer_list<ge::Format> nd{
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+        // Variants are ordered BF16/MTE, BF16/UDMA, MXFP8/MTE, MXFP8/UDMA.
+        this->Input("input").ParamType(REQUIRED)
+            .DataType({ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN})
+            .Format(nd).UnknownShapeFormat(nd);
+        this->Input("input_scales").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("row_bound").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("weights").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Input("dst").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_groups").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_loffs").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("dup_counts").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Output("hidden_buf").ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Output("route_weights_buf").ParamType(OPTIONAL)
-            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+            .DataType({ge::DT_INT32, ge::DT_UINT8, ge::DT_INT32, ge::DT_UINT8})
+            .Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_groups").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_loffs").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Input("dup_counts").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("output").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("output_scales").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("packed_input").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("hidden_buf").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("weights_buf").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
+        this->Output("sync_buffer").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Attr("launch_config").AttrType(REQUIRED).ListInt();
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicRankSupportFlag(true).DynamicShapeSupportFlag(true);
