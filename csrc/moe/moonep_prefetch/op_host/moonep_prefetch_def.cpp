@@ -6,12 +6,13 @@ class MoonepPrefetch : public OpDef {
 public:
     explicit MoonepPrefetch(const char* name) : OpDef(name)
     {
-        this->Input("remote_expert").ParamType(REQUIRED)
-            .DataType({ge::DT_BF16}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        const std::initializer_list<ge::DataType> weights{ge::DT_BF16, ge::DT_BF16};
+        const std::initializer_list<ge::Format> nd{ge::FORMAT_ND, ge::FORMAT_ND};
+        this->Input("remote_expert").ParamType(REQUIRED).DataType(weights).Format(nd).UnknownShapeFormat(nd);
+        // UDMA passes a byte view of the INT32 expert IDs to select its binary.
         this->Input("experts_to_copy").ParamType(REQUIRED)
-            .DataType({ge::DT_INT32}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Output("prefetch_buffers").ParamType(REQUIRED)
-            .DataType({ge::DT_BF16}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+            .DataType({ge::DT_INT32, ge::DT_UINT8}).Format(nd).UnknownShapeFormat(nd);
+        this->Output("prefetch_buffers").ParamType(REQUIRED).DataType(weights).Format(nd).UnknownShapeFormat(nd);
         this->Attr("blocks").AttrType(REQUIRED).Int();
         this->Attr("prefetch_qp").AttrType(REQUIRED).Int();
         this->Attr("use_udma").AttrType(REQUIRED).Bool();

@@ -24,6 +24,10 @@ and UDMA. The BF16 hidden descriptor selects MTE, and the byte view of the same
 BF16 storage selects UDMA. Both variants apply local FP32 route weights before
 casting the token output to BF16.
 
+Prefetch also ships separate MTE and UDMA binaries under one ACLNN name. The
+launcher passes the INT32 expert IDs directly for MTE and uses a byte view of
+those IDs for UDMA. Both kernels read the same INT32 layout.
+
 Home GMM uses a single operator with device variants for BF16 and W4A8MXFP.
 Host tiling selects the variant from the activation dtype. BF16 uses Cube
 cores, and W4A8MXFP uses a 1:2 Cube-to-Vector ratio.
