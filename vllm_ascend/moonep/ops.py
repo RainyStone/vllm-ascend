@@ -3,16 +3,13 @@ KernelOp subclasses for MoonEP.
 
 These mirror the ``ascend_deepep`` op-object pattern (op constructed at Buffer
 init, ``compute`` invoked on demand) while exposing MoonEP's contracts. Each op
-launches its Ascend implementation through ``launchers``. The former
-dispatch-epilogue / combine-prologue steps are folded into ``DispatchOp`` and
-``CombineOp`` respectively, so no dedicated ops remain for them.
+launches its Ascend implementation through ``launchers``.
 """
 
 import torch
 
 from .kernel_op import KernelOp
 from .launchers import (
-    launch_combine_op,
     launch_combine_weighted_op,
     launch_dispatch_op,
     launch_dispatch_profile_op,
@@ -139,30 +136,6 @@ class DispatchOp(KernelOp):
 
 class CombineOp(KernelOp):
     """Gather expert rows and reduce them to token order using the selected transport."""
-
-    def compute(self, ctx, output_sh, plan, output_sk=None,
-                shmem_instance_id: int = 0):
-        weight_buf = (
-            ctx["weights_buf"].view(torch.float32)
-            if output_sk is not None else None
-        )
-        launch_combine_op(
-            ctx["hidden_buf"],
-            weight_buf,
-            ctx["combine_sync_buffer"],
-            plan.dst,
-            plan.dup_groups,
-            plan.dup_loffs,
-            plan.dup_counts,
-            output_sh,
-            output_sk,
-            int(ctx["S"]),
-            _num_valid_tokens(ctx),
-            int(ctx["H"]),
-            int(ctx["K"]),
-            int(ctx["R"]),
-            int(ctx["rank"]),
-        )
 
     def compute_weighted(self, ctx, output_sh, plan, source_topk_weights_sk):
         launch_combine_weighted_op(

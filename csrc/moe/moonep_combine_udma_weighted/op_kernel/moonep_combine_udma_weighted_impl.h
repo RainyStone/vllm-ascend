@@ -1,21 +1,8 @@
 #pragma once
 
-// MoonEP-style plan-driven combine kernel.
-// UBMEM implementation — uses the SHMEM symmetric window for publication and
-// batched UDMA Get submission across two explicit QPs for the remote gather.
-//
-// Architecture: A5/Ascend950 (UDMA), fixed kCombineAivNum AIV cores.
-//
-// Inputs are already published in SHMEM symmetric allocations.
-// Single-kernel design (inverse of moonep_dispatch):
-//   Phase 1 (Prologue): for each dup group, fp32-sum primary + dups and
-//       store the reduced row back to the primary loff (in-place on SHMEM).
-//   Barrier: publish reduced primary rows to peers.
-//   Phase 2 (Gather): dispatch-style group flow limits the readers admitted by
-//       each source PE. One AIV owns a peer for the whole group and submits both
-//       QPs for that peer. The reader returns done only after both QPs and the
-//       optional weight GET are complete, then the source admits the next group.
-//   Phase 3 (Reduce): fp32-accumulate staged primary rows into output [S,H].
+// Ascend950 UDMA weighted Combine gathers BF16 expert outputs via two QPs.
+// The kernel normalizes alias destinations, stages remote rows in local memory,
+// and applies source-rank FP32 route weights before writing BF16 token outputs.
 
 #ifndef ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE
 #define ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE 0
@@ -1773,7 +1760,7 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
                 gather_time_us / 1000.0F
             : 0.0F;
         AscendC::printf(
-            "[moonep_combine][dispatch-group-2qp-v1] rank=%u/%u "
+            "[moonep_combine_udma_weighted][dispatch-group-2qp-v1] rank=%u/%u "
             "GatherToStagingPhase hidden: "
             "data_bytes=%lld, time_us=%f, bandwidth=%f GB/s\n",
             rank,
@@ -1783,7 +1770,7 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
             hidden_bandwidth_gbps);
 
         AscendC::printf(
-            "[moonep_combine] rank=%u phase_max_us: "
+            "[moonep_combine_udma_weighted] rank=%u phase_max_us: "
             "hidden_submit=%f(aiv=%u), weight_get=%f(aiv=%u), "
             "weight_sync=%f(aiv=%u)\n",
             rank,
@@ -1797,7 +1784,7 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
                 kCombineCyclesPerMicrosecond,
             max_phase_aiv[2]);
         AscendC::printf(
-            "[moonep_combine] rank=%u phase_max_us: "
+            "[moonep_combine_udma_weighted] rank=%u phase_max_us: "
             "weight_assemble=%f(aiv=%u), hidden_quiet=%f(aiv=%u), "
             "final_sync=%f(aiv=%u)\n",
             rank,
@@ -1812,7 +1799,7 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
             max_phase_aiv[5]);
 
         AscendC::printf(
-            "[moonep_combine] rank=%u group_width=%u group_count=%u "
+            "[moonep_combine_udma_weighted] rank=%u group_width=%u group_count=%u "
             "slowest_group_aiv=%u\n",
             rank,
             CombineGetGroupWidth(world_size),
@@ -1856,7 +1843,7 @@ __aicore__ inline void NormalizeWeightedDestinations(
 }
 
 template <bool ApplySourceWeights>
-__aicore__ inline void MoonEPUdmaCombineImpl(
+__aicore__ inline void MoonEPUdmaCombineWeightedImpl(
     GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
     GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
     GM_ADDR dst_gm,               // int32 [S*K]
@@ -1904,8 +1891,7 @@ __aicore__ inline void MoonEPUdmaCombineImpl(
     __gm__ bf16_t* output_sh = reinterpret_cast<__gm__ bf16_t*>(output_sh_gm);
     __gm__ float* output_sk = reinterpret_cast<__gm__ float*>(output_sk_gm);
 
-    // Inputs are always SHMEM symmetric. Buffer(use_udma=True).combine() publishes
-    // ordinary tensors into its symmetric shard before launching this kernel.
+    // Buffer publishes expert outputs into the symmetric shard before the gather.
     __gm__ bf16_t* published_hidden =
         const_cast<__gm__ bf16_t*>(hidden_nvsh);
     __gm__ float* published_weights = const_cast<__gm__ float*>(rw);
@@ -1983,32 +1969,6 @@ __aicore__ inline void
 #else
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
 #endif
-moonep_udma_combine_kernel(
-    GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
-    GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
-    GM_ADDR dst_gm,               // int32 [S*K]
-    GM_ADDR dup_groups_gm,        // int32 [NvS, 3]
-    GM_ADDR dup_loffs_gm,         // int32 [NvS]
-    GM_ADDR dup_counts_gm,        // int32 [2]
-    GM_ADDR output_sh_gm,         // bf16 [S, H]
-    GM_ADDR output_sk_gm,         // fp32 [S, K]
-    GM_ADDR sync_buffer_gm,       // symmetric grant/done cacheline pool
-    GM_ADDR workspace_gm,         // rank-local GM gather workspace
-    GM_ADDR bandwidth_scratch,    // int64 bandwidth scratch, 1 line per AIV
-    ascend_moonep::MoonEPUdmaCombineTilingData tiling,
-    uint64_t invocation_magic)
-{
-    MoonEPUdmaCombineImpl<false>(
-        hidden_nvsh_gm, route_weights_nvs_gm, dst_gm, dup_groups_gm,
-        dup_loffs_gm, dup_counts_gm, output_sh_gm, output_sk_gm,
-        sync_buffer_gm, workspace_gm, bandwidth_scratch, tiling, invocation_magic, nullptr, nullptr);
-}
-
-#if defined(MOONEP_OPP_KERNEL)
-__aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_udma_combine_weighted_kernel(
     GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
     GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
@@ -2025,7 +1985,7 @@ moonep_udma_combine_weighted_kernel(
     uint64_t invocation_magic,
     GM_ADDR source_topk_weights_gm, GM_ADDR normalized_dst_gm)
 {
-    MoonEPUdmaCombineImpl<true>(
+    MoonEPUdmaCombineWeightedImpl<true>(
         hidden_nvsh_gm, route_weights_nvs_gm, dst_gm, dup_groups_gm,
         dup_loffs_gm, dup_counts_gm, output_sh_gm, output_sk_gm,
         sync_buffer_gm, workspace_gm, bandwidth_scratch, tiling, invocation_magic, source_topk_weights_gm, normalized_dst_gm);
@@ -2036,43 +1996,6 @@ moonep_udma_combine_weighted_kernel(
 // ============================================================
 // Host-side launcher (C-linkage)
 // ============================================================
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default")))
-void moonep_udma_combine_kernel_do(
-    void* stream,
-    uint8_t* hidden_nvsh,
-    uint8_t* route_weights_nvs,
-    uint8_t* sync_buffer,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* output_sh,
-    uint8_t* output_sk,
-    uint8_t* local_workspace,
-    uint8_t* bandwidth_scratch,
-    uint8_t* tiling_host,
-    uint64_t invocation_magic)
-{
-    auto* td = reinterpret_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(tiling_host);
-
-    moonep_udma_combine_kernel<<<kCombineAivNum, nullptr, stream>>>(
-        hidden_nvsh,
-        route_weights_nvs,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        output_sh,
-        output_sk,
-        sync_buffer,
-        local_workspace,
-        bandwidth_scratch,
-        *td,
-        invocation_magic);
-}
-#endif
 
 #if !defined(MOONEP_OPP_KERNEL)
 extern "C" __attribute__((visibility("default")))

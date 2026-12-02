@@ -2,12 +2,9 @@
 ``launch_*`` compatibility shims for the Ascend port.
 
 The moonep stage tests call module-level launchers directly
-(``launch_planning``, ``launch_dispatch``, ``launch_combine``,
-``launch_inter_rank_sync``) rather than going through ``Buffer``. These shims
-keep the ported Ascend tests minimal: they resolve the op object from
-``ctx['kernels']`` (created at Buffer init) and call its ``compute``. The former
-``launch_dispatch_epilogue`` / ``launch_combine_prologue`` steps are folded into
-``launch_dispatch`` / ``launch_combine`` and no longer have their own shims.
+(``launch_planning``, ``launch_dispatch``, ``launch_inter_rank_sync``) rather
+than going through ``Buffer``. These shims resolve the op object from
+``ctx['kernels']`` (created at Buffer init) and call its ``compute``.
 
 One launcher is intentionally *not* shimmed through a Buffer ctx because the
 standalone stage tests call it without one:
@@ -232,80 +229,6 @@ def launch_dispatch_profile_op(
     )
 
 
-def launch_combine_op(
-    hidden_buf: torch.Tensor,
-    weight_buf: torch.Tensor | None,
-    sync_buffer: torch.Tensor,
-    dst: torch.Tensor,
-    dup_groups: torch.Tensor,
-    dup_loffs: torch.Tensor,
-    dup_counts: torch.Tensor,
-    hidden_sk_out: torch.Tensor,
-    route_weights_sk_out: torch.Tensor | None,
-    num_tokens: int,
-    num_valid_tokens: int,
-    hidden_size: int,
-    num_topk: int,
-    world_size: int,
-    rank: int,
-) -> None:
-    """Select native/UDMA combine from the process environment."""
-    global _COMBINE, _COMBINE_UDMA
-    if _env_use_udma("combine"):
-        if _COMBINE_UDMA is None:
-            _COMBINE_UDMA = torch.classes.AscendMoonEP.CombineUrma()
-        _COMBINE_UDMA.compute(
-            hidden_buf,
-            weight_buf,
-            sync_buffer,
-            dst,
-            dup_groups,
-            dup_loffs,
-            dup_counts,
-            hidden_sk_out,
-            route_weights_sk_out,
-            num_tokens,
-            num_valid_tokens,
-            hidden_size,
-            num_topk,
-            world_size,
-            rank,
-        )
-        return
-
-    sk_stride = ((num_topk + 7) // 8) * 8
-    route_weights_sk_launch = route_weights_sk_out
-    if route_weights_sk_out is not None and sk_stride != num_topk:
-        route_weights_sk_launch = torch.empty(
-            (num_tokens, sk_stride),
-            dtype=torch.float32,
-            device=route_weights_sk_out.device,
-        )
-
-    if _COMBINE is None:
-        _COMBINE = torch.classes.AscendMoonEP.Combine()
-    _COMBINE.compute(
-        hidden_buf,
-        weight_buf,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_sk_out,
-        route_weights_sk_launch,
-        num_tokens,
-        num_valid_tokens,
-        hidden_size,
-        num_topk,
-        world_size,
-        rank,
-        False,
-    )
-
-    if route_weights_sk_out is not None and sk_stride != num_topk:
-        route_weights_sk_out.copy_(route_weights_sk_launch[:, :num_topk])
-
-
 def launch_planning(ctx: dict, topk_flat, tokens_per_expert, cu_seqlens, plan) -> None:
     """Mirror ``moonep.launch_planning``; returns None (the tests assert this)."""
     ctx['kernels']['planning'].compute(
@@ -343,20 +266,6 @@ def launch_dispatch_profile(
     ctx['kernels']['dispatch'].compute_profile(
         ctx, hidden_sh, route_weights_sk, plan, profile_cycles,
         build_dedup_map=build_dedup_map, shmem_instance_id=0)
-    return None
-
-
-def launch_combine(
-    ctx: dict,
-    output_sh,
-    plan,
-    output_sk=None,
-    *,
-    pdl_launch: bool = False,
-) -> None:
-    """Mirror ``moonep.launch_combine`` (Ascend: moonEP_combine kernel)."""
-    ctx['kernels']['combine'].compute(
-        ctx, output_sh, plan, output_sk=output_sk, shmem_instance_id=0)
     return None
 
 

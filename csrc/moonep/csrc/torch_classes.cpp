@@ -12,8 +12,8 @@
 #include "shmem.h"
 
 #include "csrc/launcher.h"
-#include "csrc/ops/moonep_combine.h"
-#include "csrc/ops/moonep_combine_udma.h"
+#include "csrc/ops/moonep_combine_weighted.h"
+#include "csrc/ops/moonep_combine_udma_weighted.h"
 #include "csrc/ops/moonep_dispatch.h"
 #include "csrc/ops/planning.h"
 #include "csrc/ops/prefetch.h"
@@ -26,8 +26,7 @@ std::size_t MoonEPUdmaCombineWorkspaceBytes(
     int64_t S,
     int64_t H,
     int64_t K,
-    int64_t R,
-    bool apply_source_weights = false) {
+    int64_t R) {
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
                 "MoonEP UDMA combine workspace requires S/H/K/R > 0");
     const auto s = static_cast<uint64_t>(S);
@@ -39,24 +38,21 @@ std::size_t MoonEPUdmaCombineWorkspaceBytes(
     TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / h / sizeof(c10::BFloat16),
                 "MoonEP UDMA combine hidden workspace size overflows uint64_t");
     const uint64_t hidden_bytes = slots * h * sizeof(c10::BFloat16);
-    const uint64_t weight_regions = apply_source_weights ? 1U : static_cast<uint64_t>(R);
-    TORCH_CHECK(
-        slots <= std::numeric_limits<uint64_t>::max() /
-            weight_regions / sizeof(float),
-        "MoonEP UDMA combine weight workspace size overflows uint64_t");
-    const uint64_t weight_bytes = weight_regions * slots * sizeof(float);
+    TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / sizeof(int32_t),
+                "MoonEP UDMA combine routing workspace size overflows uint64_t");
+    const uint64_t routing_bytes = slots * sizeof(int32_t);
     TORCH_CHECK(
         hidden_bytes <=
-            std::numeric_limits<uint64_t>::max() - weight_bytes,
+            std::numeric_limits<uint64_t>::max() - routing_bytes,
         "MoonEP UDMA combine gathered hidden workspace size overflows uint64_t");
     const uint64_t alignment =
         ascend_moonep::kMoonEPUdmaCombineBandwidthScratchAlign;
     TORCH_CHECK(
-        hidden_bytes + weight_bytes <=
+        hidden_bytes + routing_bytes <=
             std::numeric_limits<uint64_t>::max() - (alignment - 1),
         "MoonEP UDMA combine workspace alignment overflows uint64_t");
     uint64_t bytes =
-        (hidden_bytes + weight_bytes + alignment - 1) & ~(alignment - 1);
+        (hidden_bytes + routing_bytes + alignment - 1) & ~(alignment - 1);
     TORCH_CHECK(
         bytes <= std::numeric_limits<uint64_t>::max() -
             ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes,
@@ -295,43 +291,6 @@ class Combine : public torch::jit::CustomClassHolder {
 public:
     Combine() = default;
 
-    void compute(
-        torch::Tensor hidden_buf,
-        c10::optional<torch::Tensor> weight_buf,
-        torch::Tensor dst,
-        torch::Tensor dup_groups,
-        torch::Tensor dup_loffs,
-        torch::Tensor dup_counts,
-        torch::Tensor hidden_sk_out,
-        c10::optional<torch::Tensor> route_weights_sk_out,
-        int64_t num_tokens,
-        int64_t num_valid_tokens,
-        int64_t hidden_size,
-        int64_t num_topk,
-        int64_t world_size,
-        int64_t rank,
-        bool use_udma) {
-        TORCH_CHECK(
-            rank == aclshmem_my_pe(),
-            "rank does not match the active CANN-SHMEM PE");
-        ascend_moonep::ops::MoonEPCombine(
-            hidden_buf,
-            weight_buf,
-            dst,
-            dup_groups,
-            dup_loffs,
-            dup_counts,
-            hidden_sk_out,
-            route_weights_sk_out,
-            num_tokens,
-            num_valid_tokens,
-            hidden_size,
-            num_topk,
-            world_size,
-            rank,
-            use_udma);
-    }
-
     void compute_weighted(
         torch::Tensor hidden_buf, torch::Tensor source_topk_weights_sk,
         torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
@@ -368,51 +327,6 @@ public:
         }
     }
 
-    void compute(
-        torch::Tensor hidden_nvsh,
-        c10::optional<torch::Tensor> route_weights_nvs,
-        torch::Tensor sync_buffer,
-        torch::Tensor dst,
-        torch::Tensor dup_groups,
-        torch::Tensor dup_loffs,
-        torch::Tensor dup_counts,
-        torch::Tensor output_sh,
-        c10::optional<torch::Tensor> output_sk,
-        int64_t S,
-        int64_t num_valid_tokens,
-        int64_t H,
-        int64_t K,
-        int64_t R,
-        int64_t rank) {
-        TORCH_CHECK(
-            rank == aclshmem_my_pe(),
-            "rank does not match the active CANN-SHMEM PE");
-        TORCH_CHECK(
-            R == aclshmem_n_pes(),
-            "world size does not match the active CANN-SHMEM runtime");
-        const std::size_t workspace_bytes =
-            MoonEPUdmaCombineWorkspaceBytes(S, H, K, R);
-        EnsureLocalWorkspace(hidden_nvsh, workspace_bytes);
-
-        ascend_moonep::ops::MoonEPUdmaCombine(
-            hidden_nvsh,
-            route_weights_nvs,
-            sync_buffer,
-            dst,
-            dup_groups,
-            dup_loffs,
-            dup_counts,
-            output_sh,
-            output_sk,
-            S,
-            num_valid_tokens,
-            H,
-            K,
-            R,
-            rank,
-            local_workspace_);
-    }
-
     void compute_weighted(
         torch::Tensor hidden_nvsh, torch::Tensor source_topk_weights_sk,
         torch::Tensor sync_buffer, torch::Tensor dst, torch::Tensor dup_groups,
@@ -421,7 +335,7 @@ public:
         int64_t R, int64_t rank) {
         TORCH_CHECK(rank == aclshmem_my_pe() && R == aclshmem_n_pes(),
                     "UDMA weighted combine rank/world does not match SHMEM");
-        const std::size_t bytes = MoonEPUdmaCombineWorkspaceBytes(S, H, K, R, true);
+        const std::size_t bytes = MoonEPUdmaCombineWorkspaceBytes(S, H, K, R);
         EnsureLocalWorkspace(hidden_nvsh, bytes);
         ascend_moonep::ops::MoonEPUdmaCombineWeighted(
             hidden_nvsh, source_topk_weights_sk, sync_buffer, dst,
@@ -503,12 +417,10 @@ static auto dispatch_registry =
 static auto combine_registry =
     torch::jit::class_<ascend_moonep::torch_classes::Combine>("AscendMoonEP", "Combine")
         .def(torch::jit::init<>())
-        .def("compute", &ascend_moonep::torch_classes::Combine::compute)
         .def("compute_weighted", &ascend_moonep::torch_classes::Combine::compute_weighted);
 
 static auto combine_urma_registry =
     torch::jit::class_<ascend_moonep::torch_classes::CombineUrma>("AscendMoonEP", "CombineUrma")
         .def(torch::jit::init<>())
-        .def("compute", &ascend_moonep::torch_classes::CombineUrma::compute)
         .def("compute_weighted", &ascend_moonep::torch_classes::CombineUrma::compute_weighted)
         .def("destroy", &ascend_moonep::torch_classes::CombineUrma::destroy);

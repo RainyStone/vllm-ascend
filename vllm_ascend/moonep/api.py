@@ -673,39 +673,6 @@ class Buffer:
                     ctx['weights_buf_local'].view(torch.float32)
                 )
 
-    def _run_combine_on_current_stream(
-        self,
-        ctx: dict,
-        hidden_sh: torch.Tensor,
-        plan: MoonEPCommPlan,
-        hidden_nvsh: torch.Tensor,
-        route_weights_nvs: torch.Tensor | None,
-        route_weights_sk: torch.Tensor | None,
-        *,
-        inter_rank_sync: bool,
-        zero_copy: bool,
-    ) -> None:
-        if not zero_copy:
-            # master-style boundary copies into the shard (same stream).
-            ctx['hidden_buf_local'].copy_(hidden_nvsh)
-            if route_weights_nvs is not None:
-                ctx['weights_buf_local'].copy_(
-                    route_weights_nvs.view(torch.int32)
-                )
-        # Publish the local shard before either implementation starts reading
-        # peer shards.  Keeping this boundary common lets CombineOp own the
-        # implementation selection without duplicating Buffer call paths.
-        if inter_rank_sync:
-            cross_rank_barrier(ctx, None)
-        # Prologue is folded into moonEP_combine (cf. dispatch_epilogue).
-        ctx['kernels']['combine'].compute(
-            ctx,
-            hidden_sh,
-            plan,
-            output_sk=route_weights_sk,
-            shmem_instance_id=0,
-        )
-
     def _run_prefetch_weight_on_current_stream(
         self,
         ctx: dict,
@@ -986,76 +953,6 @@ class Buffer:
         output = torch.empty(capacity, hidden_size, dtype=torch.bfloat16, device=hidden_nvsh.device)
         ctx["kernels"]["combine"].compute_weighted(ctx, output, plan, source_topk_weights_sk)
         return output, None, None
-
-    def combine(
-        self,
-        plan: MoonEPCommPlan | None = None,
-        hidden_nvsh: torch.Tensor | None = None,
-        route_weights_nvs: torch.Tensor | None = None,
-        async_finish: bool = False,
-        inter_rank_sync: bool = True,
-        *,
-        zero_copy: bool = False,
-        num_tokens: int | None = None,
-    ):
-        """combine fwd: gather expert outputs from the symmetric shard and
-        K-sum back to token-major [S, H]. Also serves as dispatch bwd."""
-        ctx = self._require_ctx()
-        self._ensure_shmem_views()
-        # Real (pre-pad) token bound; must match the dispatch that produced
-        # ``plan`` (the combine walks exactly the rows planning assigned).
-        ctx['num_valid_tokens'] = int(num_tokens) if num_tokens else 0
-
-        assert isinstance(plan, MoonEPCommPlan), "Buffer.combine: plan is required"
-
-        assert hidden_nvsh is not None
-        assert hidden_nvsh.dtype == torch.bfloat16
-        assert hidden_nvsh.is_contiguous()
-        assert tuple(hidden_nvsh.shape) == (int(ctx['NvS']), int(ctx['H']))
-        if route_weights_nvs is not None:
-            assert route_weights_nvs.dtype == torch.float32
-            assert route_weights_nvs.is_contiguous()
-            assert tuple(route_weights_nvs.shape) == (int(ctx['NvS']),)
-        if zero_copy:
-            assert hidden_nvsh.data_ptr() == ctx['hidden_buf_local'].data_ptr(), (
-                "combine(zero_copy=True): hidden_nvsh must alias the shard view "
-                "returned by dispatch(zero_copy=True)"
-            )
-            if route_weights_nvs is not None:
-                assert route_weights_nvs.data_ptr() == \
-                    ctx['weights_buf_local'].data_ptr(), (
-                    "combine(zero_copy=True): route_weights_nvs must alias "
-                    "the weights view returned by dispatch(zero_copy=True)"
-                )
-
-        hidden_sh = torch.empty(
-            int(ctx['S']),
-            int(ctx['H']),
-            dtype=hidden_nvsh.dtype,
-            device=hidden_nvsh.device,
-        )
-        route_weights_sk = (
-            torch.empty(
-                int(ctx['S']),
-                int(ctx['K']),
-                dtype=torch.float32,
-                device=hidden_nvsh.device,
-            )
-            if route_weights_nvs is not None else None
-        )
-
-        self._run_combine_on_current_stream(
-            ctx,
-            hidden_sh,
-            plan,
-            hidden_nvsh,
-            route_weights_nvs,
-            route_weights_sk,
-            inter_rank_sync=inter_rank_sync,
-            zero_copy=zero_copy,
-        )
-        done = torch_npu.npu.current_stream().record_event() if async_finish else None
-        return hidden_sh, route_weights_sk, done
 
 
 class _CapacityView(Buffer):

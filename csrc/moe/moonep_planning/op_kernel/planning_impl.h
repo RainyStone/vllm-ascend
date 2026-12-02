@@ -3699,10 +3699,8 @@ planning_kernel(
         // 成本只有 ~40us（库标定：128 routes / 8 blocks = 48.7us）。买到的仅是
         // dispatch 少传重复的 hidden 行。
         //
-        // 安全性：dispatch 在 dup_counts={0,0} 时直接 return
-        // （moonep_dispatch.cpp:428），combine 在 n_dup_loffs<=0 时跳过
-        // （moonep_combine.cpp:172）。dst 这里没有被写入负标记，所以
-        // dispatch 对每条 route 都走正常 put —— 语义自洽，代价是重复行多传。
+        // dup_counts={0,0} 表示 Dispatch 无需展开重复行。dst 保留每条
+        // route 的正向位置，加权 Combine 仍逐路由读取专家输出。
         // dup_counts 是 torch.empty 出来的，必须显式清零，否则消费者读到脏值。
         if (core_idx == 0) {
             AscendC::LocalTensor<int32_t> dup_counts_ub =
