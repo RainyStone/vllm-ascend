@@ -1,29 +1,8 @@
 #pragma once
 
-// moonEP_combine — AscendC kernel (MoonEP ABI).
-//
-// Args order: buffers → tiling (same as moonep_dispatch).
-//   hidden_buf              GM_ADDR  symmetric local shard start; view [N, H] bf16, N=S*K
-//                           remote read via aclshmemx_mte_get_nbi / local DataCopy
-//   weight_buf              GM_ADDR  route weights [N] fp32 (placeholder if !with_weight)
-//   dst                     GM_ADDR  [N] / [S,K] int32 routing table
-//   dup_groups              GM_ADDR  [N,3] int32 (primary_loff, dup_start, dup_n)
-//   dup_loffs               GM_ADDR  [N] int32 flat dup local offsets
-//   dup_counts              GM_ADDR  [2] int32 {n_groups, n_dup_loffs}
-//   hidden_sk_out           GM_ADDR  [S, H] bf16  K-sum (fp32 ACC → bf16)
-//   route_weights_sk_out    GM_ADDR  [S, AlignUp(K,8)] fp32 (placeholder if !with_weight)
-//   tiling                  MoonEPCombineTilingData (by value)
-//
-// Parallelism: tokens partitioned across AIVs. Full hidden row processed in one pass
-// (no H-chunk); UB holds ping/pong bf16 rows + fp32 tmp/acc.
-//
-// Sync: prologue → aclshmemx_sync_vec_all → combine
-// Hot paths use MTE2↔V HardEvents + mte_get_nbi ping-pong (grad_reduce style).
-// Weight (EVENT_ID2/3): same topK walk as dispatch ScatterPhase — primary issues
-// hidden+weight together; dup (load_mask=0) issues weight-only in the same pass
-// so small gets hide under neighboring primary RMA / Cast·Add.
-// Prologue/combine out-stores use dual store rows (dispatch epilogue style):
-// MTE3 is not drained per group/token; next accumulate overlaps prior store.
+// MTE weighted Combine gathers BF16 expert outputs from symmetric SHMEM shards
+// and applies source-rank FP32 route weights before casting each token to BF16.
+// AIVs partition tokens and use ping-pong buffers for hidden rows.
 
 #include <type_traits>
 
@@ -78,11 +57,11 @@ __aicore__ inline __ubuf__ T* UbPtr(LocalTensor<T> ub)
 }
 
 template <typename T, bool ApplySourceWeights = false>
-class MoonEPCombine {
-    static_assert(std::is_same_v<T, bf16_t>, "moonEP_combine payload is bf16");
+class MoonEPCombineWeighted {
+    static_assert(std::is_same_v<T, bf16_t>, "Weighted Combine payload is BF16");
 
 public:
-    __aicore__ inline MoonEPCombine() {}
+    __aicore__ inline MoonEPCombineWeighted() {}
 
     __aicore__ inline void Init(
         GM_ADDR hidden_buf,
@@ -1026,26 +1005,6 @@ private:
     int32_t sk_mte3_pending_ = 0;
 };
 
-__aicore__ inline void MoonEPCombineEntry(
-    GM_ADDR hidden_buf,
-    GM_ADDR weight_buf,
-    GM_ADDR dst,
-    GM_ADDR dup_groups,
-    GM_ADDR dup_loffs,
-    GM_ADDR dup_counts,
-    GM_ADDR hidden_sk_out,
-    GM_ADDR route_weights_sk_out,
-    MoonEPCombineTilingData tiling)
-{
-    int32_t blk_idx = get_block_idx() * get_subblockdim() + get_subblockid();
-    int32_t blk_cnt = get_block_num() * get_subblockdim();
-
-    MoonEPCombine<bf16_t> op;
-    op.Init(hidden_buf, weight_buf, dst, dup_groups, dup_loffs, dup_counts,
-            hidden_sk_out, route_weights_sk_out, tiling, blk_idx, blk_cnt);
-    op.Process();
-}
-
 }  // namespace
 
 #if defined(MOONEP_OPP_KERNEL)
@@ -1053,63 +1012,13 @@ __aicore__ inline void
 #else
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
 #endif
-moonep_combine_kernel(
-    GM_ADDR hidden_buf,
-    GM_ADDR weight_buf,
-    GM_ADDR dst,
-    GM_ADDR dup_groups,
-    GM_ADDR dup_loffs,
-    GM_ADDR dup_counts,
-    GM_ADDR hidden_sk_out,
-    GM_ADDR route_weights_sk_out,
-    MoonEPCombineTilingData tiling)
-{
-    MoonEPCombineEntry(hidden_buf, weight_buf, dst,
-                       dup_groups, dup_loffs, dup_counts,
-                       hidden_sk_out, route_weights_sk_out, tiling);
-}
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void moonep_combine_kernel_do(
-    void* stream,
-    uint8_t* hidden_buf,
-    uint8_t* weight_buf,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* hidden_sk_out,
-    uint8_t* route_weights_sk_out,
-    uint8_t* tiling_host)
-{
-    auto* td = reinterpret_cast<MoonEPCombineTilingData*>(tiling_host);
-    moonep_combine_kernel<<<kMoonEPAivNum, nullptr, stream>>>(
-        hidden_buf,
-        weight_buf,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_sk_out,
-        route_weights_sk_out,
-        *td);
-}
-#endif
-
-// Explicit new entry: it cannot silently resolve to an old kernel library.
-#if defined(MOONEP_OPP_KERNEL)
-__aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__
-void
-#endif
 moonep_combine_weighted_kernel(
     GM_ADDR hidden_buf, GM_ADDR source_topk_weights_sk, GM_ADDR dst,
     GM_ADDR dup_groups, GM_ADDR dup_loffs, GM_ADDR dup_counts,
     GM_ADDR hidden_sk_out, MoonEPCombineTilingData tiling) {
     int32_t blk_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     int32_t blk_cnt = get_block_num() * get_subblockdim();
-    MoonEPCombine<bf16_t, true> op;
+    MoonEPCombineWeighted<bf16_t, true> op;
     op.Init(hidden_buf, hidden_buf, dst, dup_groups, dup_loffs, dup_counts,
             hidden_sk_out, hidden_sk_out, tiling, blk_idx, blk_cnt);
     op.SetSourceWeights(source_topk_weights_sk);

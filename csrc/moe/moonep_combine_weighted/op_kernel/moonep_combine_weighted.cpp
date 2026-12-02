@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #define MOONEP_OPP_KERNEL
-#include "moonep_combine_impl.h"
+#include "moonep_combine_weighted_impl.h"
 #include "moonep_combine_weighted_tiling.h"
 
 extern "C" __global__ __aicore__ void moonep_combine_weighted(

@@ -86,8 +86,8 @@ include("${CMAKE_SOURCE_DIR}/cmake/AscendMoonEPKernel.cmake")
 ascend_moonep_add_kernel_library(
     ascend_moonep_kernels
     SOURCES
-        kernels/moonep_combine.cpp
-        kernels/moonep_combine_udma.cpp
+        kernels/moonep_combine_weighted.cpp
+        kernels/moonep_combine_udma_weighted.cpp
         kernels/moonep_dispatch.cpp
         kernels/moonep_dispatch_udma.cpp
         kernels/planning.cpp

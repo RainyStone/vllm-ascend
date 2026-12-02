@@ -8,17 +8,6 @@
 
 void SynchronizeCurrentNpuStream();
 
-void LaunchMoonEPCombineKernel(
-    torch::Tensor hidden_buf,
-    torch::Tensor weight_buf,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor hidden_sk_out,
-    torch::Tensor route_weights_sk_out,
-    const ascend_moonep::MoonEPCombineTilingData& tiling);
-
 void LaunchMoonEPDispatchKernel(
     torch::Tensor hidden_sh,
     torch::Tensor route_weights,
@@ -98,22 +87,6 @@ void LaunchPlanningKernel(
     int64_t symmetric_buffer_bytes,
     uint64_t ffts_addr,
     const c10::optional<torch::Tensor>& local_counts);
-
-void LaunchMoonEPUdmaCombineKernel(
-    torch::Tensor hidden_nvsh,
-    torch::Tensor route_weights_nvs,
-    torch::Tensor sync_buffer,
-    torch::Tensor dst,
-    torch::Tensor dup_groups,
-    torch::Tensor dup_loffs,
-    torch::Tensor dup_counts,
-    torch::Tensor output_sh,
-    torch::Tensor output_sk,
-    void* bandwidth_scratch,
-    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
-    void* local_workspace,
-    int64_t local_workspace_bytes,
-    uint64_t invocation_magic);
 
 void LaunchMoonEPCombineWeightedKernel(
     torch::Tensor hidden_buf, torch::Tensor source_topk_weights_sk,

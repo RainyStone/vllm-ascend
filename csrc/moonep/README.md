@@ -19,6 +19,10 @@ Both MXFP8 Dispatch variants accept source-side deduplication with
 with the same setting. Dispatch expands duplicate packets before unpacking,
 and weighted Combine applies the original weight to each expert output.
 
+MoE inference publishes the valid expert rows to SHMEM, synchronizes ranks, and
+calls weighted Combine. The MTE and UDMA variants both apply local FP32 route
+weights before casting the token output to BF16.
+
 Home GMM uses a single operator with device variants for BF16 and W4A8MXFP.
 Host tiling selects the variant from the activation dtype. BF16 uses Cube
 cores, and W4A8MXFP uses a 1:2 Cube-to-Vector ratio.
