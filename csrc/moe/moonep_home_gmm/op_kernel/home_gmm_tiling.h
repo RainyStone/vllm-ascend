@@ -2,6 +2,9 @@
 #pragma once
 #include <cstdint>
 
+constexpr int8_t kHomeGmmBf16Key = 0;
+constexpr int8_t kHomeGmmMxfp4Key = 1;
+
 struct RangeArgs {
     uint64_t k;
     uint64_t n;

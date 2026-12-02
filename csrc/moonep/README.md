@@ -19,6 +19,10 @@ Both MXFP8 Dispatch variants accept source-side deduplication with
 with the same setting. Dispatch expands duplicate packets before unpacking,
 and weighted Combine applies the original weight to each expert output.
 
+Home GMM uses a single operator with device variants for BF16 and W4A8MXFP.
+Host tiling selects the variant from the activation dtype. BF16 uses Cube
+cores, and W4A8MXFP uses a 1:2 Cube-to-Vector ratio.
+
 The normal `build_aclnn.sh` and wheel build include the MoonEP operators
 and build the pinned SHMEM submodule. The wheel installs the SHMEM shared
 libraries alongside the MoonEP extension. CATLASS is shared with the

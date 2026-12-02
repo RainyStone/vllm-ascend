@@ -63,7 +63,9 @@ class HomeGmmRange:
             raise ValueError("Expected contiguous byte-sized token MX scales")
         if begin != end:
             config = (k, n, groups, begin, end, self.cores)
-            torch.ops._C_ascend.moonep_home_gmm_mxfp4(x, weight, weight_scale, x_scale, counts, config, out)
+            torch.ops._C_ascend.moonep_home_gmm(
+                x, weight, weight_scale, x_scale, counts, config, False, False, out
+            )
 
     def bf16(self, x, weight, counts, out, begin, end):
         import torch_npu
@@ -83,4 +85,6 @@ class HomeGmmRange:
             raise ValueError("BF16 range requires a dense matrix or its transposed view")
         if begin != end:
             config = (k, n, counts.numel(), begin, end, self.cores)
-            torch.ops._C_ascend.moonep_home_gmm_bf16(x, weight, counts, config, transposed, fmt == 29, out)
+            torch.ops._C_ascend.moonep_home_gmm(
+                x, weight, None, None, counts, config, transposed, fmt == 29, out
+            )
