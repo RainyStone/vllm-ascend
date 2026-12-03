@@ -42,11 +42,20 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch.nn.parameter import Parameter
-from vllm.distributed import split_tensor_along_last_dim
+from vllm.distributed import (
+    split_tensor_along_last_dim,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
 from vllm_ascend.distributed.parallel_state import (
@@ -54,12 +63,38 @@ from vllm_ascend.distributed.parallel_state import (
     get_otp_group,
     get_shared_expert_tp_group,
 )
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     mlp_tp_enable,
     oproj_tp_enable,
     shared_expert_dp_enabled,
     shared_expert_tp_enable,
 )
+
+
+def apply_prequantized_linear(
+    layer: ColumnParallelLinear | RowParallelLinear | ReplicatedLinear,
+    input_: PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+    """Forward Ascend's prequantized input with the standard TP semantics."""
+    # vLLM's apply_flattened handles Tensor and its own QuantizedActivation.
+    # Ascend schemes consume the quantized data and scales together.
+    row_parallel = isinstance(layer, RowParallelLinear)
+    if row_parallel and layer.tp_size > 1 and not layer.input_is_parallel:
+        raise ValueError("Prequantized row-parallel input must already be sharded across TP ranks")
+
+    fuse_bias = not layer.skip_bias_add and (not row_parallel or layer.tp_rank == 0)
+    assert layer.quant_method is not None
+    output = layer.quant_method.apply(layer, input_, bias=layer.bias if fuse_bias else None)
+
+    if row_parallel and layer.reduce_results and layer.tp_size > 1:
+        output = tensor_model_parallel_all_reduce(output)
+    elif isinstance(layer, ColumnParallelLinear) and layer.gather_output and layer.tp_size > 1:
+        output = tensor_model_parallel_all_gather(output)
+
+    if not layer.return_bias:
+        return output
+    return output, layer.bias if layer.skip_bias_add else None
 
 
 class CustomLinearOp:
