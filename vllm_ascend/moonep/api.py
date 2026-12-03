@@ -122,9 +122,9 @@ def _log_context_buffer_size(ctx: dict) -> None:
     op_workspace_bytes = sum(op._ws_bytes for op in ctx['kernels'].values())
     combine_udma_local_workspace_bytes = 0
     if ctx['_combine_use_udma']:
-        # GetUdmaCombineWorkspaceLayout reserves one BF16 row and one int32 destination per route.
-        payload_bytes = int(ctx['NvS']) * (int(ctx['H']) * torch.bfloat16.itemsize + torch.int32.itemsize)
-        combine_udma_local_workspace_bytes = (payload_bytes + 63) // 64 * 64 + 32 * 64
+        combine_udma_local_workspace_bytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(
+            ctx['S'], ctx['H'], ctx['K'], ctx['R']
+        )
 
     log_lines = [
         "MoonEP-Ascend comm buffer sizes (per rank):",
@@ -943,8 +943,8 @@ class _CapacityView(Buffer):
             raise ValueError("planning workspace exceeds the maximum tier allocation")
 
         # This context is copied at pool construction, before any dispatch.
-        # Only storage and stateless kernel objects are shared. Lazy output
-        # caches and per-call hooks are created independently on each Buffer.
+        # The owner provides shared storage and operators, including Combine scratch.
+        # Each view keeps its own output cache and per-call hooks.
         hidden = physical["hidden_buf"][:rows]
         weights = physical["weights_buf"][:rows]
         self._ctx = dict(physical, S=capacity, N=rows, NvS=rows,

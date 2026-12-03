@@ -6,8 +6,6 @@
 
 #include "ascend_moonep/kernels/types.h"
 
-void SynchronizeCurrentNpuStream();
-
 void LaunchMoonEPDispatchKernel(
     const torch::Tensor& input,
     const torch::Tensor& input_scales,

@@ -4,7 +4,7 @@ import torch
 
 from .kernel_op import KernelOp
 from .launchers import (
-    launch_combine_weighted_op,
+    _env_use_udma,
     launch_dispatch_op,
     launch_planning_op,
     launch_prefetch,
@@ -116,14 +116,35 @@ class DispatchOp(KernelOp):
 class CombineOp(KernelOp):
     """Gather expert rows and reduce them to token order using the selected transport."""
 
+    def __init__(self, ws_bytes, num_sms):
+        super().__init__(ws_bytes, num_sms)
+        self._workspace_tokens = 0
+        self._local_workspace = None
+
     def compute_weighted(self, ctx, output_sh, plan, source_topk_weights_sk):
-        launch_combine_weighted_op(
-            ctx["hidden_buf"], source_topk_weights_sk, plan.dst,
-            plan.dup_groups, plan.dup_loffs, plan.dup_counts, output_sh,
-            int(ctx["S"]), _num_valid_tokens(ctx), int(ctx["H"]),
-            int(ctx["K"]), int(ctx["R"]), int(ctx["rank"]),
-            sync_buffer=ctx["combine_sync_buffer"],
+        hidden = ctx["hidden_buf"]
+        h, k, ranks = ctx["H"], ctx["K"], ctx["R"]
+        sync = scratch = None
+        if _env_use_udma("combine"):
+            sync = ctx["combine_sync_buffer"]
+            # All serial capacity views share the owner's largest allocation so far.
+            if ctx["S"] > self._workspace_tokens:
+                nbytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(ctx["S"], h, k, ranks)
+                if self._local_workspace is not None:
+                    torch.npu.current_stream(hidden.device).synchronize()
+                self._local_workspace = torch.empty(nbytes, dtype=torch.uint8, device=hidden.device)
+                self._workspace_tokens = ctx["S"]
+            scratch = self._local_workspace
+        torch.ops._C_ascend.moonep_combine_weighted(
+            hidden, source_topk_weights_sk, plan.dst, plan.dup_groups, plan.dup_loffs, plan.dup_counts,
+            output_sh, ctx["S"], _num_valid_tokens(ctx), h, k, ranks, ctx["rank"], sync, scratch,
         )
+
+    def destroy(self):
+        # Buffer.destroy synchronizes the device before releasing its operators.
+        self._local_workspace = None
+        self._workspace_tokens = 0
+        super().destroy()
 
 
 class PrefetchOp(KernelOp):
