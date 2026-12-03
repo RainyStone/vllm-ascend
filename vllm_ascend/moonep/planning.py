@@ -46,8 +46,7 @@ class MoonEPCommPlan:
             assert self.local_counts.device == self.dst.device
 
     def clone(self) -> "MoonEPCommPlan":
-        """Deep-clone every plan tensor (mirrors ``moonep.planning``; the tests
-        snapshot plans with ``plan.clone()``)."""
+        """Snapshot the routing plan before its backing tensors are reused."""
         return type(self)(
             dst=self.dst.clone(),
             experts_to_copy=self.experts_to_copy.clone(),
@@ -165,7 +164,7 @@ def allocate_planning_outputs(ctx: dict):
 def run_dispatch_planning(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan):
     """Issue planning, then invoke the prefetch hook before dispatch starts."""
     ctx["kernels"]["planning"].compute(
-        ctx, topk_flat, tokens_per_expert, cu_seqlens, plan, shmem_instance_id=0
+        ctx, topk_flat, tokens_per_expert, cu_seqlens, plan
     )
     after_planning = ctx.get("after_planning_hook")
     if after_planning is not None:

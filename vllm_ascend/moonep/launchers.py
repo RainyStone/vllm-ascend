@@ -1,22 +1,10 @@
-"""
-``launch_*`` compatibility shims for the Ascend port.
+"""Launch the registered MoonEP operators and expose stage-level entry points."""
 
-The moonep stage tests call module-level launchers directly
-(``launch_planning``, ``launch_dispatch``, ``launch_inter_rank_sync``) rather
-than going through ``Buffer``. These shims resolve the op object from
-``ctx['kernels']`` (created at Buffer init) and call its ``compute``.
-
-One launcher is intentionally *not* shimmed through a Buffer ctx because the
-standalone stage tests call it without one:
-  - ``launch_prefetch(remote_expert, prefetch_buffers, experts_to_copy, num_sms)``
-Its Ascend contract is described in ``ops.py``.
-"""
-
-import torch
-import torch_npu  # noqa: F401
 import os
 
-from ._common import cross_rank_barrier
+import torch
+
+from ._common import record_barrier_round
 
 _PLANNING = None
 _DISPATCH = None
@@ -25,8 +13,8 @@ _COMBINE_UDMA = None
 _PREFETCH_WEIGHT = None
 
 
-def _env_use_udma(name: str | None = None) -> bool:
-    key = 'ASCEND_MOONEP_USE_UDMA' if name is None else f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'
+def _env_use_udma(name: str) -> bool:
+    key = f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'
     return os.environ.get(key, '0').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
@@ -90,7 +78,7 @@ def launch_planning_op(
     rank: int,
     world_size: int,
     *,
-    local_counts: torch.Tensor | None = None,
+    local_counts: torch.Tensor | None,
 ) -> None:
     global _PLANNING
     if _PLANNING is None:
@@ -188,11 +176,8 @@ def launch_fused_mxfp8_dispatch(
 
 
 def launch_planning(ctx: dict, topk_flat, tokens_per_expert, cu_seqlens, plan) -> None:
-    """Mirror ``moonep.launch_planning``; returns None (the tests assert this)."""
-    ctx['kernels']['planning'].compute(
-        ctx, topk_flat, tokens_per_expert, cu_seqlens, plan,
-        shmem_instance_id=0)
-    return None
+    """Populate the caller's routing plan and expert prefix sums."""
+    ctx["kernels"]["planning"].compute(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan)
 
 
 def launch_dispatch(
@@ -204,20 +189,13 @@ def launch_dispatch(
     build_dedup_map: bool = True,
     pdl_trigger: bool = False,
 ) -> None:
-    """Mirror ``moonep.launch_dispatch``. ``pdl_trigger`` is CUDA-only and ignored."""
-    ctx['kernels']['dispatch'].compute(
-        ctx, hidden_sh, route_weights_sk, plan,
-        build_dedup_map=build_dedup_map, shmem_instance_id=0)
-    return None
+    """Scatter with the supplied plan. The optional flags are API compatibility arguments."""
+    ctx["kernels"]["dispatch"].compute(ctx, hidden_sh, route_weights_sk, plan)
 
 
 def launch_inter_rank_sync(ctx: dict) -> None:
-    """Ascend replacement for the CuTe DSL rank sync kernel: a host-side
-    cross-rank signal barrier on the current stream."""
-    from ._common import cross_rank_barrier
-
-    cross_rank_barrier(ctx, torch_npu.npu.current_stream().npu_stream)
-    return None
+    """Record the stage boundary for callers using the standalone launchers."""
+    record_barrier_round(ctx)
 
 
 def launch_prefetch(
@@ -248,11 +226,10 @@ def launch_prefetch(
         num_experts, num_sms, 0, _env_use_udma('prefetch'))
 
 
-
 def launch_combine_weighted_op(hidden_buf, source_topk_weights_sk, dst,
         dup_groups, dup_loffs, dup_counts, output_sh,
         num_tokens, num_valid_tokens, hidden_size, num_topk, world_size, rank,
-        sync_buffer=None):
+        *, sync_buffer):
     """FP32 weighted reduction with local [S,align8(K)] coefficients."""
     global _COMBINE, _COMBINE_UDMA
     if _env_use_udma('combine'):

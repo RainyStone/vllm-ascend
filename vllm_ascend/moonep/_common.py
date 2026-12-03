@@ -1,10 +1,10 @@
-"""Host-side symmetric-memory sizing, address views, and RMA operations."""
+"""Buffer geometry and symmetric workspace handles for the MoonEP runtime."""
 
 from __future__ import annotations
 
-import torch
+import math
 
-from ._C import acl_shmem_putmem, acl_shmem_getmem
+import torch
 
 
 ACLSHMEM_DATA_OP_MTE = 0x01
@@ -91,48 +91,57 @@ def compute_shmem_mem_size(
     return ((total + SHMEM_LARGE_PAGE - 1) // SHMEM_LARGE_PAGE) * SHMEM_LARGE_PAGE
 
 
-def sym_view(buf: SymBuffer, byte_off: int, nbytes: int) -> SymBuffer:
-    """Address a byte range relative to the local symmetric allocation."""
-    return SymBuffer(buf.addr + byte_off, nbytes)
+def _contiguous_strides(shape):
+    if len(shape) == 0:
+        return ()
+    strides = [1]
+    for d in reversed(shape[1:]):
+        strides.insert(0, strides[0] * d)
+    return tuple(strides)
 
 
-def tensor_buffer(t: torch.Tensor) -> SymBuffer:
-    """Wrap tensor storage for host RMA. The caller retains ownership."""
-    return SymBuffer(t.data_ptr(), t.numel() * t.element_size())
+def create_sym_tensor_from_ptr(
+    ptr, shape, dtype: torch.dtype, device, stride=None, storage_offset=None, *, nbytes=None, npu_format=None
+) -> torch.Tensor:
+    """Wrap a device allocation whose lifetime is managed by the caller.
 
-
-def sym_put(local_chunk: torch.Tensor, byte_off: int, src: SymBuffer, pe: int, stream: int) -> None:
-    """Enqueue a write to a peer at the byte offset within a symmetric chunk."""
-    acl_shmem_putmem(local_chunk.data_ptr() + byte_off, src.addr, src.length, pe, stream)
-
-
-def sym_get(local_chunk: torch.Tensor, byte_off: int, dst: SymBuffer, pe: int, stream: int) -> None:
-    """Enqueue a read from a peer at the byte offset within a symmetric chunk."""
-    acl_shmem_getmem(dst.addr, local_chunk.data_ptr() + byte_off, dst.length, pe, stream)
-
-
-def sym_get_into(
-    local_chunk: torch.Tensor, byte_off: int, dst_tensor: torch.Tensor, pe: int, stream: int
-) -> None:
-    """Read into a tensor on the given stream. The caller orders subsequent access."""
-    sym_get(local_chunk, byte_off, tensor_buffer(dst_tensor), pe, stream)
-
-
-def sym_put_from(
-    local_chunk: torch.Tensor, byte_off: int, src_tensor: torch.Tensor, pe: int, stream: int
-) -> None:
-    """Write from a tensor on the given stream. The caller orders subsequent access."""
-    sym_put(local_chunk, byte_off, tensor_buffer(src_tensor), pe, stream)
-
-
-def cross_rank_barrier(ctx: dict, stream: int) -> None:
-    """Host-side cross-rank barrier（dispatch/combine 的 inter_rank_sync）。
-
-    **当前为 no-op**：host-blocking 跨 rank 集体（无论 shmem ``acl_shmem_barrier_all``
-    还是 ``torch.distributed.barrier``）在 buffer-backed + 异步流（comm stream）场景
-    下都容易卡死（等待 pending RMA / 非默认 stream 上的 HCCL 集体互相等待）。跨卡
-    RMA 的顺序由 kernel 内 grid_sync 与调用方的 ``torch.npu.synchronize()`` /
-    ``dist.barrier`` 保证。
-    ``stream`` / ``_barrier_round`` 保留兼容。
+    Supply the physical byte extent and NPU format for packed or strided weights.
+    Dense buffers use their logical size and the default format.
     """
+    import torch_npu
+
+    if not isinstance(ptr, int):
+        raise TypeError(f"ptr must be an int address, got {type(ptr).__name__}")
+    if ptr <= 0:
+        raise ValueError(f"ptr must be positive, got {ptr}")
+    shape = tuple(int(d) for d in shape)
+    if any(d < 0 for d in shape):
+        raise ValueError(f"shape dims must be non-negative, got {shape}")
+    if stride is None:
+        stride = _contiguous_strides(shape)
+    if storage_offset is None:
+        storage_offset = 0
+    if nbytes is None:
+        nbytes = math.prod(shape) * dtype.itemsize
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+    metadata = {
+        "data_ptr": int(ptr),
+        "device": device,
+        "nbytes": int(nbytes),
+        "dtype": dtype,
+        "size": list(shape),
+        "stride": [int(s) for s in stride],
+        "storage_offset": int(storage_offset),
+    }
+    if npu_format is not None:
+        metadata["npu_format"] = int(npu_format)
+    storage = torch_npu._C._construct_storage_from_data_pointer(
+        metadata["data_ptr"], metadata["device"], metadata["nbytes"])
+    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+        metadata, storage)
+
+
+def record_barrier_round(ctx: dict) -> None:
+    """Record a compatibility barrier round. This hook only updates host bookkeeping."""
     ctx['_barrier_round'] = int(ctx.get('_barrier_round', 0)) + 1

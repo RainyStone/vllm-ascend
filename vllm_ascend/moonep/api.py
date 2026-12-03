@@ -12,7 +12,7 @@ import torch.distributed as dist
 
 from ._common import (
     BARRIER_SLOTS,
-    cross_rank_barrier,
+    record_barrier_round,
 )
 from .buffer_c import (
     _OWNER_SOURCE_VA_ATTR,
@@ -22,6 +22,7 @@ from .buffer_c import (
     create_vmm_physical,
     map_to_sym_ptr,
 )
+from .combine_publish import publish_expert_rows
 from .planning import MoonEPCommPlan, allocate_planning_outputs, run_dispatch_planning
 
 from .ops import (
@@ -110,7 +111,6 @@ def _log_context_buffer_size(ctx: dict) -> None:
     if int(ctx['rank']) != 0:
         return
 
-    R = int(ctx['R'])
     hidden_chunk_bytes = tensor_nbytes(ctx['hidden_buf'])
     meta_vars_bytes = sum(tensor_nbytes(ctx[name]) for name in (
         'weights_buf',
@@ -120,14 +120,11 @@ def _log_context_buffer_size(ctx: dict) -> None:
     ))
     local_temp_bytes = tensor_nbytes(ctx['planning_workspace'])
     op_workspace_bytes = sum(op._ws_bytes for op in ctx['kernels'].values())
-    combine_udma_payload_bytes = (
-        int(ctx['NvS']) * int(ctx['H']) * torch.bfloat16.itemsize
-        + int(ctx['R']) * int(ctx['NvS']) * torch.float32.itemsize
-    )
-    combine_udma_local_workspace_bytes = (
-        (combine_udma_payload_bytes + 63) // 64 * 64
-        + 32 * 64
-    )
+    combine_udma_local_workspace_bytes = 0
+    if ctx['_combine_use_udma']:
+        # GetUdmaCombineWorkspaceLayout reserves one BF16 row and one int32 destination per route.
+        payload_bytes = int(ctx['NvS']) * (int(ctx['H']) * torch.bfloat16.itemsize + torch.int32.itemsize)
+        combine_udma_local_workspace_bytes = (payload_bytes + 63) // 64 * 64 + 32 * 64
 
     log_lines = [
         "MoonEP-Ascend comm buffer sizes (per rank):",
@@ -155,13 +152,14 @@ def _create_context(
     K: int,
     E: int,
     num_ep_ranks: int,
-    num_sms: int | None = None,
-    token_padding: int = 128,
-    B: int | None = None,
-    group: "dist.ProcessGroup | None" = None,
-    rank: int | None = None,
-    use_udma: bool = True,
-    udma_flags: dict | None = None,
+    *,
+    num_sms: int | None,
+    token_padding: int,
+    B: int | None,
+    group: "dist.ProcessGroup | None",
+    rank: int | None,
+    use_udma: bool,
+    udma_flags: dict[str, bool],
 ) -> dict:
     """Pre-allocate all shmem symmetric chunks and local temp buffers.
 
@@ -275,8 +273,7 @@ def _create_context(
     ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
                       'prefetch': True}
     requested_udma = {name: bool(use_udma) for name in ctx_udma_flags}
-    if udma_flags:
-        requested_udma.update({name: bool(value) for name, value in udma_flags.items()})
+    requested_udma.update(udma_flags)
     effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
                       for name in ctx_udma_flags}
     os.environ['ASCEND_MOONEP_USE_UDMA'] = '1' if any(effective_udma.values()) else '0'
@@ -473,8 +470,6 @@ class Buffer:
             use_udma=use_udma,
             udma_flags=udma_flags,
         )
-        # buffer-backed 路径：等 init_with_buffer 后 _ensure_shmem_views 才置 True。
-        self._shmem_ready = False
         self._comm_stream = torch_npu.npu.Stream(
             device=int(self._ctx['device']),
             priority=self.comm_stream_priority,
@@ -560,10 +555,8 @@ class Buffer:
         Collective: every rank must call ``destroy`` together. Must be called
         before tearing down the process group. Idempotent.
 
-        调用顺序契约（R4）：**先 ``ShmemRuntime.finalize()`` 再本方法**。Buffer
-        自身不 finalize shmem（归框架/调用方）；VMM 物理 handle 必须存活到
-        ``aclshmem_finalize`` 完成（shmem_host_init.h），先 free 物理内存再
-        finalize 是 use-after-free。见 kernel_test_utils.destroy_active_buffers。
+        Call ShmemRuntime.finalize() first. The registered VMM handles must stay
+        valid until collective SHMEM finalization completes.
         """
         if self._destroyed:
             return
@@ -602,19 +595,7 @@ class Buffer:
         if uses_process_group:
             dist.barrier(group=group)
 
-        # Drop views before owners. Tensor deleters must NOT release the shmem
-        # allocations — release happened via core.free above.
-        for key in (
-            'hidden_buf_local',
-            'weights_buf_local',
-            'hidden_buf',
-            'weights_buf',
-            'barrier_buf',
-            'combine_sync_buffer',
-            'planning_workspace',
-            'dispatch_sync_buffer',
-        ):
-            ctx.pop(key, None)
+        # The VMM owners above have released their storage. Discard the remaining aliases.
         ctx.clear()
         self._ctx = None
         self._comm_stream = None
@@ -651,7 +632,7 @@ class Buffer:
         zero_copy: bool,
     ) -> None:
         if inter_rank_sync:
-            cross_rank_barrier(ctx, None)
+            record_barrier_round(ctx)
 
         if planning_args is not None:
             topk_flat, tokens_per_expert, cu_seqlens = planning_args
@@ -662,8 +643,6 @@ class Buffer:
             hidden_sh,
             route_weights_sk,
             plan,
-            build_dedup_map=planning_args is not None,
-            shmem_instance_id=0,
         )
         if not zero_copy:
             # master-style boundary copies (same stream, plain device copies).
@@ -709,7 +688,6 @@ class Buffer:
                 weight_home,
                 weight_slots,
                 experts_to_fetch,
-                shmem_instance_id=0,
             )
 
     # ------------------------------------------------------------------
@@ -934,12 +912,7 @@ class Buffer:
         )
         ctx["num_valid_tokens"] = valid_tokens
         if fused_publish:
-            publisher = getattr(self, "_combine_publisher", None)
-            if publisher is None:
-                from .combine_publish import CombinePublisher
-
-                publisher = self._combine_publisher = CombinePublisher()
-            publisher.publish(
+            publish_expert_rows(
                 hidden_nvsh, ctx["hidden_buf_local"], row_counts,
                 clear_tail=clear_publish_tail,
             )
@@ -949,7 +922,7 @@ class Buffer:
         else:
             ctx["hidden_buf_local"].copy_(hidden_nvsh)
         if inter_rank_sync:
-            cross_rank_barrier(ctx, None)
+            record_barrier_round(ctx)
         output = torch.empty(capacity, hidden_size, dtype=torch.bfloat16, device=hidden_nvsh.device)
         ctx["kernels"]["combine"].compute_weighted(ctx, output, plan, source_topk_weights_sk)
         return output, None, None

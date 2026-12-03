@@ -1,20 +1,7 @@
-"""
-ShmemRuntime: module-level wrapper over the shmem symmetric-heap lifecycle.
+"""Manage the bundled SHMEM runtime and its registered VMM allocations.
 
-[方案 B] init/finalize 复用 ``vllm_ascend.moonep.buffer_c`` 的 C 接口封装
-(``shmem_init`` / ``shmem_finalize``)，使 ShmemRuntime 与 ``_C`` 共享同一个
-libshmem.so 实例（不再依赖 shmem Python 包）。rank/world_size/barrier 改用
-``torch.distributed``。原 shmem Python 包实现保留在注释里，便于回退。
-
-buffer-backed 初始化支持两种 bootstrap：
-  - ``init_with_buffer``（默认）—— UID bootstrap（单机，rank0 生成 UID 经 dist
-    广播；对称空间作用域由广播范围决定）。
-  - ``init_with_ip_port``（或 ``init_with_buffer(ip_port=...)``）—— ip_port /
-    DEFAULT bootstrap（多机，全体 rank 传同一 ``tcp://<rank0_ip>:<port>``，
-    rank0 建 config store server、其余连 client，无需 UID 广播）。
-
-原方案 A 说明：shmem Python 包加载自己的 libshmem.so 实例，与 _C 用的副本
-独立，两条路径不能混用（Do not mix）。
+UID bootstrap broadcasts the identifier through the process group. IP/port
+bootstrap connects all ranks to the same config store.
 """
 
 from __future__ import annotations
@@ -73,11 +60,6 @@ def _env_shmem_ip_port() -> str | None:
     if not _multi_node_launch() or not master_addr or not master_port:
         return None
     return default_shmem_ip_port(master_addr, int(master_port))
-
-# --- 原实现（方案 A：shmem Python 包）---
-# import shmem.core as core
-# from shmem.core.direct import my_pe, n_pes
-# from shmem.core.utils import Buffer as SymBuffer
 
 
 class ShmemRuntime:
@@ -322,15 +304,12 @@ class ShmemRuntime:
         only after diagnostics are captured.
         """
         if cls._initialized:
-            # [方案 B] 复用 buffer_c 封装
             rc = int(shmem_finalize())
             if rc != 0:
                 cls._poisoned = True
                 raise RuntimeError(
                     f"aclshmem_finalize failed with {rc}; runtime state and "
                     "caller-owned VMM backing remain live")
-            # --- 原实现（方案 A）---
-            # core.finalize()
             cls._initialized = False
             cls._poisoned = False
             return rc
@@ -338,14 +317,7 @@ class ShmemRuntime:
 
     @classmethod
     def is_initialized(cls) -> bool:
-        # [方案 B] C 接口未暴露 init_status，用内部标志
         return cls._initialized
-        # --- 原实现（方案 A）---
-        # try:
-        #     from shmem.core.direct import InitStatus, init_status
-        #     return init_status() == InitStatus.INITIALIZED
-        # except Exception:
-        #     return cls._initialized
 
     @classmethod
     def runtime_library_info(cls) -> dict[str, object] | None:
@@ -356,29 +328,16 @@ class ShmemRuntime:
 
     @staticmethod
     def rank() -> int:
-        # [方案 B] C 接口路径下 Python 包实例未 init，改用 dist
         return int(dist.get_rank())
-        # --- 原实现（方案 A）---
-        # return int(my_pe())
 
     @staticmethod
     def world_size() -> int:
         return int(dist.get_world_size())
-        # --- 原实现（方案 A）---
-        # return int(n_pes())
 
     @staticmethod
     def barrier(group=None) -> None:
-        # [方案 B] v1.3 aclshmem_barrier_all：全局 barrier + 等 pending RMA 完成
+        """Wait for all SHMEM ranks, independent of the optional process group."""
         acl_shmem_barrier_all()
-        # --- 原实现（方案 A）---
-        # """Best-effort shmem barrier; falls back to ``dist.barrier`` when the
-        # python binding does not expose one."""
-        # barrier = getattr(core, "barrier", None)
-        # if callable(barrier):
-        #     barrier()
-        # else:
-        #     dist.barrier(group=group)
 
 
 def runtime_library_info() -> dict[str, object] | None:

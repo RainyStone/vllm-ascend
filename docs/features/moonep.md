@@ -6,43 +6,6 @@ MoonEP is available on Ascend950 (A5). The vLLM Ascend build includes the
 MoonEP CANN operators, native extension and pinned SHMEM runtime. The
 integration uses the bundled `vllm_ascend.moonep` package.
 
-## Historical main2main baseline
-
-The integration branch `moonep_main` replays the six MoonEP commits through
-`moonep_v0.30.0` (`8d173bb61238`) on vllm-ascend main (`4e11513255d8`).
-Its verified vLLM revision is `ba15685ab7f4` (main2main 1106).
-Model Runner V2 initializes MoonEP after weight loading. The companion
-`ascend-moonep` checkout is `92f06ff4304d`.
-
-Historical smoke runs on Ascend A5 exercised Qwen3.6-35B-A3B
-with BF16 dispatch at EP2 and DeepSeek-V4-Flash with MXFP8 dispatch at EP8. Each
-run completed all 16 GSM8K requests and matched 15 reference answers. These
-results describe the tested integration revisions.
-
-## Previous v0.30.0 migration and validation
-
-The v0.30.0 branch migrated the final MoonEP implementation from `moonep_v0.23.0`
-(`73d2f9e4e21e911ec86682684bc46d862674a595`) onto
-`releases/v0.30.0` (`56279e424b0636afe936d011ff65b9c4e6a6c82e`).
-
-The companion vLLM checkout is `releases/v0.30.0`
-(`ced6857afa0ea7b2e3f0846a62e1394e90f15607`). The SDK feature baseline is
-`ascend-moonep` `urma_dev` (`6de30d77d0f21721bce35a73018160e56fb9d656`).
-The validation container uses `urma_dev_vllm_ascend_v0.30.0` with the CANN 9.2
-header-layout compatibility commit `5a312f186bc6bf197df223f67d2cd4f7c9b1274d`.
-The original migration changed vllm-ascend source only. The SHMEM compatibility
-fix described below additionally requires rebuilding the SDK's SHMEM library.
-
-The previous workspace and source branch remain separate baselines.
-
-**Status: CPU regression and fresh-process native-loader checks pass.** On Ascend A5,
-two-rank SHMEM initialization/finalization passes in both memfabric/SHMEM load orders. Eight-rank eager model smoke tests pass for
-Qwen3-30B-A3B-Instruct-2507 with MoonEP BF16 transport, and DeepSeek-V4-Flash
-with MoonEP MXFP8 transport and auto/BF16 attention KV. Each model configuration
-completes 11 short-decode, long-prefill, concurrent-completion and chat requests,
-with memfabric loaded normally in all workers. These are smoke checks, not a
-numerical-equivalence, sparse-offload feature, or performance qualification.
-
 ## Execution integration
 
 - `AscendRoutedExperts` registers the actual owner of expert Parameters.
@@ -144,21 +107,7 @@ SHMEM's device-state getter must have local symbol binding when memfabric is
 loaded in the same worker. Both libraries otherwise export the legacy
 `HybmGetInitDeviceId()` name, allowing SHMEM to read memfabric's uninitialized
 device number and fail initialization. The integrated build applies the SHMEM
-internal visibility patch at build time. The companion SDK used for the
-v0.30.0 migration also applied a device-ID normalization patch.
-
-## Previous v0.30.0 validation environment
-
-The validation container uses Python 3.12.13,
-torch 2.10.0 and torch-npu 2.10.0.post7. Fresh-process checks resolve vLLM,
-vllm-ascend and ascend-moonep to the selected latest workspace. The Python 3.12
-aarch64 SDK extension and unified MXFP8/publish library ABI load successfully.
-These checks do not initialize distributed communication or launch NPU kernels.
-
-Verify package origins, the native extension selected for the interpreter
-and architecture, loaded SDK/SHMEM/device libraries, and their hashes in a
-fresh process before any device validation. Build compatible candidates
-inside the new workspace if necessary; preserve the old installed artifacts.
+internal visibility patch when building the bundled SHMEM runtime.
 
 ## Validation handoff
 
