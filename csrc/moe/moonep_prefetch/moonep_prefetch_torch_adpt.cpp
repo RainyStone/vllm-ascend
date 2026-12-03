@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "moonep_prefetch_torch_adpt.h"
+
 #include <acl/acl.h>
 #include <algorithm>
 #include <cstdint>
@@ -82,10 +84,3 @@ torch::Tensor LaunchPrefetch(
 }
 
 }  // namespace ascend_moonep::ops
-
-TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
-{
-    using namespace ascend_moonep::ops;
-    library.def("moonep_prefetch(Tensor home, Tensor(a!) slots, Tensor experts_to_copy, bool use_udma) -> Tensor(a!)");
-    library.impl("moonep_prefetch", torch::kPrivateUse1, &LaunchPrefetch);
-}

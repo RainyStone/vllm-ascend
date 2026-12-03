@@ -6,6 +6,7 @@ if(NOT EXISTS "${MOONEP_SHMEM_DIR}/lib/libshmem.so")
   message(FATAL_ERROR "Build MoonEP SHMEM before configuring with csrc/moonep/build_shmem.sh ${SOC_VERSION}")
 endif()
 
+target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MOONEP_OPS)
 target_sources(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}/../moe/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
   "${MOONEP_ROOT}/../moe/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"

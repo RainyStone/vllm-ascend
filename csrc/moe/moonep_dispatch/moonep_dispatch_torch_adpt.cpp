@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "moonep_dispatch_torch_adpt.h"
+
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <torch/extension.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "../moonep_planning/planning.h"
+#include "../moonep_planning/moonep_planning_torch_adpt.h"
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
@@ -193,8 +195,7 @@ uint64_t NextDispatchMagic() {
 
 }  // namespace
 
-void
-MoonEPDispatch(
+void MoonEPDispatch(
     torch::Tensor hidden_sh,
     c10::optional<torch::Tensor> route_weights,
     torch::Tensor dst,
@@ -299,17 +300,3 @@ void MoonEPMxfp8Dispatch(
 }
 
 }  // namespace ascend_moonep::ops
-
-TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
-{
-    using namespace ascend_moonep::ops;
-    library.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, Tensor dup_groups, Tensor dup_loffs, "
-                "Tensor dup_counts, Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, Tensor(c!) sync, "
-                "int tokens, int valid_tokens, int hidden, int topk, int ranks, int rank, bool use_udma) -> ()");
-    library.impl("moonep_dispatch", torch::kPrivateUse1, &MoonEPDispatch);
-    library.def("moonep_dispatch.mxfp8(Tensor input, Tensor scales, Tensor(a!) output, Tensor(b!) output_scales, "
-                "Tensor row_bound, Tensor(c!)? packed_input, Tensor? weights, Tensor dst, Tensor dup_groups, "
-                "Tensor dup_loffs, Tensor dup_counts, Tensor(d!) hidden_buf, Tensor(e!)? weights_buf, Tensor(f!) sync, "
-                "int tokens, int valid_tokens, int topk, int ranks, int rank, bool use_udma) -> ()");
-    library.impl("moonep_dispatch.mxfp8", torch::kPrivateUse1, &MoonEPMxfp8Dispatch);
-}

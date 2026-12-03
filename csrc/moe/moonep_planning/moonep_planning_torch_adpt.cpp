@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "moonep_planning_torch_adpt.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -11,7 +13,6 @@
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/aclnn_buffer.h"
 #include "csrc/runtime_state.h"
-#include "planning.h"
 
 namespace {
 
@@ -708,19 +709,3 @@ void Planning(
 }
 
 }  // namespace ascend_moonep::ops
-
-TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
-{
-    using namespace ascend_moonep::ops;
-    library.def("moonep_planning_local_workspace_elements(int tokens, int topk, int experts, int ranks, int cores) -> int",
-                &PlanningLocalWorkspaceElements);
-    library.def("moonep_planning_symmetric_workspace_bytes(int experts, int routes, int ranks) -> int",
-                &PlanningSymmetricWorkspaceBytes);
-    library.def("moonep_planning_skips_source_dup() -> bool", &PlanningSkipsSourceDup);
-    library.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
-                "Tensor(d!) dup_groups, Tensor(e!) dup_loffs, Tensor(f!) dup_counts, Tensor(g!) local_workspace, "
-                "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
-                "int experts, int max_routes, int slots, int cores, int rank, int ranks, bool use_udma, "
-                "Tensor(h!)? local_counts=None) -> ()");
-    library.impl("moonep_planning", torch::kPrivateUse1, &Planning);
-}
