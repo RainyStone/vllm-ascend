@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "moonep_home_gmm_torch_adpt.h"
+
 #include <torch/extension.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
 #include "csrc/aclnn_buffer.h"
 
-namespace {
+namespace ascend_moonep::ops {
 int64_t HomeGmmCoreCount()
 {
     int32_t device = 0;
@@ -30,12 +32,4 @@ void HomeGmm(const at::Tensor& x, const at::Tensor& weight, const std::optional<
     auto y_bytes = ByteView(output);
     EXEC_NPU_CMD(aclnnMoonepHomeGmm, x, w_bytes, ws_bytes, xs_bytes, counts, config, transposed, nz, y_bytes);
 }
-}  // namespace
-
-TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
-{
-    library.def("moonep_home_gmm_core_count() -> int", &HomeGmmCoreCount);
-    library.def("moonep_home_gmm(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
-                "Tensor counts, int[] config, bool transposed, bool nz, Tensor(a!) output) -> ()");
-    library.impl("moonep_home_gmm", torch::kPrivateUse1, &HomeGmm);
-}
+}  // namespace ascend_moonep::ops
