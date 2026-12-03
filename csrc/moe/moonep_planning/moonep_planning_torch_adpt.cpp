@@ -1,17 +1,77 @@
-#include "csrc/ops/planning.h"
-
+// SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <torch/extension.h>
 
-#include "shmem.h"
-
+#include "../../aclnn_torch_adapter/op_api_common.h"
 #include "ascend_moonep/kernels/types.h"
-#include "csrc/launcher.h"
+#include "csrc/aclnn_buffer.h"
+#include "csrc/runtime_state.h"
+#include "planning.h"
 
 namespace {
+
+void LaunchPlanningKernel(
+    torch::Tensor topk_idx,
+    torch::Tensor dst,
+    torch::Tensor cu_seqlens,
+    torch::Tensor experts_to_copy,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
+    torch::Tensor tpe_all,
+    torch::Tensor tpe_prefix,
+    torch::Tensor balance,
+    torch::Tensor z_tensor,
+    torch::Tensor alloc_tensor,
+    torch::Tensor alloc_cumsum,
+    torch::Tensor expert_offsets,
+    torch::Tensor core_expert_counts,
+    torch::Tensor dup_workspace,
+    torch::Tensor dup_key_workspace,
+    const ascend_moonep::PlanningTilingData& tiling,
+    void* symmetric_buffer,
+    int64_t symmetric_buffer_bytes,
+    uint64_t ffts_addr,
+    const c10::optional<torch::Tensor>& local_counts) {
+    TORCH_CHECK(symmetric_buffer != nullptr,
+                "planning symmetric_buffer must not be null");
+    auto buf_topk_idx = ByteView(topk_idx);
+    auto buf_local_counts = local_counts ? ByteView(*local_counts) : at::Tensor{};
+    auto buf_symmetric_buffer = ByteView(symmetric_buffer, symmetric_buffer_bytes);
+    auto buf_dst = ByteView(dst);
+    auto buf_cu_seqlens = ByteView(cu_seqlens);
+    auto buf_experts_to_copy = ByteView(experts_to_copy);
+    auto buf_dup_groups = ByteView(dup_groups);
+    auto buf_dup_loffs = ByteView(dup_loffs);
+    auto buf_dup_counts = ByteView(dup_counts);
+    auto buf_tpe_all = ByteView(tpe_all);
+    auto buf_tpe_prefix = ByteView(tpe_prefix);
+    auto buf_balance = ByteView(balance);
+    auto buf_z_tensor = ByteView(z_tensor);
+    auto buf_alloc_tensor = ByteView(alloc_tensor);
+    auto buf_alloc_cumsum = ByteView(alloc_cumsum);
+    auto buf_expert_offsets = ByteView(expert_offsets);
+    auto buf_core_expert_counts = ByteView(core_expert_counts);
+    auto buf_dup_workspace = ByteView(dup_workspace);
+    auto buf_dup_key_workspace = ByteView(dup_key_workspace);
+    const std::array<int64_t, 16> config = {
+        tiling.rank, tiling.world_size, tiling.num_tokens, tiling.num_topk,
+        tiling.num_experts, tiling.num_max_tokens_per_rank, tiling.num_prefetch_slots, tiling.block_dim,
+        tiling.symmetric_tpe_offset, tiling.symmetric_dup_rank_counts_offset, tiling.source_dup_tokens_per_tile, tiling.owner_reduce_tile_elems,
+        tiling.num_valid_tokens, tiling.skip_source_dup, static_cast<int64_t>(tiling.load_stats_barrier_mode), static_cast<int64_t>(ffts_addr)
+    };
+    at::IntArrayRef launch_config(config);
+    EXEC_NPU_CMD(aclnnMoonepPlanning,
+        buf_topk_idx, buf_local_counts, launch_config, buf_symmetric_buffer, buf_dst,
+        buf_cu_seqlens, buf_experts_to_copy, buf_dup_groups, buf_dup_loffs, buf_dup_counts,
+        buf_tpe_all, buf_tpe_prefix, buf_balance, buf_z_tensor, buf_alloc_tensor,
+        buf_alloc_cumsum, buf_expert_offsets, buf_core_expert_counts, buf_dup_workspace, buf_dup_key_workspace);
+}
 
 constexpr int64_t kMinPlanningCores = 8;
 constexpr int64_t kMaxPlanningCores = 56;
@@ -491,7 +551,7 @@ void Planning(
     int64_t world_size,
     bool use_udma,
     const c10::optional<torch::Tensor>& local_counts) {
-    TORCH_CHECK(rank == aclshmem_my_pe(), "rank does not match the active CANN-SHMEM PE");
+    TORCH_CHECK(rank == ReadRuntimeState().rank, "rank does not match the active CANN-SHMEM PE");
     (void)use_udma;
     CheckNpuInt32(topk_idx, "topk_idx");
     CheckNpuInt32(dst, "dst");
@@ -648,3 +708,19 @@ void Planning(
 }
 
 }  // namespace ascend_moonep::ops
+
+TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
+{
+    using namespace ascend_moonep::ops;
+    library.def("moonep_planning_local_workspace_elements(int tokens, int topk, int experts, int ranks, int cores) -> int",
+                &PlanningLocalWorkspaceElements);
+    library.def("moonep_planning_symmetric_workspace_bytes(int experts, int routes, int ranks) -> int",
+                &PlanningSymmetricWorkspaceBytes);
+    library.def("moonep_planning_skips_source_dup() -> bool", &PlanningSkipsSourceDup);
+    library.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
+                "Tensor(d!) dup_groups, Tensor(e!) dup_loffs, Tensor(f!) dup_counts, Tensor(g!) local_workspace, "
+                "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
+                "int experts, int max_routes, int slots, int cores, int rank, int ranks, bool use_udma, "
+                "Tensor(h!)? local_counts=None) -> ()");
+    library.impl("moonep_planning", torch::kPrivateUse1, &Planning);
+}

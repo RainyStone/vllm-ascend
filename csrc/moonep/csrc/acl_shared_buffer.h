@@ -106,6 +106,5 @@ int acl_shmem_init_with_buffers_ip_port(
 std::vector<int64_t> acl_shmem_plan_udma_qp_layout(
     bool enable_udma, uint32_t qp_count, bool prefetch_overlap);
 std::vector<int64_t> acl_shmem_udma_qp_layout();
-const UdmaQpLayout& CurrentUdmaQpLayout();
 void acl_shmem_barrier_all_on_stream(int64_t stream);
 }

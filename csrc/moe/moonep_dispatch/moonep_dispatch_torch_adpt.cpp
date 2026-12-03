@@ -1,17 +1,60 @@
-#include "csrc/ops/moonep_dispatch.h"
-
+// SPDX-License-Identifier: Apache-2.0
+#include <array>
 #include <cstdint>
 #include <limits>
+#include <torch/extension.h>
 
-#include "shmem.h"
-
+#include "../../aclnn_torch_adapter/op_api_common.h"
+#include "../moonep_planning/planning.h"
 #include "ascend_moonep/kernels/types.h"
+#include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
-#include "csrc/launcher.h"
-#include "csrc/ops/planning.h"
-#include "csrc/acl_shared_buffer.h"
+#include "csrc/runtime_state.h"
 
 namespace {
+
+void LaunchMoonEPDispatchKernel(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scales,
+    const torch::Tensor& row_bound,
+    const torch::Tensor& weights,
+    const torch::Tensor& dst,
+    const torch::Tensor& dup_groups,
+    const torch::Tensor& dup_loffs,
+    const torch::Tensor& dup_counts,
+    const torch::Tensor& output,
+    const torch::Tensor& output_scales,
+    const torch::Tensor& packed_input,
+    const torch::Tensor& hidden_buf,
+    const torch::Tensor& weights_buf,
+    const torch::Tensor& sync_buffer,
+    const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    bool use_udma,
+    uint64_t magic) {
+    const auto input_scales_desc = ByteView(input_scales);
+    const auto row_bound_desc = ByteView(row_bound);
+    const auto weights_desc = ByteView(weights);
+    const auto dst_desc = use_udma ? ByteView(dst) : dst;
+    const auto dup_groups_desc = ByteView(dup_groups);
+    const auto dup_loffs_desc = ByteView(dup_loffs);
+    const auto dup_counts_desc = ByteView(dup_counts);
+    const auto output_desc = ByteView(output);
+    const auto output_scales_desc = ByteView(output_scales);
+    const auto packed_input_desc = ByteView(packed_input);
+    const auto hidden_buf_desc = ByteView(hidden_buf);
+    const auto weights_buf_desc = ByteView(weights_buf);
+    const auto sync_desc = use_udma ? ByteView(sync_buffer) : torch::Tensor{};
+    const std::array<int64_t, 9> config = {
+        tiling.S, tiling.H, tiling.K, tiling.R,
+        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count,
+        static_cast<int64_t>(magic),
+    };
+    at::IntArrayRef launch_config(config);
+    EXEC_NPU_CMD(aclnnMoonepDispatch,
+        input, input_scales_desc, row_bound_desc, weights_desc, dst_desc,
+        dup_groups_desc, dup_loffs_desc, dup_counts_desc, launch_config,
+        output_desc, output_scales_desc, packed_input_desc, hidden_buf_desc, weights_buf_desc, sync_desc);
+}
 
 void CheckSameDevice(
     const torch::Tensor& tensor,
@@ -48,9 +91,11 @@ CheckedDispatchArgs CheckDispatchArgs(
     int64_t K,
     int64_t R,
     int64_t rank,
+    bool use_udma,
     bool mxfp8 = false) {
 
-    TORCH_CHECK(rank == aclshmem_my_pe(), "rank does not match the active CANN-SHMEM PE");
+    const auto runtime = ReadRuntimeState();
+    TORCH_CHECK(rank == runtime.rank, "rank does not match the active CANN-SHMEM PE");
     CheckNpuContiguous(hidden_sh, "hidden_sh");
     CheckNpuContiguous(dst, "dst");
     CheckNpuContiguous(dup_groups, "dup_groups");
@@ -127,6 +172,7 @@ CheckedDispatchArgs CheckDispatchArgs(
         with_weights ? *route_weights_buf : hidden_buf;
 
     MoonEPDispatchTilingData tiling{};
+    tiling.udma_dispatch_qp_count = use_udma ? runtime.dispatch_qp_count : 0;
     tiling.S = static_cast<uint32_t>(S);
     tiling.H = static_cast<uint32_t>(H);
     tiling.K = static_cast<uint32_t>(K);
@@ -139,8 +185,7 @@ CheckedDispatchArgs CheckDispatchArgs(
 }
 
 uint64_t NextDispatchMagic() {
-    // Maintain magic counter, shared by the normal and profile pipelines so
-    // interleaved dispatches keep disjoint token completion magics.
+    // Maintain magic counter, shared by BF16 and MXFP8 so interleaved dispatches use distinct completion signals.
     static uint64_t magic = 2048;
     ++magic;
     return magic;
@@ -169,11 +214,8 @@ MoonEPDispatch(
 
     auto args = CheckDispatchArgs(
         hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank);
+        hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank, use_udma);
 
-    if (use_udma) {
-        args.tiling.udma_dispatch_qp_count = CurrentUdmaQpLayout().dispatch_qp_count;
-    }
     LaunchMoonEPDispatchKernel(
         hidden_sh, {}, {}, args.route_weights, dst, dup_groups, dup_loffs, dup_counts,
         {}, {}, {}, hidden_buf, args.route_weights_buf, sync_buffer,
@@ -218,7 +260,7 @@ void MoonEPMxfp8Dispatch(
     const auto carrier_width = (H + groups) / 2;
     auto args = CheckDispatchArgs(
         input, route_weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, true);
+        hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, use_udma, true);
 
     CheckNpuContiguous(input_scales, "input_scales");
     CheckNpuContiguous(output, "output");
@@ -245,7 +287,6 @@ void MoonEPMxfp8Dispatch(
                     "MXFP8 packed workspace must be BF16 [S,carrier_width]");
         CheckNpuContiguous(sync_buffer, "sync_buffer");
         CheckSameDevice(sync_buffer, input, "sync_buffer");
-        args.tiling.udma_dispatch_qp_count = CurrentUdmaQpLayout().dispatch_qp_count;
     }
     LaunchMoonEPDispatchKernel(
         input, input_scales, row_bound, args.route_weights, dst,
@@ -258,3 +299,17 @@ void MoonEPMxfp8Dispatch(
 }
 
 }  // namespace ascend_moonep::ops
+
+TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
+{
+    using namespace ascend_moonep::ops;
+    library.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, Tensor dup_groups, Tensor dup_loffs, "
+                "Tensor dup_counts, Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, Tensor(c!) sync, "
+                "int tokens, int valid_tokens, int hidden, int topk, int ranks, int rank, bool use_udma) -> ()");
+    library.impl("moonep_dispatch", torch::kPrivateUse1, &MoonEPDispatch);
+    library.def("moonep_dispatch.mxfp8(Tensor input, Tensor scales, Tensor(a!) output, Tensor(b!) output_scales, "
+                "Tensor row_bound, Tensor(c!)? packed_input, Tensor? weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(d!) hidden_buf, Tensor(e!)? weights_buf, Tensor(f!) sync, "
+                "int tokens, int valid_tokens, int topk, int ranks, int rank, bool use_udma) -> ()");
+    library.impl("moonep_dispatch.mxfp8", torch::kPrivateUse1, &MoonEPMxfp8Dispatch);
+}

@@ -1,13 +1,39 @@
-#include "csrc/ops/moonep_combine_weighted.h"
-
+// SPDX-License-Identifier: Apache-2.0
+#include <array>
 #include <cstdint>
 #include <limits>
+#include <torch/extension.h>
 
+#include "../../aclnn_torch_adapter/op_api_common.h"
 #include "ascend_moonep/kernels/types.h"
+#include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
-#include "csrc/launcher.h"
+#include "csrc/runtime_state.h"
+#include "moonep_combine_udma_weighted.h"
 
 namespace {
+
+void LaunchMoonEPCombineWeightedKernel(
+    torch::Tensor hidden_buf, torch::Tensor source_topk_weights_sk,
+    torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
+    torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
+    const ascend_moonep::MoonEPCombineTilingData& tiling) {
+    auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
+    auto buf_dst = ByteView(dst);
+    auto buf_dup_groups = ByteView(dup_groups);
+    auto buf_dup_loffs = ByteView(dup_loffs);
+    auto buf_dup_counts = ByteView(dup_counts);
+    auto buf_hidden_sk_out = ByteView(hidden_sk_out);
+    const std::array<int64_t, 7> config = {
+        tiling.rank, tiling.world_size, tiling.num_tokens, tiling.hidden,
+        tiling.num_topk, tiling.num_valid_tokens, 0,
+    };
+    at::IntArrayRef launch_config(config);
+    const at::Tensor unused;
+    EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
+        hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
+        buf_dup_counts, launch_config, buf_hidden_sk_out, unused, unused, unused, unused);
+}
 
 void CheckSameDevice(
     const torch::Tensor& tensor,
@@ -79,3 +105,40 @@ void MoonEPCombineWeighted(
 }
 
 }  // namespace ascend_moonep::ops
+
+namespace {
+int64_t CombineWorkspaceBytes(int64_t tokens, int64_t hidden, int64_t topk, int64_t ranks)
+{
+    return ascend_moonep::ops::GetUdmaCombineWorkspaceLayout(tokens, hidden, topk, ranks).total_bytes;
+}
+
+void CombineWeighted(at::Tensor hidden_buf, at::Tensor weights, at::Tensor dst,
+                     at::Tensor dup_groups, at::Tensor dup_loffs, at::Tensor dup_counts, at::Tensor output,
+                     int64_t tokens, int64_t valid_tokens, int64_t hidden, int64_t topk, int64_t ranks,
+                     int64_t rank, const std::optional<at::Tensor>& sync, const std::optional<at::Tensor>& scratch)
+{
+    const auto runtime = ascend_moonep::ReadRuntimeState();
+    TORCH_CHECK(rank == runtime.rank, "rank does not match the active CANN-SHMEM PE");
+    TORCH_CHECK(sync.has_value() == scratch.has_value(), "UDMA Combine requires both sync and scratch buffers");
+    if (sync) {
+        TORCH_CHECK(ranks == runtime.world_size, "UDMA weighted combine world size does not match SHMEM");
+        const auto layout = ascend_moonep::ops::GetUdmaCombineWorkspaceLayout(tokens, hidden, topk, ranks);
+        ascend_moonep::ops::MoonEPUdmaCombineWeighted(hidden_buf, weights, *sync, dst, dup_groups, dup_loffs,
+            dup_counts, output, tokens, valid_tokens, hidden, topk, ranks, rank, *scratch, layout);
+    } else {
+        ascend_moonep::ops::MoonEPCombineWeighted(hidden_buf, weights, dst, dup_groups, dup_loffs,
+            dup_counts, output, tokens, valid_tokens, hidden, topk, ranks, rank);
+    }
+}
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
+{
+    using namespace ascend_moonep::ops;
+    library.def("moonep_combine_workspace_bytes(int tokens, int hidden, int topk, int ranks) -> int",
+                &CombineWorkspaceBytes);
+    library.def("moonep_combine_weighted(Tensor hidden_buf, Tensor weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(a!) output, int tokens, int valid_tokens, int hidden, "
+                "int topk, int ranks, int rank, Tensor(b!)? sync=None, Tensor(c!)? scratch=None) -> ()");
+    library.impl("moonep_combine_weighted", torch::kPrivateUse1, &CombineWeighted);
+}
