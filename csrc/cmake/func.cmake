@@ -685,7 +685,6 @@ function(add_bin_compile_target)
                 # per-operator source directory.
                 foreach(_moon_header_dir
                         moonep/include
-                        moonep/kernels
                         moe/moonep_dispatch/op_kernel
                         third_party/shmem/install/shmem/include
                         third_party/shmem/install/shmem/src)

@@ -381,6 +381,7 @@ class cmake_build_ext(build_ext):
 
             for root, _, files in os.walk(self.build_temp):
                 for file in files:
+                    # An older incremental build may still contain the retired standalone kernel library.
                     if file.startswith("_C.cpython-") or file in ("_C.so", "libascend_moonep_kernels.so"):
                         continue
                     if file.endswith(".so"):

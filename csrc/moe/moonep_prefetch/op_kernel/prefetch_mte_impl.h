@@ -9,12 +9,6 @@
 
 using namespace AscendC;
 
-#if defined(__GNUC__)
-#define ASCEND_MOONEP_EXPORT __attribute__((visibility("default")))
-#else
-#define ASCEND_MOONEP_EXPORT
-#endif
-
 // in MoonEP
 // E：896
 // H：7168
@@ -44,11 +38,7 @@ __aicore__ inline int32_t AivWorkerIndex()
 
 }  // namespace
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 prefetch_weight_kernel(
     GM_ADDR remote_expert_addr,
     GM_ADDR prefetch_buffers_addr,
@@ -155,27 +145,3 @@ prefetch_weight_kernel(
     }
     aclshmem_quiet();
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_do(
-    void* stream,
-    uint8_t* remote_expert,
-    uint8_t* prefetch_buffers,
-    uint8_t* experts_to_copy,
-    int64_t num_experts,
-    int64_t hidden,
-    int64_t hidden_prime,
-    int64_t num_slots,
-    int64_t block_dim) {
-
-    prefetch_weight_kernel<<<block_dim, nullptr, stream>>>(
-        remote_expert,
-        prefetch_buffers,
-        experts_to_copy,
-        num_experts,
-        hidden,
-        hidden_prime,
-        num_slots);
-}
-
-#endif

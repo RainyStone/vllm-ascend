@@ -1964,11 +1964,7 @@ __aicore__ inline void MoonEPUdmaCombineWeightedImpl(
         reinterpret_cast<const __gm__ float*>(source_topk_weights_gm));
 }
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_udma_combine_weighted_kernel(
     GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
     GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
@@ -1990,54 +1986,3 @@ moonep_udma_combine_weighted_kernel(
         dup_loffs_gm, dup_counts_gm, output_sh_gm, output_sk_gm,
         sync_buffer_gm, workspace_gm, bandwidth_scratch, tiling, invocation_magic, source_topk_weights_gm, normalized_dst_gm);
 }
-
-
-
-// ============================================================
-// Host-side launcher (C-linkage)
-// ============================================================
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default")))
-void moonep_udma_combine_weighted_kernel_do(
-    void* stream,
-    uint8_t* hidden_nvsh,
-    uint8_t* route_weights_nvs,
-    uint8_t* sync_buffer,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* output_sh,
-    uint8_t* output_sk,
-    uint8_t* local_workspace,
-    uint8_t* bandwidth_scratch,
-    uint8_t* tiling_host,
-    uint64_t invocation_magic,
-    uint8_t* source_topk_weights_sk, uint8_t* normalized_dst)
-{
-    auto* td = reinterpret_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(tiling_host);
-
-    moonep_udma_combine_weighted_kernel<<<kCombineAivNum, nullptr, stream>>>(
-        hidden_nvsh,
-        route_weights_nvs,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        output_sh,
-        output_sk,
-        sync_buffer,
-        local_workspace,
-        bandwidth_scratch,
-        *td,
-        invocation_magic,
-        source_topk_weights_sk, normalized_dst);
-}
-
-extern "C" __attribute__((visibility("default")))
-int moonep_udma_weight_reuse_fix_abi() {
-    return ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE |
-        (ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE << 1);
-}
-#endif

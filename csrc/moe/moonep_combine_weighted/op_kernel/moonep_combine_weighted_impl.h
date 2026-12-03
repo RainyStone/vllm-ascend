@@ -10,13 +10,11 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
-#include "ascend_moonep/kernels/launch.h"
 #include "ascend_moonep/kernels/types.h"
 
 using namespace AscendC;
 using half_t = __fp16;
 using bf16_t = bfloat16_t;
-using ascend_moonep::kMoonEPAivNum;
 using ascend_moonep::MoonEPCombineTilingData;
 
 namespace {
@@ -1007,11 +1005,7 @@ private:
 
 }  // namespace
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_combine_weighted_kernel(
     GM_ADDR hidden_buf, GM_ADDR source_topk_weights_sk, GM_ADDR dst,
     GM_ADDR dup_groups, GM_ADDR dup_loffs, GM_ADDR dup_counts,
@@ -1024,15 +1018,3 @@ moonep_combine_weighted_kernel(
     op.SetSourceWeights(source_topk_weights_sk);
     op.Process();
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void moonep_combine_weighted_kernel_do(
-    void* stream, uint8_t* hidden_buf, uint8_t* source_topk_weights_sk,
-    uint8_t* dst, uint8_t* dup_groups, uint8_t* dup_loffs,
-    uint8_t* dup_counts, uint8_t* hidden_sk_out, uint8_t* tiling_host) {
-    auto* td = reinterpret_cast<MoonEPCombineTilingData*>(tiling_host);
-    moonep_combine_weighted_kernel<<<kMoonEPAivNum, nullptr, stream>>>(
-        hidden_buf, source_topk_weights_sk, dst, dup_groups, dup_loffs,
-        dup_counts, hidden_sk_out, *td);
-}
-#endif

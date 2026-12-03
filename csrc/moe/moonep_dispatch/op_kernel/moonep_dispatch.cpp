@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#define MOONEP_OPP_KERNEL
 #include "kernel_operator.h"
 #include "moonep_dispatch_tiling.h"
 
