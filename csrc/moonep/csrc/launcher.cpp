@@ -1,26 +1,9 @@
 #include "launcher.h"
 
-#include <acl/acl.h>
-#include "torch_npu/csrc/core/npu/NPUStream.h"
-
-#include "csrc/common/check.h"
-
 #include <array>
 
 #include "aclnn_buffer.h"
 #include "../../aclnn_torch_adapter/op_api_common.h"
-
-namespace {
-
-aclrtStream GetCurrentAclStream() {
-    return c10_npu::getCurrentNPUStream().stream();
-}
-
-}  // namespace
-
-void SynchronizeCurrentNpuStream() {
-    ASCEND_MOONEP_CHECK_ACL(aclrtSynchronizeStream(GetCurrentAclStream()));
-}
 
 void LaunchMoonEPDispatchKernel(
     const torch::Tensor& input,

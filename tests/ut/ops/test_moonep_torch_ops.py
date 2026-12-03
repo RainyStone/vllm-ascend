@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+from vllm_ascend.moonep import launchers
+
+
+@pytest.fixture
+def native_ops():
+    if not hasattr(torch.ops._C_ascend, "moonep_home_gmm"):
+        pytest.skip("requires the compiled A5 MoonEP extension")
+    return torch.ops._C_ascend
+
+
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        ("moonep_planning", {"dst", "cu_seqlens", "experts_to_copy", "dup_groups", "dup_loffs",
+                             "dup_counts", "local_workspace", "local_counts"}),
+        ("moonep_dispatch", {"hidden_buf", "weights_buf", "sync"}),
+        ("moonep_dispatch.mxfp8", {"output", "output_scales", "packed_input", "hidden_buf", "weights_buf", "sync"}),
+        ("moonep_prefetch", {"slots"}),
+        ("moonep_combine_weighted", {"output", "sync", "scratch"}),
+        ("moonep_combine_publish", {"destination"}),
+        ("moonep_home_gmm", {"output"}),
+    ],
+)
+def test_native_registration(native_ops, name, written):
+    packet, _, overload = name.partition(".")
+    op = getattr(getattr(native_ops, packet), overload or "default")
+    assert op.has_kernel_for_dispatch_key(torch._C.DispatchKey.PrivateUse1)
+    assert {arg.name for arg in op._schema.arguments if arg.alias_info and arg.alias_info.is_write} == written
+
+
+class CaptureMoonEPOps(TorchDispatchMode):
+    """Capture the real dispatcher calls with CPU tensors, without submitting work to SHMEM."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.namespace == "_C_ascend" and any(isinstance(arg, torch.Tensor) for arg in args):
+            self.calls.append((func, args))
+            if func == torch.ops._C_ascend.moonep_prefetch.default:
+                return args[1]
+            return None
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("udma", [False, True])
+def test_launchers_use_registered_schemas(native_ops, monkeypatch, udma):
+    for stage in ("DISPATCH", "PREFETCH"):
+        monkeypatch.setenv(f"ASCEND_MOONEP_{stage}_USE_UDMA", str(int(udma)))
+    ids = torch.zeros(1, dtype=torch.int32)
+    hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
+    sync = torch.zeros(8, dtype=torch.uint8)
+    plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
+    ctx = dict(hidden_buf=hidden, dispatch_sync_buffer=sync, S=1, K=1, R=1, rank=0,
+               num_valid_tokens=1, _dispatch_use_udma=udma)
+    home = hidden.reshape(1, 1, 1)
+    slots = torch.empty_like(home)
+    with CaptureMoonEPOps() as capture:
+        launchers.launch_planning_op(ids, ids, ids, ids, ids, ids, ids, ids, 128, 64,
+                                     1, 1, 1, 1, 1, 1, 8, 0, 1, local_counts=None)
+        launchers.launch_dispatch_op(hidden, None, ids, ids, ids, ids, hidden, None, sync, 1, 1, 1, 1, 1, 0)
+        launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, hidden if udma else None, None, plan)
+        assert launchers.launch_prefetch(home, slots, ids, 8) is slots
+    assert [call[0] for call in capture.calls] == [
+        native_ops.moonep_planning.default, native_ops.moonep_dispatch.default,
+        native_ops.moonep_dispatch.mxfp8, native_ops.moonep_prefetch.default,
+    ]
+    assert all(args[-1] is udma for _, args in capture.calls[1:])
+
+
+def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
+    from vllm_ascend.moonep.ops import CombineOp
+
+    stage = CombineOp(ws_bytes=0, num_sms=8)
+    hidden = torch.empty(8, 32, dtype=torch.bfloat16)
+    ids = torch.zeros(8, dtype=torch.int32)
+    weights = torch.ones(8, dtype=torch.float32)
+    sync = torch.empty(32, dtype=torch.uint8)
+    plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
+    ctx = dict(hidden_buf=hidden, combine_sync_buffer=sync, S=4, K=1, H=32, R=1, rank=0, num_valid_tokens=4)
+    stream = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: stream)
+    with CaptureMoonEPOps() as capture:
+        monkeypatch.setenv("ASCEND_MOONEP_COMBINE_USE_UDMA", "0")
+        stage.compute_weighted(ctx, hidden, plan, weights)
+        assert stage._local_workspace is None
+        monkeypatch.setenv("ASCEND_MOONEP_COMBINE_USE_UDMA", "1")
+        for tokens in (4, 8, 4):
+            ctx.update(S=tokens, num_valid_tokens=tokens)
+            stage.compute_weighted(ctx, hidden, plan, weights)
+    assert all(op == native_ops.moonep_combine_weighted.default for op, _ in capture.calls)
+    args4, args8, args4_again = [args for _, args in capture.calls[1:]]
+    assert all(args[-2] is sync for args in (args4, args8, args4_again))
+    assert args4[-1].numel() == native_ops.moonep_combine_workspace_bytes(4, 32, 1, 1)
+    assert args8[-1].numel() == native_ops.moonep_combine_workspace_bytes(8, 32, 1, 1)
+    assert args4_again[-1] is args8[-1]
+    stream.synchronize.assert_called_once()
+    stage.destroy()
+    assert stage._local_workspace is None

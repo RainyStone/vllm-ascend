@@ -18,12 +18,7 @@ torch::Tensor LaunchPrefetch(
     torch::Tensor remote_expert,
     torch::Tensor prefetch_buffers,
     torch::Tensor experts_to_copy,
-    int64_t num_sms,
-    int64_t instance_id,
     bool use_udma) {
-    // The current SHMEM runtime is a single global instance.
-    (void)instance_id;
-    (void)num_sms;
     // remote_expert is a logical cross-PE view. Its data pointer is the local
     // SHMEM chunk base; the device kernel resolves peer bases with
     // aclshmem_ptr and therefore does not require a globally contiguous view.

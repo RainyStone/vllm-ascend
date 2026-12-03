@@ -6,12 +6,6 @@ import torch
 
 from ._common import record_barrier_round
 
-_PLANNING = None
-_DISPATCH = None
-_COMBINE = None
-_COMBINE_UDMA = None
-_PREFETCH_WEIGHT = None
-
 
 def _env_use_udma(name: str) -> bool:
     key = f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'
@@ -26,11 +20,8 @@ def planning_workspace_sizes(
     world_size: int,
     core_num: int,
 ) -> tuple[int, int]:
-    global _PLANNING
-    if _PLANNING is None:
-        _PLANNING = torch.classes.AscendMoonEP.Planning()
     local_elements = int(
-        _PLANNING.local_workspace_elements(
+        torch.ops._C_ascend.moonep_planning_local_workspace_elements(
             num_tokens,
             num_topk,
             num_experts,
@@ -39,7 +30,7 @@ def planning_workspace_sizes(
         )
     )
     symmetric_bytes = int(
-        _PLANNING.symmetric_workspace_bytes(
+        torch.ops._C_ascend.moonep_planning_symmetric_workspace_bytes(
             num_experts,
             num_max_tokens_per_rank,
             world_size,
@@ -50,11 +41,7 @@ def planning_workspace_sizes(
 
 def planning_capabilities() -> tuple[bool, bool]:
     """Return native local-count support and the effective source-dedup policy."""
-    skips_source_deduplication = getattr(_PLANNING, "skips_source_deduplication", None)
-    if skips_source_deduplication is None:
-        return False, False
-    # This binding was added together with the optional local_counts output.
-    return True, bool(skips_source_deduplication())
+    return True, torch.ops._C_ascend.moonep_planning_skips_source_dup()
 
 
 def launch_planning_op(
@@ -80,10 +67,7 @@ def launch_planning_op(
     *,
     local_counts: torch.Tensor | None,
 ) -> None:
-    global _PLANNING
-    if _PLANNING is None:
-        _PLANNING = torch.classes.AscendMoonEP.Planning()
-    args = (
+    torch.ops._C_ascend.moonep_planning(
         topk_idx,
         dst,
         cu_seqlens,
@@ -104,11 +88,8 @@ def launch_planning_op(
         rank,
         world_size,
         _env_use_udma('planning'),
+        local_counts,
     )
-    if local_counts is None:
-        _PLANNING.compute(*args)
-    else:
-        _PLANNING.compute(*args, local_counts)
 
 
 def launch_dispatch_op(
@@ -128,10 +109,7 @@ def launch_dispatch_op(
     world_size: int,
     rank: int,
 ) -> None:
-    global _DISPATCH
-    if _DISPATCH is None:
-        _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
-    _DISPATCH.compute(
+    torch.ops._C_ascend.moonep_dispatch.default(
         hidden_sh,
         route_weights,
         dst,
@@ -152,13 +130,8 @@ def launch_dispatch_op(
 
 
 def fused_mxfp8_dispatch_available() -> bool:
-    global _DISPATCH
-    if _DISPATCH is None:
-        try:
-            _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
-        except RuntimeError:
-            return False
-    return hasattr(_DISPATCH, "compute_mxfp8")
+    dispatch = getattr(torch.ops._C_ascend, "moonep_dispatch", None)
+    return hasattr(dispatch, "mxfp8")
 
 
 def launch_fused_mxfp8_dispatch(
@@ -166,7 +139,7 @@ def launch_fused_mxfp8_dispatch(
     packed_input, route_weights, plan,
 ) -> None:
     weights_buf = ctx["weights_buf"].view(torch.float32) if route_weights is not None else None
-    _DISPATCH.compute_mxfp8(
+    torch.ops._C_ascend.moonep_dispatch.mxfp8(
         activation, input_scales, output, output_scales, row_bound, packed_input, route_weights,
         plan.dst, plan.dup_groups, plan.dup_loffs, plan.dup_counts,
         ctx["hidden_buf"], weights_buf, ctx["dispatch_sync_buffer"],
@@ -204,7 +177,7 @@ def launch_prefetch(
     experts_to_copy: torch.Tensor,
     num_sms: int,
 ) -> torch.Tensor:
-    """Prefetch selected expert weights using the registered custom class."""
+    """Prefetch selected expert weights into the provided Slot tensor."""
     assert remote_expert.dtype == torch.bfloat16
     assert remote_expert.ndim == 3
     assert prefetch_buffers.dtype == torch.bfloat16
@@ -213,44 +186,25 @@ def launch_prefetch(
     assert experts_to_copy.is_contiguous() and experts_to_copy.ndim == 1
     assert remote_expert.device == prefetch_buffers.device
     assert remote_expert.device == experts_to_copy.device
-    num_experts = int(remote_expert.shape[0])
     assert prefetch_buffers.shape[0] == experts_to_copy.numel()
     assert remote_expert.shape[1:] == prefetch_buffers.shape[1:]
     assert isinstance(num_sms, int) and num_sms > 0
 
-    global _PREFETCH_WEIGHT
-    if _PREFETCH_WEIGHT is None:
-        _PREFETCH_WEIGHT = torch.classes.AscendMoonEP.PrefetchWeight(0)
-    return _PREFETCH_WEIGHT.compute(
-        remote_expert, prefetch_buffers, experts_to_copy,
-        num_experts, num_sms, 0, _env_use_udma('prefetch'))
+    return torch.ops._C_ascend.moonep_prefetch(
+        remote_expert, prefetch_buffers, experts_to_copy, _env_use_udma("prefetch")
+    )
 
 
-def launch_combine_weighted_op(hidden_buf, source_topk_weights_sk, dst,
-        dup_groups, dup_loffs, dup_counts, output_sh,
-        num_tokens, num_valid_tokens, hidden_size, num_topk, world_size, rank,
-        *, sync_buffer):
-    """FP32 weighted reduction with local [S,align8(K)] coefficients."""
-    global _COMBINE, _COMBINE_UDMA
-    if _env_use_udma('combine'):
-        if sync_buffer is None:
-            raise ValueError("UDMA weighted combine requires the symmetric sync buffer")
-        if _COMBINE_UDMA is None:
-            _COMBINE_UDMA = torch.classes.AscendMoonEP.CombineUrma()
-        try:
-            method = _COMBINE_UDMA.compute_weighted
-        except (AttributeError, RuntimeError) as exc:
-            raise RuntimeError("UDMA weighted combine ABI unavailable; rebuild the SDK/kernel library") from exc
-        method(hidden_buf, source_topk_weights_sk, sync_buffer, dst, dup_groups,
-               dup_loffs, dup_counts, output_sh, num_tokens, num_valid_tokens,
-               hidden_size, num_topk, world_size, rank)
-        return
-    if _COMBINE is None:
-        _COMBINE = torch.classes.AscendMoonEP.Combine()
-    try:
-        method = _COMBINE.compute_weighted
-    except (AttributeError, RuntimeError) as exc:
-        raise RuntimeError("weighted combine ABI unavailable; rebuild the SDK/kernel library") from exc
-    method(hidden_buf, source_topk_weights_sk, dst, dup_groups, dup_loffs,
-           dup_counts, output_sh, num_tokens, num_valid_tokens, hidden_size,
-           num_topk, world_size, rank)
+class PrefetchWeight:
+    """Compatibility wrapper for callers of the original Python package API."""
+
+    def __init__(self, local_mem_size: int):
+        pass
+
+    def compute(self, remote_expert, prefetch_buffers, experts_to_copy, num_experts, num_sms, instance_id, use_udma):
+        if num_experts != remote_expert.size(0):
+            raise RuntimeError("num_experts must equal remote_expert.shape[0]")
+        return torch.ops._C_ascend.moonep_prefetch(remote_expert, prefetch_buffers, experts_to_copy, use_udma)
+
+    def destroy(self):
+        pass

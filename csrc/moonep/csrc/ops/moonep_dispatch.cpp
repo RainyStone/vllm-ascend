@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "shmem.h"
+
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/ops/tensor_checks.h"
 #include "csrc/launcher.h"
@@ -48,6 +50,7 @@ CheckedDispatchArgs CheckDispatchArgs(
     int64_t rank,
     bool mxfp8 = false) {
 
+    TORCH_CHECK(rank == aclshmem_my_pe(), "rank does not match the active CANN-SHMEM PE");
     CheckNpuContiguous(hidden_sh, "hidden_sh");
     CheckNpuContiguous(dst, "dst");
     CheckNpuContiguous(dup_groups, "dup_groups");

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 
+#include "shmem.h"
+
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/launcher.h"
 
@@ -489,6 +491,7 @@ void Planning(
     int64_t world_size,
     bool use_udma,
     const c10::optional<torch::Tensor>& local_counts) {
+    TORCH_CHECK(rank == aclshmem_my_pe(), "rank does not match the active CANN-SHMEM PE");
     (void)use_udma;
     CheckNpuInt32(topk_idx, "topk_idx");
     CheckNpuInt32(dst, "dst");

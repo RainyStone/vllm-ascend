@@ -1,19 +1,7 @@
-"""
-MoonEP expert-parallel communication runtime for Ascend950 (A5).
+"""MoonEP expert-parallel communication runtime for Ascend950.
 
-Two usage paths share this package:
-
-1. **Call-chain ops** (C++ extension ``_C``): ``ShmemInstance`` + the
-   ``Dispatch`` / ``Combine`` torch custom classes
-   (ascend_deepep style). Business parameters (hidden/topk/expert shapes) are
-   passed on every ``compute`` call.
-
-2. **Buffer API**: ``Buffer`` allocates VMM-backed communication buffers
-   and workspaces. ``ShmemRuntime`` registers them collectively before
-   dispatch, prefetch, or combine can access peer memory.
-
-Both paths share the patched SHMEM runtime packaged with MoonEP. Independent
-``libshmem.so`` instances have separate PE state and symmetric heaps.
+Buffer launches the registered torch.ops._C_ascend operators on VMM-backed
+storage registered collectively by ShmemRuntime.
 """
 
 import ctypes
@@ -77,7 +65,7 @@ if _has_cpp_extension():
     from . import _C as _C  # noqa: F401,E402
 
     ShmemInstance = torch.classes.AscendMoonEP.ShmemInstance
-    PrefetchWeight = torch.classes.AscendMoonEP.PrefetchWeight
+    from .launchers import PrefetchWeight
 else:
     # Keep native exports discoverable when the extension is absent.
     _C = None
