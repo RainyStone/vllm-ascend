@@ -9,7 +9,6 @@
 
 #include "kernel_operator.h"
 #include "ascend_moonep/kernels/types.h"
-#include "ascend_moonep/kernels/launch.h"
 #include "shmem.h"
 #include "mxfp8_wire_kernels.h"
 #include "device/shmem_def.h"
@@ -1288,11 +1287,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
 // AscendC kernel entry points
 // ============================================================
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_dispatch_udma_kernel(
     GM_ADDR hidden_gm,
     GM_ADDR weights_gm,
@@ -1313,50 +1308,7 @@ moonep_dispatch_udma_kernel(
         tiling, magic);
 }
 
-// ============================================================
-// Host-side launcher (C-linkage, matches launch.h ABI)
-// ============================================================
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default")))
-void moonep_dispatch_udma_kernel_do(
-    void* stream,
-    uint8_t* hidden_sh,
-    uint8_t* route_weights,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* hidden_buf,
-    uint8_t* weights_buf,
-    uint8_t* sync_buffer,
-    uint8_t* tiling_host,
-    uint64_t magic)
-{
-    auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
-
-    // 固定启动 32 AIV：前 group_width 个执行 Token，其余 AIV 独立执行 Weight。
-    const uint32_t block_dim = ascend_moonep::kMoonEPAivNum;
-    moonep_dispatch_udma_kernel<<<block_dim, nullptr, stream>>>(
-        hidden_sh,
-        route_weights,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_buf,
-        weights_buf,
-        sync_buffer,
-        *td,
-        magic);
-}
-#endif
-
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_dispatch_mxfp8_udma_kernel(
     GM_ADDR input, GM_ADDR input_scales, GM_ADDR output, GM_ADDR output_scales, GM_ADDR row_bound,
     GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR dup_groups, GM_ADDR dup_loffs,
@@ -1367,16 +1319,3 @@ moonep_dispatch_mxfp8_udma_kernel(
         hidden_buf, weights_buf, sync_buffer, tiling, magic,
         input, input_scales, output, output_scales, row_bound);
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default"))) void moonep_dispatch_mxfp8_udma_kernel_do(
-    void* stream, uint8_t* input, uint8_t* input_scales, uint8_t* output, uint8_t* output_scales,
-    uint8_t* row_bound, uint8_t* packed_input, uint8_t* weights, uint8_t* dst, uint8_t* dup_groups,
-    uint8_t* dup_loffs, uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
-    uint8_t* sync_buffer, uint8_t* tiling_host, uint64_t magic) {
-    const auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
-    moonep_dispatch_mxfp8_udma_kernel<<<ascend_moonep::kMoonEPAivNum, nullptr, stream>>>(
-        input, input_scales, output, output_scales, row_bound, packed_input, weights, dst,
-        dup_groups, dup_loffs, dup_counts, hidden_buf, weights_buf, sync_buffer, *td, magic);
-}
-#endif

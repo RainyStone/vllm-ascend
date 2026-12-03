@@ -5,9 +5,6 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
-#if !defined(MOONEP_OPP_KERNEL)
-#include "ascend_moonep/kernels/launch.h"
-#endif
 #include "opdev/bfloat16.h"
 
 using namespace AscendC;
@@ -70,11 +67,7 @@ __aicore__ inline void UdmaCopyLocalExpertChunk(
 
 }  // namespace
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 prefetch_weight_kernel_udma(
     GM_ADDR remote_expert_addr,
     GM_ADDR prefetch_buffers_addr,
@@ -202,29 +195,3 @@ prefetch_weight_kernel_udma(
     }
     aclshmem_quiet();
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
-    void* stream,
-    uint8_t* remote_expert,
-    uint8_t* prefetch_buffers,
-    uint8_t* experts_to_copy,
-    int64_t num_experts,
-    int64_t hidden,
-    int64_t hidden_prime,
-    int64_t num_slots,
-    int64_t block_dim,
-    int64_t prefetch_qp)
-{
-    prefetch_weight_kernel_udma<<<block_dim, nullptr, stream>>>(
-        remote_expert,
-        prefetch_buffers,
-        experts_to_copy,
-        num_experts,
-        hidden,
-        hidden_prime,
-        num_slots,
-        prefetch_qp);
-}
-
-#endif

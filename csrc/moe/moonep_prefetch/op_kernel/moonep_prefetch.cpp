@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#define MOONEP_OPP_KERNEL
 #include "prefetch_mte_impl.h"
 #include "prefetch_udma_impl.h"
 #include "moonep_prefetch_tiling.h"

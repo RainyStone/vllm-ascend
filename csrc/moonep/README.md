@@ -8,8 +8,11 @@ MoonEP requires Ascend950 (A5). The public PyTorch extension `vllm_ascend_C` bui
 `*_torch_adpt.cpp` adapters in the six operator directories and calls the MoonEP ACLNN
 APIs from the `custom_transformer` CANN operator package. Each operator under
 `csrc/moe/moonep_*/` defines its interface and tiling in `op_host/` and its
-device entry point in `op_kernel/`. Kernels receive descriptors for the
-existing Buffer storage and use the current NPU stream.
+device entry point in `op_kernel/`. Build the six device operators through the
+vLLM Ascend custom-op package (`csrc/build_aclnn.sh`). The native MoonEP
+CMake fragment builds the shared-memory runtime and adds the PyTorch adapters
+to the public extension. Kernels run on the current NPU stream using the
+existing Buffer storage.
 
 Python submits all six operators through `torch.ops._C_ascend`. BF16 and
 MXFP8 use the default and `mxfp8` overloads of `moonep_dispatch`. Weighted

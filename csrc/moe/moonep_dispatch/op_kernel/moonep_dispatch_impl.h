@@ -631,11 +631,7 @@ __aicore__ void PlanEpiloguePhase(
 // AscendC kernel entry point
 // ============================================================
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_dispatch_kernel(
     GM_ADDR hidden_sh_gm,         // bf16 [S, H]
     GM_ADDR route_weights_gm,     // fp32 [S, K]
@@ -687,45 +683,7 @@ moonep_dispatch_kernel(
         H, NvS, core_idx, kMoonEPAivNum);
 }
 
-
-// ============================================================
-// Host-side launcher (C-linkage)
-// ============================================================
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default")))
-void moonep_dispatch_kernel_do(
-    void* stream,
-    uint8_t* hidden_sh,
-    uint8_t* route_weights,
-    uint8_t* dst,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* hidden_buf,
-    uint8_t* route_weights_buf,
-    uint8_t* tiling_host)
-{
-    auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
-
-    moonep_dispatch_kernel<<<kMoonEPAivNum, nullptr, stream>>>(
-        hidden_sh,
-        route_weights,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_buf,
-        route_weights_buf,
-        *td);
-}
-#endif
-
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 moonep_dispatch_mxfp8_mte_kernel(
     GM_ADDR input, GM_ADDR input_scales, GM_ADDR output, GM_ADDR output_scales, GM_ADDR row_bound,
     GM_ADDR weights, GM_ADDR dst, GM_ADDR dup_groups, GM_ADDR dup_loffs, GM_ADDR dup_counts,
@@ -757,16 +715,3 @@ moonep_dispatch_mxfp8_mte_kernel(
     CopyRows<false>(ub, output, output_scales, hidden_buf, BoundedRows(rows, row_bound),
                     LogicalHidden(tiling.H * sizeof(bf16_t)), kMoonEPAivNum);
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" __attribute__((visibility("default"))) void moonep_dispatch_mxfp8_mte_kernel_do(
-    void* stream, uint8_t* input, uint8_t* input_scales, uint8_t* output, uint8_t* output_scales,
-    uint8_t* row_bound, uint8_t* weights, uint8_t* dst, uint8_t* dup_groups, uint8_t* dup_loffs,
-    uint8_t* dup_counts, uint8_t* hidden_buf, uint8_t* weights_buf,
-    uint8_t* tiling_host) {
-    const auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
-    moonep_dispatch_mxfp8_mte_kernel<<<kMoonEPAivNum, nullptr, stream>>>(
-        input, input_scales, output, output_scales, row_bound, weights, dst,
-        dup_groups, dup_loffs, dup_counts, hidden_buf, weights_buf, *td);
-}
-#endif

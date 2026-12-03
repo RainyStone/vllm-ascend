@@ -9,7 +9,6 @@
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
 
-#include "ascend_moonep/kernels/launch.h"
 #include "ascend_moonep/kernels/types.h"
 
 using namespace AscendC;
@@ -2320,11 +2319,7 @@ __aicore__ inline void PublishSourceDupPayloads(
 
 }  // namespace
 
-#if defined(MOONEP_OPP_KERNEL)
 __aicore__ inline void
-#else
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void
-#endif
 planning_kernel(
     GM_ADDR topk_idx,
     GM_ADDR symmetric_buffer,
@@ -3820,84 +3815,3 @@ planning_kernel(
     }  // end else (tiling.skip_source_dup == 0)
 
 }
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void planning_kernel_with_local_counts_do(
-    void* stream,
-    uint8_t* topk_idx,
-    uint8_t* symmetric_buffer,
-    uint8_t* dst,
-    uint8_t* cu_seqlens,
-    uint8_t* experts_to_copy,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* tpe_all,
-    uint8_t* tpe_prefix,
-    uint8_t* balance,
-    uint8_t* z_tensor,
-    uint8_t* alloc_tensor,
-    uint8_t* alloc_cumsum,
-    uint8_t* expert_offsets,
-    uint8_t* core_expert_counts,
-    uint8_t* dup_workspace,
-    uint8_t* dup_key_workspace,
-    uint8_t* tiling_host,
-    uint64_t ffts_addr,
-    uint8_t* local_counts) {
-    auto* td = reinterpret_cast<ascend_moonep::PlanningTilingData*>(tiling_host);
-    planning_kernel<<<td->block_dim, kPlanningUbSizeBytes, stream>>>(
-        topk_idx,
-        symmetric_buffer,
-        dst,
-        cu_seqlens,
-        experts_to_copy,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        tpe_all,
-        tpe_prefix,
-        balance,
-        z_tensor,
-        alloc_tensor,
-        alloc_cumsum,
-        expert_offsets,
-        core_expert_counts,
-        dup_workspace,
-        dup_key_workspace,
-        *td,
-        ffts_addr,
-        local_counts);
-}
-#endif
-
-#if !defined(MOONEP_OPP_KERNEL)
-extern "C" ASCEND_MOONEP_EXPORT void planning_kernel_do(
-    void* stream,
-    uint8_t* topk_idx,
-    uint8_t* symmetric_buffer,
-    uint8_t* dst,
-    uint8_t* cu_seqlens,
-    uint8_t* experts_to_copy,
-    uint8_t* dup_groups,
-    uint8_t* dup_loffs,
-    uint8_t* dup_counts,
-    uint8_t* tpe_all,
-    uint8_t* tpe_prefix,
-    uint8_t* balance,
-    uint8_t* z_tensor,
-    uint8_t* alloc_tensor,
-    uint8_t* alloc_cumsum,
-    uint8_t* expert_offsets,
-    uint8_t* core_expert_counts,
-    uint8_t* dup_workspace,
-    uint8_t* dup_key_workspace,
-    uint8_t* tiling_host,
-    uint64_t ffts_addr) {
-    planning_kernel_with_local_counts_do(
-        stream, topk_idx, symmetric_buffer, dst, cu_seqlens, experts_to_copy,
-        dup_groups, dup_loffs, dup_counts, tpe_all, tpe_prefix, balance, z_tensor,
-        alloc_tensor, alloc_cumsum, expert_offsets, core_expert_counts,
-        dup_workspace, dup_key_workspace, tiling_host, ffts_addr, nullptr);
-}
-#endif

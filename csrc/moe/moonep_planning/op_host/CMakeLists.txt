@@ -13,7 +13,6 @@ add_ops_compile_options(
         "-I${SHMEM_DEVICE_ROOT}/src/device"
         "-I${SHMEM_DEVICE_ROOT}/src/device_simt"
         "-I${PROJECT_SOURCE_DIR}/moonep/include"
-        "-I${PROJECT_SOURCE_DIR}/moonep/kernels"
         "-I${PROJECT_SOURCE_DIR}/moe/moonep_planning/op_kernel"
 )
 if (NOT BUILD_OPS_RTY_KERNEL)

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#define MOONEP_OPP_KERNEL
 #include "planning_impl.h"
 #include "moonep_planning_tiling.h"
 
