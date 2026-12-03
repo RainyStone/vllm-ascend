@@ -1,13 +1,4 @@
-"""
-Each KernelOp allocates its workspace at construction and releases it at destroy.
-Both are collective operations, so ops must be created and
-destroyed in the same order on every rank.
-
-仅 buffer-backed 路径：workspace 是 CANN VMM 物理分配（``create_vmm_physical``，
-登记进 buffer-backed shmem init）；对称地址经 ``map_to_sym_ptr`` 在
-``sym_workspace()`` 里懒解析。teardown 走 VMM 逆操作
-（unmap -> release -> free_physical）。
-"""
+"""Allocate VMM workspaces before collective SHMEM registration and resolve their symmetric addresses on demand."""
 
 import torch
 
@@ -24,7 +15,7 @@ class KernelOp:
     symmetric workspace; they must never assume a cross-rank contiguous VA.
     """
 
-    def __init__(self, ws_bytes: int = 0, num_sms: int = 32):
+    def __init__(self, ws_bytes: int, num_sms: int):
         # No 2 MiB alignment requirement on Ascend: any positive size is OK
         # (VMM granularity alignment is handled by create_vmm_physical).
         self._num_sms = num_sms
@@ -35,7 +26,6 @@ class KernelOp:
             # VMM 物理分配；对称地址在 sym_workspace() 懒解析。
             self._ws_tensor, _, _ = create_vmm_physical(
                 [ws_bytes], torch.uint8, torch.npu.current_device())
-            self._ws = None
         # Collective: all ranks allocate the same workspaces in the same order.
         self._destroyed = False
 

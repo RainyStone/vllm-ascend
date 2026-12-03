@@ -1,6 +1,5 @@
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -20,50 +19,6 @@
 #include "csrc/shmem_instance.h"
 
 namespace ascend_moonep::torch_classes {
-namespace {
-
-std::size_t MoonEPUdmaCombineWorkspaceBytes(
-    int64_t S,
-    int64_t H,
-    int64_t K,
-    int64_t R) {
-    TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
-                "MoonEP UDMA combine workspace requires S/H/K/R > 0");
-    const auto s = static_cast<uint64_t>(S);
-    const auto h = static_cast<uint64_t>(H);
-    const auto k = static_cast<uint64_t>(K);
-    TORCH_CHECK(s <= std::numeric_limits<uint64_t>::max() / k,
-                "MoonEP UDMA combine S*K overflows uint64_t");
-    const uint64_t slots = s * k;
-    TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / h / sizeof(c10::BFloat16),
-                "MoonEP UDMA combine hidden workspace size overflows uint64_t");
-    const uint64_t hidden_bytes = slots * h * sizeof(c10::BFloat16);
-    TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / sizeof(int32_t),
-                "MoonEP UDMA combine routing workspace size overflows uint64_t");
-    const uint64_t routing_bytes = slots * sizeof(int32_t);
-    TORCH_CHECK(
-        hidden_bytes <=
-            std::numeric_limits<uint64_t>::max() - routing_bytes,
-        "MoonEP UDMA combine gathered hidden workspace size overflows uint64_t");
-    const uint64_t alignment =
-        ascend_moonep::kMoonEPUdmaCombineBandwidthScratchAlign;
-    TORCH_CHECK(
-        hidden_bytes + routing_bytes <=
-            std::numeric_limits<uint64_t>::max() - (alignment - 1),
-        "MoonEP UDMA combine workspace alignment overflows uint64_t");
-    uint64_t bytes =
-        (hidden_bytes + routing_bytes + alignment - 1) & ~(alignment - 1);
-    TORCH_CHECK(
-        bytes <= std::numeric_limits<uint64_t>::max() -
-            ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes,
-        "MoonEP UDMA combine bandwidth scratch size overflows uint64_t");
-    bytes += ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes;
-    TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-                "MoonEP UDMA combine workspace size overflows int64_t");
-    return static_cast<std::size_t>(bytes);
-}
-
-}  // namespace
 
 class PrefetchWeight : public torch::jit::CustomClassHolder {
 public:
@@ -294,12 +249,12 @@ public:
         int64_t R, int64_t rank) {
         TORCH_CHECK(rank == aclshmem_my_pe() && R == aclshmem_n_pes(),
                     "UDMA weighted combine rank/world does not match SHMEM");
-        const std::size_t bytes = MoonEPUdmaCombineWorkspaceBytes(S, H, K, R);
-        EnsureLocalWorkspace(hidden_nvsh, bytes);
+        const auto workspace = ascend_moonep::ops::GetUdmaCombineWorkspaceLayout(S, H, K, R);
+        EnsureLocalWorkspace(hidden_nvsh, workspace.total_bytes);
         ascend_moonep::ops::MoonEPUdmaCombineWeighted(
             hidden_nvsh, source_topk_weights_sk, sync_buffer, dst,
             dup_groups, dup_loffs, dup_counts, output_sh,
-            S, num_valid_tokens, H, K, R, rank, local_workspace_);
+            S, num_valid_tokens, H, K, R, rank, local_workspace_, workspace);
     }
 
 private:

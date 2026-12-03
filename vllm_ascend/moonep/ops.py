@@ -1,10 +1,4 @@
-"""
-KernelOp subclasses for MoonEP.
-
-These mirror the ``ascend_deepep`` op-object pattern (op constructed at Buffer
-init, ``compute`` invoked on demand) while exposing MoonEP's contracts. Each op
-launches its Ascend implementation through ``launchers``.
-"""
+"""Buffer-owned operators that submit MoonEP work on the current NPU stream."""
 
 import torch
 
@@ -41,8 +35,7 @@ class PlanningOp(KernelOp):
     balancing, so the compatibility tensor is validated but not consumed.
     """
 
-    def compute(self, ctx, topk_flat, tokens_per_expert, cu_seqlens, plan,
-                shmem_instance_id: int = 0):
+    def compute(self, ctx, topk_flat, tokens_per_expert, cu_seqlens, plan):
         rank = int(ctx["rank"])
         R = int(ctx["R"])
         S = int(ctx["S"])
@@ -96,8 +89,7 @@ class PlanningOp(KernelOp):
 class DispatchOp(KernelOp):
     """Scatter activations and optional route weights using the tables produced by planning."""
 
-    def compute(self, ctx, hidden_sh, route_weights_sk, plan, build_dedup_map=True,
-                shmem_instance_id: int = 0):
+    def compute(self, ctx, hidden_sh, route_weights_sk, plan):
         weights_buf = (
             ctx["weights_buf"].view(torch.float32)
             if route_weights_sk is not None else None
@@ -137,8 +129,7 @@ class CombineOp(KernelOp):
 class PrefetchOp(KernelOp):
     """Fetch selected Home weights into local Slots. An expert ID of -1 leaves its Slot unused."""
 
-    def compute(self, ctx, weight_home, weight_slots, experts_to_copy,
-                shmem_instance_id: int = 0):
+    def compute(self, ctx, weight_home, weight_slots, experts_to_copy):
         E = int(ctx["E"])
         B = int(ctx["B"])
         H = int(weight_home.shape[1])

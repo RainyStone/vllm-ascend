@@ -86,12 +86,7 @@ else:
 
 
 def _load_buffer_api():
-    """Import the MoonEP-style Buffer API modules on first access.
-
-    The import is deferred so that C++-ops-only users (who may not have the
-    ``shmem`` Python package / ``torch_npu`` installed) can import this package
-    without pulling in the buffer API stack.
-    """
+    """Load Buffer and SHMEM lifecycle helpers on first access."""
     from .shmem_runtime import ShmemRuntime, runtime_library_info
     from .planning import MoonEPCommPlan
     from .api import Buffer

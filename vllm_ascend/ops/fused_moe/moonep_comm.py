@@ -93,7 +93,7 @@ def iter_prefetch_layers(model) -> Iterator[torch.nn.Module]:
 # Each Buffer fixes its receive capacity at S*K rows. Real token bounds and
 # group_list exclude unused rows from expert load and GEMM work; smaller
 # rungs still reduce capacity-sized copies and tail-processing overhead.
-def _moonep_pool_capacities(s_max: int, cost_per_token: int = 32_768) -> list[int]:
+def _moonep_pool_capacities(s_max: int, cost_per_token: int) -> list[int]:
     """Capacity ladder for the buffer pool (MOONEP_POOL_TOKEN_CAPACITY_TIERS overrides).
 
     Each rung fixes receive capacity at S*K rows, independently of the real

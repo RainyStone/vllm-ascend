@@ -1,23 +1,4 @@
-"""C API 封装的对称内存 buffer 方法（等价替换 buffer.py 的 shmem Python API 版）。
-
-底层用 ``vllm_ascend.moonep._C`` 的 ``acl_*`` 接口（自编 C 扩展，与 _C 共享同一个
-libshmem.so 实例），替换掉 shmem Python 包（``shmem.aclshmem_create_tensor`` /
-``core.*``）的调用。方法与 ``buffer.py`` 同名、同签名，调用方只改 import 即可
-无痛迁移。
-
-  - ``shmem_init`` / ``shmem_finalize``：UID bootstrap 初始化/终结
-  - ``shmem_init_with_ip_port``：ip_port/DEFAULT bootstrap 初始化
-    （等价 shmem Python 包的 ``aclshmem_init(InitAttr)``；buffer-backed）
-  - ``create_sym_dist_tensor``：等价 buffer.py 同名函数（分配对称 chunk）
-  - ``create_sym_peer_addr``：等价 buffer.py 同名函数（本地地址 → pe 地址）
-  - ``create_sym_single_owner_tensor``：等价 buffer.py 同名函数
-    （shmem 无单 owner 概念，降级为全员对称分配）
-  - ``create_sym_full_tensor``：新增 —— alloc + map，返回跨 rank 连续视图
-    （等价 CUDA 版 ``create_nvl_dist_tensor``）
-
-与 Python 包版的差异：RAII —— tensor 销毁时 deleter 自动 ``aclshmem_free``，
-无需手动 ``core.free``。
-"""
+"""SHMEM bootstrap, collective VMM registration, and non-owning views over NPU storage."""
 
 from __future__ import annotations
 
@@ -26,7 +7,7 @@ import os
 
 import torch
 
-from ._common import ACLSHMEM_DATA_OP_MTE
+from ._common import ACLSHMEM_DATA_OP_MTE, create_sym_tensor_from_ptr
 
 from ._C import (
     acl_dist_alloc,
@@ -391,56 +372,6 @@ def reset_symmetric_descriptors() -> None:
     _VMM_REGISTRY.clear()
     # 注册表清空 ⇒ 所有 source VA 都不再有效，缓存的 view 必须一起丢弃
     _SYM_TENSOR_CACHE.clear()
-
-
-def _contiguous_strides(shape):
-    if len(shape) == 0:
-        return ()
-    strides = [1]
-    for d in reversed(shape[1:]):
-        strides.insert(0, strides[0] * d)
-    return tuple(strides)
-
-
-def create_sym_tensor_from_ptr(ptr, shape, dtype: torch.dtype, device,
-                               stride=None, storage_offset=None) -> torch.Tensor:
-    """用已有设备地址构造一个非 owning 的 NPU tensor（``data_ptr()==ptr``）。
-
-    对照 ``shmem.construct_tensor_from_ptr``（torch_npu._C storage 构造）。
-    返回的 tensor 不拥有 ``ptr`` 的内存：地址生命周期由调用方持有（VMM
-    ``source_va``，或经 ``map_to_sym_ptr`` 得到的本地对称地址）。
-    """
-    import torch_npu  # noqa: F401
-
-    if not isinstance(ptr, int):
-        raise TypeError(f"ptr must be an int address, got {type(ptr).__name__}")
-    if ptr <= 0:
-        raise ValueError(f"ptr must be positive, got {ptr}")
-    shape = tuple(int(d) for d in shape)
-    if any(d < 0 for d in shape):
-        raise ValueError(f"shape dims must be non-negative, got {shape}")
-    if stride is None:
-        stride = _contiguous_strides(shape)
-    if storage_offset is None:
-        storage_offset = 0
-    nbytes = _numel(shape) * torch.empty((), dtype=dtype).element_size()
-    # torch_npu._C._construct_storage_from_data_pointer 需要 torch.device，
-    # 归一化字符串（如 'npu:1'）为 torch.device。
-    if not isinstance(device, torch.device):
-        device = torch.device(device)
-    metadata = {
-        "data_ptr": int(ptr),
-        "device": device,
-        "nbytes": nbytes,
-        "dtype": dtype,
-        "size": list(shape),
-        "stride": [int(s) for s in stride],
-        "storage_offset": int(storage_offset),
-    }
-    storage = torch_npu._C._construct_storage_from_data_pointer(
-        metadata["data_ptr"], metadata["device"], metadata["nbytes"])
-    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
-        metadata, storage)
 
 
 def acl_vmm_access_device_id(device_id: int) -> int:

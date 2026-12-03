@@ -53,20 +53,18 @@ def require_linear_storage(get_format, *tensors):
         raise ValueError("Fused publish requires linear NPU storage; blocked formats are unsupported")
 
 
-class CombinePublisher:
-    """Publish expert outputs into the existing SHMEM-backed destination."""
+def publish_expert_rows(source, destination, row_counts, *, clear_tail):
+    """Publish valid rows to the symmetric destination on the current stream."""
+    import torch_npu
 
-    def publish(self, source, destination, row_counts=None, *, clear_tail=True):
-        import torch_npu
-
-        source_rows, destination_rows, _, groups = publish_geometry(source, destination, row_counts)
-        if source.device.type not in ("npu", "privateuseone"):
-            raise ValueError("Fused publish requires NPU tensors")
-        require_linear_storage(torch_npu.get_npu_format, source, destination, row_counts)
-        if destination_rows == 0:
-            return
-        if source_rows == 0 or (row_counts is not None and groups == 0):
-            if clear_tail:
-                destination.zero_()
-            return
-        torch.ops._C_ascend.moonep_combine_publish(source, row_counts, clear_tail, destination)
+    source_rows, destination_rows, _, groups = publish_geometry(source, destination, row_counts)
+    if source.device.type not in ("npu", "privateuseone"):
+        raise ValueError("Fused publish requires NPU tensors")
+    require_linear_storage(torch_npu.get_npu_format, source, destination, row_counts)
+    if destination_rows == 0:
+        return
+    if source_rows == 0 or (row_counts is not None and groups == 0):
+        if clear_tail:
+            destination.zero_()
+        return
+    torch.ops._C_ascend.moonep_combine_publish(source, row_counts, clear_tail, destination)

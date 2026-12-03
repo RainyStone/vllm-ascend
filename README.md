@@ -127,4 +127,4 @@ Apache License 2.0, as found in the [LICENSE](./LICENSE) file.
 
 ## MoonEP integration
 
-The MoonEP main2main baseline, configuration, and validation handoff are documented in [MoonEP](docs/features/moonep.md).
+See [MoonEP](docs/features/moonep.md) for supported hardware, configuration, and validation guidance.

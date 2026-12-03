@@ -92,60 +92,9 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
     expert owns one dense ``row_bytes`` block, which makes the payload a dense
     range starting at ``data_ptr()``.
     """
-    return _sym_tensor(t.data_ptr(), (int(nbytes),), torch.uint8, t.device, nbytes=int(nbytes))
+    from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
 
-
-def _sym_tensor(
-    ptr, shape, dtype, device, *, stride=None, storage_offset=0, nbytes=None, npu_format=None
-) -> torch.Tensor:
-    """Build a non-owning tensor over an existing device address.
-
-    Counterpart of the library's ``buffer_c.create_sym_tensor_from_ptr`` (pure
-    Python, no C++ behind it) with one extra ``npu_format`` metadata key — the
-    measured way to hand a VMM alias the NZ format without any transdata
-    (shape/stride/storage stay untouched; verified on card). Phase 2 can fold
-    this parameter into the library.
-    """
-    import torch_npu
-
-    shape = tuple(int(d) for d in shape)
-    if stride is None:
-        stride = _contiguous_strides(shape)
-    if nbytes is None:
-        nbytes = _numel(shape) * torch.empty((), dtype=dtype).element_size()
-    if not isinstance(device, torch.device):
-        device = torch.device(device)
-    metadata = {
-        "data_ptr": int(ptr),
-        "device": device,
-        "nbytes": int(nbytes),
-        "dtype": dtype,
-        "size": list(shape),
-        "stride": [int(s) for s in stride],
-        "storage_offset": int(storage_offset),
-    }
-    if npu_format is not None:
-        metadata["npu_format"] = int(npu_format)
-    storage = torch_npu._C._construct_storage_from_data_pointer(
-        metadata["data_ptr"], metadata["device"], metadata["nbytes"]
-    )
-    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
-
-
-def _contiguous_strides(shape) -> tuple[int, ...]:
-    if not shape:
-        return ()
-    strides = [1]
-    for dim in reversed(shape[1:]):
-        strides.insert(0, strides[0] * dim)
-    return tuple(strides)
-
-
-def _numel(shape) -> int:
-    numel = 1
-    for dim in shape:
-        numel *= int(dim)
-    return numel
+    return create_sym_tensor_from_ptr(t.data_ptr(), (int(nbytes),), torch.uint8, t.device)
 
 
 def _carrier_shape(row_bytes: int, natural: tuple[int, int] | None = None) -> tuple[int, int]:
@@ -519,6 +468,8 @@ class _LayerWeightState:
         """Transfer the four loaded packed-NZ / E8M0 parameters as one layer."""
         import torch_npu
 
+        from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
+
         replacements = []
         for spec in self._specs:
             ref = spec.ref
@@ -540,7 +491,9 @@ class _LayerWeightState:
 
             # Rebuild the pre-transpose descriptor. Creating the 4-D scale
             # directly gives it NCHW metadata on A5 even with ND requested.
-            view = _sym_tensor(ptr, base_shape, ref.dtype, ref.device, nbytes=spec.nbytes, npu_format=spec.npu_format)
+            view = create_sym_tensor_from_ptr(
+                ptr, base_shape, ref.dtype, ref.device, nbytes=spec.nbytes, npu_format=spec.npu_format
+            )
             if not spec.is_nz:
                 view = view.view(experts, out, pairs, pair)
             view = view.transpose(1, 2)
@@ -610,8 +563,10 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     Rebuild packed NZ tensors from their pre-transpose shape and format.
     For ND tensors, reuse the within-row strides and start at the alias base.
     """
+    from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
     from vllm_ascend.moonep.buffer_c import (
         VmmProjection,
+        acl_vmm_access_device_id,
         acl_vmm_granularity,
         acl_vmm_map,
         acl_vmm_release,
@@ -619,11 +574,6 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
         acl_vmm_set_access,
         acl_vmm_unmap,
     )
-
-    try:
-        from vllm_ascend.moonep.buffer_c import acl_vmm_access_device_id
-    except ImportError:  # 上游 buffer_c（无重映射修复）：逻辑号即物理号
-        acl_vmm_access_device_id = int
 
     ref = spec.ref
     epn = int(home.shape[0])
@@ -664,7 +614,7 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
         raise
     device = torch.device(f"npu:{int(dev)}")
     if spec.is_nz:
-        cast = _sym_tensor(
+        cast = create_sym_tensor_from_ptr(
             base,
             (n_rows, int(ref.shape[2]), int(ref.shape[1])),
             ref.dtype,
@@ -677,13 +627,12 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
         # Within-row strides come from the reference, but the row base is the
         # alias head: the reference's own storage_offset (a `full[rank*epn:...]`
         # slice carries one) must not shift the alias into the slot segment.
-        stride = (int(ref.stride(0)),) + tuple(int(s) for s in ref.stride()[1:])
-        tensor = _sym_tensor(
+        tensor = create_sym_tensor_from_ptr(
             base,
             (n_rows,) + tuple(int(d) for d in ref.shape[1:]),
             ref.dtype,
             device,
-            stride=stride,
+            stride=ref.stride(),
             nbytes=n_rows * row,
             npu_format=spec.npu_format,
         )
