@@ -1,16 +1,13 @@
-#include "csrc/ops/prefetch.h"
-
+// SPDX-License-Identifier: Apache-2.0
 #include <acl/acl.h>
 #include <algorithm>
 #include <cstdint>
+#include <torch/extension.h>
 
+#include "../../aclnn_torch_adapter/op_api_common.h"
 #include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
-#include "csrc/common/check.h"
-#include "csrc/shmem_instance.h"
-#include "csrc/acl_shared_buffer.h"
-
-#include "../../../aclnn_torch_adapter/op_api_common.h"
+#include "csrc/runtime_state.h"
 
 namespace ascend_moonep::ops {
 
@@ -69,19 +66,26 @@ torch::Tensor LaunchPrefetch(
     static const int64_t block_dim = []() {
         int32_t device_id = 0;
         int64_t aicore_count = 0;
-        ASCEND_MOONEP_CHECK_ACL(aclrtGetDevice(&device_id));
-        ASCEND_MOONEP_CHECK_ACL(aclrtGetDeviceInfo(
+        TORCH_CHECK(aclrtGetDevice(&device_id) == ACL_SUCCESS, "Cannot query the active NPU");
+        TORCH_CHECK(aclrtGetDeviceInfo(
             device_id,
             ACL_DEV_ATTR_AICORE_CORE_NUM,
-            &aicore_count));
+            &aicore_count) == ACL_SUCCESS, "Cannot query active NPU AI cores");
         TORCH_CHECK(aicore_count > 0, "current NPU has no available AICore");
         return aicore_count;
     }();
 
-    const int64_t qp = use_udma ? CurrentUdmaQpLayout().prefetch_qp : -1;
+    const int64_t qp = use_udma ? ReadRuntimeState().prefetch_qp : -1;
     const auto plan = use_udma ? ByteView(experts_to_copy) : experts_to_copy;
     EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, plan, block_dim, qp, use_udma, prefetch_buffers);
     return prefetch_buffers;
 }
 
 }  // namespace ascend_moonep::ops
+
+TORCH_LIBRARY_FRAGMENT(_C_ascend, library)
+{
+    using namespace ascend_moonep::ops;
+    library.def("moonep_prefetch(Tensor home, Tensor(a!) slots, Tensor experts_to_copy, bool use_udma) -> Tensor(a!)");
+    library.impl("moonep_prefetch", torch::kPrivateUse1, &LaunchPrefetch);
+}

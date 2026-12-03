@@ -62,6 +62,7 @@ if _has_cpp_extension():
     import torch  # noqa: F401,E402
     import torch_npu  # noqa: F401,E402
 
+    from vllm_ascend import vllm_ascend_C  # noqa: F401,E402
     from . import _C as _C  # noqa: F401,E402
 
     ShmemInstance = torch.classes.AscendMoonEP.ShmemInstance

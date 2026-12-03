@@ -1,7 +1,6 @@
 #include <torch/extension.h>
 
 #include "acl_shared_buffer.h"
-#include "launcher.h"
 #include "shmem.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

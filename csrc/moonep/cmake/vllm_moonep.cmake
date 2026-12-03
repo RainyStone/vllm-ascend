@@ -6,17 +6,20 @@ if(NOT EXISTS "${MOONEP_SHMEM_DIR}/lib/libshmem.so")
   message(FATAL_ERROR "Build MoonEP SHMEM before configuring with csrc/moonep/build_shmem.sh ${SOC_VERSION}")
 endif()
 
+target_sources(vllm_ascend_C PRIVATE
+  "${MOONEP_ROOT}/../moe/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_home_gmm_torch_adpt.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_planning/moonep_planning_torch_adpt.cpp"
+  "${MOONEP_ROOT}/../moe/moonep_prefetch/moonep_prefetch_torch_adpt.cpp"
+)
+target_include_directories(vllm_ascend_C PRIVATE
+  "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${TORCH_NPU_PATH}/..")
+
 pybind11_add_module(vllm_moonep_C NO_EXTRAS
-  "${MOONEP_ROOT}/../aclnn_torch_adapter/NPUBridge.cpp"
-  "${MOONEP_ROOT}/../aclnn_torch_adapter/NPUStorageImpl.cpp"
   "${MOONEP_ROOT}/csrc/acl_shared_buffer.cpp"
-  "${MOONEP_ROOT}/csrc/aclnn_torch.cpp"
-  "${MOONEP_ROOT}/csrc/launcher.cpp"
-  "${MOONEP_ROOT}/csrc/ops/moonep_combine_weighted.cpp"
-  "${MOONEP_ROOT}/csrc/ops/moonep_combine_udma_weighted.cpp"
-  "${MOONEP_ROOT}/csrc/ops/moonep_dispatch.cpp"
-  "${MOONEP_ROOT}/csrc/ops/planning.cpp"
-  "${MOONEP_ROOT}/csrc/ops/prefetch.cpp"
   "${MOONEP_ROOT}/csrc/pybind.cpp"
   "${MOONEP_ROOT}/csrc/shmem_instance.cpp"
   "${MOONEP_ROOT}/csrc/torch_classes.cpp"

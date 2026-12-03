@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import subprocess
+import sys
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +17,44 @@ def native_ops():
     if not hasattr(torch.ops._C_ascend, "moonep_home_gmm"):
         pytest.skip("requires the compiled A5 MoonEP extension")
     return torch.ops._C_ascend
+
+
+def test_public_extension_registers_moonep_without_shmem(native_ops):
+    # Test import order in a fresh interpreter. The parent has already loaded MoonEP.
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+
+        import torch
+        import torch_npu
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        def shmem_paths():
+            return {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if "/libshmem.so" in line}
+
+        bootstrap_custom_op_env()
+        before = shmem_paths()
+        from vllm_ascend import vllm_ascend_C
+
+        for op in ("planning", "dispatch", "dispatch.mxfp8", "prefetch", "combine_publish",
+                   "combine_weighted", "home_gmm"):
+            assert torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::moonep_" + op, "PrivateUse1"), op
+        assert "vllm_ascend.moonep._C" not in sys.modules
+        assert shmem_paths() == before
+        assert not hasattr(torch.ops._moonep_runtime, "communication_state")
+
+        from vllm_ascend import moonep
+        assert moonep.ShmemInstance is not None
+        assert len(shmem_paths()) == 1
+        try:
+            torch.ops._moonep_runtime.communication_state()
+        except RuntimeError as exc:
+            assert "Initialize MoonEP SHMEM" in str(exc), str(exc)
+        else:
+            raise AssertionError("A fresh process unexpectedly has an initialized SHMEM group")
+    """)
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.parametrize(

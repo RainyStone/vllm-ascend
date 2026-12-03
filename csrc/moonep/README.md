@@ -1,10 +1,11 @@
 # MoonEP in vLLM Ascend
 
-The Python Buffer and SHMEM lifecycle are in `vllm_ascend/moonep`. The native
-extension owns SHMEM initialization, symmetric memory and stream submission.
+The Python Buffer and SHMEM lifecycle are in `vllm_ascend/moonep`. The MoonEP runtime
+extension owns SHMEM initialization, symmetric memory and the UDMA queue layout.
 vLLM's fused MoE integration imports this subpackage.
 
-MoonEP requires Ascend950 (A5). The native extension calls the MoonEP ACLNN
+MoonEP requires Ascend950 (A5). The public PyTorch extension `vllm_ascend_C` builds the
+`*_torch_adpt.cpp` adapters in the six operator directories and calls the MoonEP ACLNN
 APIs from the `custom_transformer` CANN operator package. Each operator under
 `csrc/moe/moonep_*/` defines its interface and tiling in `op_host/` and its
 device entry point in `op_kernel/`. Kernels receive descriptors for the

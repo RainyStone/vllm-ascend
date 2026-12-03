@@ -685,8 +685,13 @@ int acl_shmem_init_with_buffers_ip_port(
         descriptors, device_id, enable_udma, qp_count, prefetch_overlap);
 }
 
-const UdmaQpLayout& CurrentUdmaQpLayout() {
-    return g_udma_qp_layout;
+TORCH_LIBRARY_FRAGMENT(_moonep_runtime, library) {
+    library.def("communication_state() -> (int, int, int, int)", []() {
+        TORCH_CHECK(aclshmemx_init_status() == ACLSHMEM_STATUS_IS_INITIALIZED,
+                    "Initialize MoonEP SHMEM before using a communication operator");
+        return std::make_tuple(int64_t{aclshmem_my_pe()}, int64_t{aclshmem_n_pes()},
+                               int64_t{g_udma_qp_layout.dispatch_qp_count}, int64_t{g_udma_qp_layout.prefetch_qp});
+    });
 }
 
 std::vector<int64_t> acl_shmem_plan_udma_qp_layout(
