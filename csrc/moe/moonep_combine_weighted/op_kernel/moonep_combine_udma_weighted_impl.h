@@ -282,31 +282,6 @@ __forceinline__ __aicore__ void CombineLocalAivBarrier() {
     aclshmemi_sync_core<true>();
 }
 
-__forceinline__ __aicore__ void CombineCopyGmToUbForScalar(
-    LocalTensor<int32_t> ub,
-    const __gm__ int32_t* gm,
-    uint32_t elements) {
-    uint32_t copied = 0;
-    while (copied < elements) {
-        uint32_t chunk_elements = elements - copied;
-        uint32_t max_chunk_elements =
-            kCombineMaxDataCopyPadBytes / sizeof(int32_t);
-        if (chunk_elements > max_chunk_elements) {
-            chunk_elements = max_chunk_elements;
-        }
-        uint32_t chunk_bytes = chunk_elements * sizeof(int32_t);
-        GlobalTensor<int32_t> srcGM;
-        srcGM.SetGlobalBuffer(
-            const_cast<__gm__ int32_t*>(gm) + copied,
-            chunk_elements);
-        DataCopyParams cp {1, static_cast<uint16_t>(chunk_bytes), 0, 0};
-        DataCopyPad(ub[copied], srcGM, cp, DataCopyPadParams{});
-        copied += chunk_elements;
-    }
-    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-}
-
 template <typename T>
 __forceinline__ __aicore__ void CombineIssueUbToGm(
     __gm__ T* gm,
@@ -791,13 +766,24 @@ __aicore__ inline void NormalizeWeightedDestinations(
     for (uint32_t base = start; base < end; base += kCombineSlotChunkCount) {
         const uint32_t n = end - base < kCombineSlotChunkCount
             ? end - base : kCombineSlotChunkCount;
-        CombineCopyGmToUbForScalar(window, source + base, n);
-        for (uint32_t i = 0; i < n; ++i) {
-            const int32_t value = window.GetValue(i);
-            window.SetValue(i, value < 0 ? ~value : value);
+        CombineCopyGmToUb(window, source + base, n);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        auto* slots = reinterpret_cast<__ubuf__ int32_t*>(window.GetPhyAddr());
+        __VEC_SCOPE__ {
+            uint32_t left = n;
+            MicroAPI::RegTensor<int32_t> encoded, sign;
+            for (uint16_t i = 0; i < static_cast<uint16_t>((n + 63U) / 64U); ++i) {
+                auto mask = MicroAPI::UpdateMask<int32_t>(left);
+                MicroAPI::LoadAlign(encoded, slots + 64U * i);
+                // XOR with the arithmetic sign mask decodes ~slot, including INT_MIN.
+                MicroAPI::ShiftRights(sign, encoded, static_cast<int16_t>(31), mask);
+                MicroAPI::Xor(encoded, encoded, sign, mask);
+                MicroAPI::StoreAlign(slots + 64U * i, encoded, mask);
+            }
         }
-        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         CombineIssueUbToGm(normalized + base, window, n);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
