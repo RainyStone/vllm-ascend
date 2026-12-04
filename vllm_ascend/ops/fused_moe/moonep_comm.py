@@ -711,9 +711,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             # zero_copy=True returns a view of the symmetric shard the dispatch
             # kernel already wrote, so the MLP reads it in place and the
             # library's full-shard copy-out (402 MB/layer) disappears.  The
-            # legacy combine later publishes the MLP output back into that same
-            # shard; both are on the current stream, so the GMM has finished
-            # reading before that copy is enqueued.
+            # GMM2 may reuse the shard after GMM1 finishes reading on this stream.
             h_nvs, _, cu, plan = buffer.dispatch(
                 hidden_c,
                 dispatch_route_weights,
@@ -769,20 +767,25 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             raise ValueError("MoonEP Slot combine requires source-rank route weights")
         buffer = combine_metadata.buffer
         row_counts = combine_metadata.group_list
-        if row_counts is None:
-            raise ValueError("Fused publish requires counts for a masked tail")
-        # Prefix-capable SDKs publish only valid rows. The plan gathers from that prefix.
-        publish_options = {}
-        if getattr(buffer, "supports_prefix_publish", False):
-            publish_options["clear_publish_tail"] = False
+        destination = getattr(buffer, "combine_output", None)
+        if (
+            destination is not None
+            and hidden_states.shape == destination.shape
+            and hidden_states.data_ptr() == destination.data_ptr()
+        ):
+            publish_options = {"zero_copy": True}
+        else:
+            if row_counts is None:
+                raise ValueError("Fused publish requires counts for a masked tail")
+            publish_options = {"fused_publish": True, "row_counts": row_counts}
+            if getattr(buffer, "supports_prefix_publish", False):
+                publish_options["clear_publish_tail"] = False
         out, _, _ = buffer.combine_weighted(
             plan=combine_metadata.plan,
             hidden_nvsh=hidden_states,
             source_topk_weights_sk=combine_metadata.source_topk_weights_sk,
             num_tokens=T,
             inter_rank_sync=True,
-            fused_publish=True,
-            row_counts=row_counts,
             **publish_options,
         )
         return out[:T].view(combine_metadata.hidden_shape)

@@ -53,8 +53,10 @@ The old quantized Home path accepted some non-SiLU configurations while executin
 SiLU; that unchecked behavior is not restored.
 
 On Ascend950, MTE and UDMA dispatch MXFP8 activation rows and group32 scales
-into separate contiguous planes in the symmetric receive window. GMM reads
-both in place before combine publishes expert outputs to the same window.
+into separate contiguous planes in the symmetric receive window. GMM1 reads both
+in place. After that read completes, BF16 and W4A8MXFP GMM2 write the expert
+outputs directly into the same window on the model stream. Weighted Combine
+synchronizes ranks before reading those BF16 rows.
 In UDMA mode, token workers send the activation rows over UDMA; the remaining
 vector cores transfer the small scale rows with MTE before duplicate expansion.
 With source deduplication, the receiving rank expands the primary row in both

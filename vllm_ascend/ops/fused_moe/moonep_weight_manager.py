@@ -41,7 +41,7 @@ from vllm_ascend import envs
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput, MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
-from vllm_ascend.ops.fused_moe.moonep_mlp import apply_slot_mlp, home_gemm_apply_mlp
+from vllm_ascend.ops.fused_moe.moonep_mlp import SlotMLPLayerView, apply_slot_mlp, home_gemm_apply_mlp
 from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
@@ -901,7 +901,13 @@ def run_slot_forward(
         moe_config=moe_config,
     )
     # Native quant hooks consume the explicit Home/Slot layer view.
-    mlp_compute_input = dataclasses.replace(mlp_compute_input, weights=state.compute_weights())
+    if mlp_compute_input.layer is None or quant_method is None:
+        raise RuntimeError("MoonEP MLP requires its routed-expert layer and quant method")
+    weights = state.compute_weights()
+    mlp_compute_input = dataclasses.replace(
+        mlp_compute_input, weights=weights, layer=SlotMLPLayerView(mlp_compute_input.layer, weights)
+    )
+    combine_output = getattr(buffer, "combine_output", None)
     if home_overlap:
         runner = state.home_gmm_runner()
         rows, before_gmm2_evt = home_gemm_apply_mlp(
@@ -909,11 +915,15 @@ def run_slot_forward(
             home_experts=state.epn,
             intermediate_size=state.F,
             range_kernel=runner,
+            quant_method=quant_method,
+            combine_output=combine_output,
             prefetch_ready=pf_ev,
             record_before_gmm2=record_before_gmm2,
         )
     else:
-        rows, before_gmm2_evt = apply_slot_mlp(mlp_compute_input, quant_method, record_before_gmm2=record_before_gmm2)
+        rows, before_gmm2_evt = apply_slot_mlp(
+            mlp_compute_input, quant_method, combine_output=combine_output, record_before_gmm2=record_before_gmm2
+        )
     return rows, before_gmm2_evt
 
 
