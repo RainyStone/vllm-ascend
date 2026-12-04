@@ -654,19 +654,6 @@ __aicore__ inline void CompleteTokenScatterPeerWithSignal(uint32_t group, int32_
     }
 }
 
-// 只有编码槽数满足右移解码约束时，才启用分块 rank 向量筛选。
-__aicore__ inline bool CanUseVectorSlotSelect(int64_t route_count)
-{
-    if (route_count <= 0 || (route_count & (route_count - 1)) != 0) {
-        return false;
-    }
-    uint32_t slot_shift = 0;
-    for (int64_t value = route_count; value > 1; value >>= 1) {
-        ++slot_shift;
-    }
-    return slot_shift <= 31;
-}
-
 // 第一阶段函数：向量筛选 primary dst，并聚合下发 token WQE。
 __aicore__ inline void DispatchScatterToken(
     GM_ADDR hidden_gm,
@@ -707,190 +694,158 @@ __aicore__ inline void DispatchScatterToken(
         current_rank, group_rank_index, magic, active_qp_count,
         group_width, group_count, sync_buffer, group_sync_buffer);
 
-    if (CanUseVectorSlotSelect(nvs_slots)) {
-        // 步骤 1：将 dst 分块搬入 UB，并为筛选结果保留独立索引区，避免覆盖原始 dst。
-        const uint32_t tensor_bytes = slotChunkCount * sizeof(int32_t);
-        const uint32_t compare_mask_bytes = ((slotChunkCount / 8 + 31) / 32) * 32;
-        AscendC::LocalTensor<int32_t> dst_local =
-            slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, 0);
-        AscendC::LocalTensor<int32_t> dst_rank_tensor =
-            slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes);
-        AscendC::LocalTensor<int32_t> route_indices =
-            slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes * 2);
-        AscendC::LocalTensor<int32_t> selected_route_indices =
-            slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes * 3);
-        AscendC::LocalTensor<uint8_t> compare_mask =
-            slot_select_buffer.GetWithOffset<uint8_t>(compare_mask_bytes, tensor_bytes * 4);
+    // 步骤 1：将 dst 分块搬入 UB，并为筛选结果保留独立索引区，避免覆盖原始 dst。
+    const uint32_t tensor_bytes = slotChunkCount * sizeof(int32_t);
+    const uint32_t compare_mask_bytes = ((slotChunkCount / 8 + 31) / 32) * 32;
+    AscendC::LocalTensor<int32_t> dst_local =
+        slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, 0);
+    // This scratch holds decoded ranks for the shift path, or the upper-bound mask.
+    auto decoded_ranks = slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes);
+    auto upper_mask = decoded_ranks.ReinterpretCast<uint8_t>();
+    AscendC::LocalTensor<int32_t> route_indices =
+        slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes * 2);
+    AscendC::LocalTensor<int32_t> selected_route_indices =
+        slot_select_buffer.GetWithOffset<int32_t>(slotChunkCount, tensor_bytes * 3);
+    AscendC::LocalTensor<uint8_t> compare_mask =
+        slot_select_buffer.GetWithOffset<uint8_t>(compare_mask_bytes, tensor_bytes * 4);
 
-        AscendC::GlobalTensor<int32_t> dst_global;
-        dst_global.SetGlobalBuffer(encoded_destinations, route_count);
-        uint32_t slot_shift = 0;
-        for (int64_t value = nvs_slots; value > 1; value >>= 1) {
+    AscendC::GlobalTensor<int32_t> dst_global;
+    dst_global.SetGlobalBuffer(encoded_destinations, route_count);
+    const bool power_of_two = (nvs_slots & (nvs_slots - 1)) == 0;
+    int32_t slot_shift = 0;
+    if (power_of_two) {
+        for (int64_t slots = nvs_slots; slots > 1; slots >>= 1) {
             ++slot_shift;
         }
-
-        // 步骤 2：每个 active AIV 独立遍历 peer 序列，group 0 直接发送，后续 peer 等待独占 credit。
-        for (uint32_t group = 0; group < group_count; ++group) {
-            const int32_t dst_rank = GetGroupDstRank(current_rank, world_size, group, group_rank_index);
-
-            // 后续 peer 只消费 "目标端为当前源 rank" 发布的本代 credit。
-            if (group > 0U) {
-                WaitPeerCredit(
-                    group, dst_rank, current_rank, current_rank_index, magic, group_count, sync_buffer);
-            }
-
-            // 当前 AIV 完整处理当前 peer 的所有 chunk，再进入自己的下一个 peer。
-            for (int64_t chunk_start = 0; chunk_start < route_count; chunk_start += slotChunkCount) {
-                const int64_t chunk_index = chunk_start / static_cast<int64_t>(slotChunkCount);
-                const uint32_t qp_slot = GetChunkQpSlot(chunk_index, active_qp_count);
-                const uint32_t qp_idx = kActiveUdmaQpIndices[qp_slot];
-
-                const int64_t remaining_count = route_count - chunk_start;
-                const uint32_t chunk_count = static_cast<uint32_t>(
-                    remaining_count > static_cast<int64_t>(slotChunkCount) ? slotChunkCount : remaining_count);
-                const uint32_t padded_count =
-                    ((chunk_count + kVectorSlotSelectCountAlign - 1) /
-                    kVectorSlotSelectCountAlign) * kVectorSlotSelectCountAlign;
-
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
-                AscendC::DataCopyExtParams dst_copy_parameters {
-                    1, static_cast<uint32_t>(chunk_count * sizeof(int32_t)), 0, 0, 0};
-                AscendC::DataCopyPadExtParams<int32_t> dst_pad_parameters {false, 0, 0, 0};
-                AscendC::DataCopyPad(
-                    dst_local, dst_global[chunk_start], dst_copy_parameters, dst_pad_parameters);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-
-                // negative dst 右移后不匹配非负 rank，因此 token 列表只包含 primary route。
-                AscendC::ShiftRight(
-                    dst_rank_tensor, dst_local, static_cast<int32_t>(slot_shift), padded_count);
-                AscendC::CreateVecIndex(
-                    route_indices, static_cast<int32_t>(chunk_start), padded_count);
-                AscendC::PipeBarrier<PIPE_V>();
-
-                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
-
-                AscendC::Compares(compare_mask, dst_rank_tensor, dst_rank, AscendC::CMPMODE::EQ, padded_count);
-                AscendC::PipeBarrier<PIPE_V>();
-                uint64_t selected_route_count = 0;
-                AscendC::GatherMask(selected_route_indices, route_indices,
-                    compare_mask.ReinterpretCast<uint32_t>(), true, chunk_count,
-                    {1U, 1U, 0U, 0U}, selected_route_count);
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-
-                // 每个 peer 固定由唯一 sender 处理完整筛选列表，保留全局 QP 流量配比和完整 WQE batch。
-                const uint64_t local_selected_count = selected_route_count;
-
-                // 步骤 4：整个 chunk 使用同一个 QP，筛选列表内只负责生成并批量提交 WQE。
-                // dst_rank 在整个筛选列表内不变，整体分流避免每条 route 重复判断。
-                if (dst_rank == current_rank) {
-                    // 本端拷贝，ubmem逻辑 -> 感觉可以并到duplicate阶段 -> 此处不做是因为单核ubmem会拖慢带宽
-                    for (uint64_t selected = 0; selected < local_selected_count; ++selected) {
-                        const int64_t route_index = selected_route_indices.GetValue(selected);
-                        const int64_t token_index = route_index / num_topk;
-                        // 输出位置始终按当前 route 的真实 dst 解码。
-                        const int64_t output_offset =
-                            dst_local.GetValue(route_index - chunk_start) % nvs_slots;
-                        __gm__ uint8_t *hidden_destination =
-                            hidden_window + output_offset * hidden_row_bytes;
-                        // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
-                        __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                        CopyLocalBytes(reinterpret_cast<GM_ADDR>(hidden_destination),
-                            reinterpret_cast<GM_ADDR>(hidden_source), hidden_row_bytes, local_copy_buffer);
-                    }
-                } else {
-                    aclshmemx_submit_state_t udma_submit_state{};
-                    aclshmemx_defer_t defer_action(udma_submit_state);
-                    aclshmemx_submit_t submit_action(udma_submit_state);
-
-                    // 每批前 N-1 条只填 WQE，最后一条固定提交，消除逐 WQE 的 submit 判断。
-                    for (uint64_t batch_start = 0; batch_start < local_selected_count; batch_start += kUdmaWqeBatchSize) {
-                        const uint64_t batch_end = local_selected_count - batch_start > kUdmaWqeBatchSize ?
-                            batch_start + kUdmaWqeBatchSize : local_selected_count;
-
-                        // 当前 batch 除最后一条外全部 defer。
-                        for (uint64_t selected = batch_start; selected + 1 < batch_end; ++selected) {
-                            const int64_t route_index = selected_route_indices.GetValue(selected);
-                            const int64_t token_index = route_index / num_topk;
-                            const int64_t output_offset =
-                                dst_local.GetValue(route_index - chunk_start) % nvs_slots;
-                            __gm__ uint8_t *hidden_destination =
-                                hidden_window + output_offset * hidden_row_bytes;
-                            // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
-                            __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoNoCqeConfig>(hidden_destination, hidden_source,
-                                udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
-                                EVENT_ID0, defer_action);
-                        }
-
-                        // 当前 batch 最后一条填完 WQE 后立即提交整批。
-                        const uint64_t selected = batch_end - 1;
-                        const int64_t route_index = selected_route_indices.GetValue(selected);
-                        const int64_t token_index = route_index / num_topk;
-                        const int64_t output_offset =
-                            dst_local.GetValue(route_index - chunk_start) % nvs_slots;
-                        __gm__ uint8_t *hidden_destination =
-                            hidden_window + output_offset * hidden_row_bytes;
-                        // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
-                        __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
-                            udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
-                            EVENT_ID0, submit_action);
-                    }
-                }
-            }
-
-            // 步骤 5：向同一 dst/QP 追加 completion SO，等齐入向 completion、转发下一轮 credit 后统一回收 CQE。
-            CompleteTokenScatterPeerWithSignal(group, dst_rank,
-                current_rank, world_size, group_rank_index, current_rank_index,
-                magic, active_qp_count, enable_strict_group_sync, sync_buffer, group_sync_buffer,
-                udma_wqe_buffer, local_copy_buffer);
-        }
-        return;
     }
 
-    // 非 2 次幂 route_count 无法用右移提取 rank，标量 fallback 沿用相同 peer 流控。
-    // 标量路径同样由每个 active AIV 独立遍历目标 peer。
+    // 步骤 2：每个 active AIV 独立遍历 peer 序列，group 0 直接发送，后续 peer 等待独占 credit。
     for (uint32_t group = 0; group < group_count; ++group) {
         const int32_t dst_rank = GetGroupDstRank(current_rank, world_size, group, group_rank_index);
-        // 后续 peer 必须先消费目标端在完成上一轮入向数据后转发的独占 credit。
+        const int32_t first_slot = static_cast<int32_t>(dst_rank * nvs_slots);
+        const int32_t last_slot = static_cast<int32_t>(first_slot + nvs_slots - 1);
+
+        // 后续 peer 只消费 "目标端为当前源 rank" 发布的本代 credit。
         if (group > 0U) {
             WaitPeerCredit(
                 group, dst_rank, current_rank, current_rank_index, magic, group_count, sync_buffer);
         }
 
-        for (int64_t route_index = 0; route_index < route_count; ++route_index) {
-            const int64_t encoded_destination = encoded_destinations[route_index];
-            if (encoded_destination < 0) {
-                continue;
-            }
-            const int64_t flat_destination = encoded_destination;
-            const int32_t route_dst_rank = static_cast<int32_t>(flat_destination / nvs_slots);
-            if (route_dst_rank != dst_rank) {
-                continue;
-            }
-
-            const int64_t destination_local_offset = flat_destination % nvs_slots;
-            const int64_t token_index = route_index / num_topk;
-            const uint32_t qp_slot = GetChunkQpSlot(route_index, active_qp_count);
+        // 当前 AIV 完整处理当前 peer 的所有 chunk，再进入自己的下一个 peer。
+        for (int64_t chunk_start = 0; chunk_start < route_count; chunk_start += slotChunkCount) {
+            const int64_t chunk_index = chunk_start / static_cast<int64_t>(slotChunkCount);
+            const uint32_t qp_slot = GetChunkQpSlot(chunk_index, active_qp_count);
             const uint32_t qp_idx = kActiveUdmaQpIndices[qp_slot];
 
-            __gm__ uint8_t *hidden_destination =
-                hidden_window + destination_local_offset * hidden_row_bytes;
-            __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-            if (route_dst_rank == current_rank) {
-                CopyLocalBytes(reinterpret_cast<GM_ADDR>(hidden_destination),
-                    reinterpret_cast<GM_ADDR>(hidden_source), hidden_row_bytes, local_copy_buffer);
+            const int64_t remaining_count = route_count - chunk_start;
+            const uint32_t chunk_count = static_cast<uint32_t>(
+                remaining_count > static_cast<int64_t>(slotChunkCount) ? slotChunkCount : remaining_count);
+            const uint32_t padded_count =
+                ((chunk_count + kVectorSlotSelectCountAlign - 1) /
+                kVectorSlotSelectCountAlign) * kVectorSlotSelectCountAlign;
+
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+            AscendC::DataCopyExtParams dst_copy_parameters {
+                1, static_cast<uint32_t>(chunk_count * sizeof(int32_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> dst_pad_parameters {false, 0, 0, 0};
+            AscendC::DataCopyPad(
+                dst_local, dst_global[chunk_start], dst_copy_parameters, dst_pad_parameters);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+
+            // A primary belongs to the peer when its encoded slot is in the
+            // peer's capacity interval. This also excludes all negative duplicates.
+            if (power_of_two) {
+                AscendC::ShiftRight(decoded_ranks, dst_local, slot_shift, padded_count);
             } else {
-                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
-                    udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), route_dst_rank, qp_idx, EVENT_ID0);
+                AscendC::Compares(compare_mask, dst_local, first_slot, AscendC::CMPMODE::GE, padded_count);
+                AscendC::Compares(upper_mask, dst_local, last_slot, AscendC::CMPMODE::LE, padded_count);
+            }
+            AscendC::CreateVecIndex(
+                route_indices, static_cast<int32_t>(chunk_start), padded_count);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
+
+            if (power_of_two) {
+                AscendC::Compares(compare_mask, decoded_ranks, dst_rank, AscendC::CMPMODE::EQ, padded_count);
+            } else {
+                auto selected_bits = compare_mask.ReinterpretCast<uint16_t>();
+                AscendC::And(selected_bits, selected_bits, upper_mask.ReinterpretCast<uint16_t>(), padded_count / 16);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            uint64_t selected_route_count = 0;
+            AscendC::GatherMask(selected_route_indices, route_indices,
+                compare_mask.ReinterpretCast<uint32_t>(), true, chunk_count,
+                {1U, 1U, 0U, 0U}, selected_route_count);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+
+            // 每个 peer 固定由唯一 sender 处理完整筛选列表，保留全局 QP 流量配比和完整 WQE batch。
+            const uint64_t local_selected_count = selected_route_count;
+
+            // 步骤 4：整个 chunk 使用同一个 QP，筛选列表内只负责生成并批量提交 WQE。
+            // dst_rank 在整个筛选列表内不变，整体分流避免每条 route 重复判断。
+            if (dst_rank == current_rank) {
+                // Local primary rows use the same compacted indices as remote writes.
+                for (uint64_t selected = 0; selected < local_selected_count; ++selected) {
+                    const int64_t route_index = selected_route_indices.GetValue(selected);
+                    const int64_t token_index = route_index / num_topk;
+                    // 输出位置始终按当前 route 的真实 dst 解码。
+                    const int64_t output_offset =
+                        dst_local.GetValue(route_index - chunk_start) - first_slot;
+                    __gm__ uint8_t *hidden_destination =
+                        hidden_window + output_offset * hidden_row_bytes;
+                    // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
+                    __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
+                    CopyLocalBytes(reinterpret_cast<GM_ADDR>(hidden_destination),
+                        reinterpret_cast<GM_ADDR>(hidden_source), hidden_row_bytes, local_copy_buffer);
+                }
+            } else {
+                aclshmemx_submit_state_t udma_submit_state{};
+                aclshmemx_defer_t defer_action(udma_submit_state);
+                aclshmemx_submit_t submit_action(udma_submit_state);
+
+                // 每批前 N-1 条只填 WQE，最后一条固定提交，消除逐 WQE 的 submit 判断。
+                for (uint64_t batch_start = 0; batch_start < local_selected_count; batch_start += kUdmaWqeBatchSize) {
+                    const uint64_t batch_end = local_selected_count - batch_start > kUdmaWqeBatchSize ?
+                        batch_start + kUdmaWqeBatchSize : local_selected_count;
+
+                    // 当前 batch 除最后一条外全部 defer。
+                    for (uint64_t selected = batch_start; selected + 1 < batch_end; ++selected) {
+                        const int64_t route_index = selected_route_indices.GetValue(selected);
+                        const int64_t token_index = route_index / num_topk;
+                        const int64_t output_offset =
+                            dst_local.GetValue(route_index - chunk_start) - first_slot;
+                        __gm__ uint8_t *hidden_destination =
+                            hidden_window + output_offset * hidden_row_bytes;
+                        // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
+                        __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
+                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoNoCqeConfig>(hidden_destination, hidden_source,
+                            udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
+                            EVENT_ID0, defer_action);
+                    }
+
+                    // 当前 batch 最后一条填完 WQE 后立即提交整批。
+                    const uint64_t selected = batch_end - 1;
+                    const int64_t route_index = selected_route_indices.GetValue(selected);
+                    const int64_t token_index = route_index / num_topk;
+                    const int64_t output_offset =
+                        dst_local.GetValue(route_index - chunk_start) - first_slot;
+                    __gm__ uint8_t *hidden_destination =
+                        hidden_window + output_offset * hidden_row_bytes;
+                    // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
+                    __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
+                        udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
+                        EVENT_ID0, submit_action);
+                }
             }
         }
 
-        // 标量路径沿用相同 completion SO 和独立 credit 两阶段同步。
+        // 步骤 5：向同一 dst/QP 追加 completion SO，等齐入向 completion、转发下一轮 credit 后统一回收 CQE。
         CompleteTokenScatterPeerWithSignal(group, dst_rank,
             current_rank, world_size, group_rank_index, current_rank_index,
             magic, active_qp_count, enable_strict_group_sync, sync_buffer, group_sync_buffer,
