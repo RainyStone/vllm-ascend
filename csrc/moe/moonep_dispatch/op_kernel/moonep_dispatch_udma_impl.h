@@ -831,6 +831,37 @@ __aicore__ inline void DispatchScatterToken(
     }
 }
 
+constexpr uint32_t kScaleScatterThreads = 128;
+
+// Each warp publishes one contiguous group32 scale row. MXFP8 hidden sizes
+// are 1024-byte aligned, so every scale row contains whole uint32_t words.
+__simt_vf__ __launch_bounds__(kScaleScatterThreads) inline void ScatterScaleRowsVf(
+    __gm__ uint32_t *source, __gm__ uint32_t *receive, const __gm__ int32_t *dst,
+    uint32_t begin, uint32_t end, uint32_t capacity, uint32_t topk, uint32_t words, uint32_t world)
+{
+    const auto warp = static_cast<uint32_t>(threadIdx.x) / warpSize;
+    for (uint32_t route = begin + warp; route < end; route += kScaleScatterThreads / warpSize) {
+        const int32_t encoded = dst[route];
+        if (encoded < 0) continue;
+        const uint32_t peer = static_cast<uint32_t>(encoded) / capacity;
+        if (peer >= world) continue;
+        const uint32_t row = static_cast<uint32_t>(encoded) - peer * capacity;
+        ::simt::aclshmemx_uint32_put_warp(receive + static_cast<uint64_t>(row) * words,
+            source + static_cast<uint64_t>(route / topk) * words, words, static_cast<int32_t>(peer));
+    }
+    asc_threadfence();
+}
+
+__aicore__ inline void ScatterScaleRows(GM_ADDR src, GM_ADDR dst, const __gm__ int32_t *routes,
+    uint32_t begin, uint32_t end, uint32_t capacity, uint32_t topk, uint32_t bytes, uint32_t world)
+{
+    asc_vf_call<ScatterScaleRowsVf>(dim3(kScaleScatterThreads), reinterpret_cast<__gm__ uint32_t*>(src),
+        reinterpret_cast<__gm__ uint32_t*>(dst), routes, begin, end, capacity, topk, bytes / sizeof(uint32_t), world);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+}
+
 // Auxiliary AIVs split primary rows by source route. Local activations use
 // ordinary GM copies while the dedicated peer workers submit remote WQEs.
 template <bool WithScales>
@@ -842,8 +873,11 @@ __aicore__ inline void ScatterLocalRowsAndScales(GM_ADDR hidden, GM_ADDR receive
 {
     int64_t begin, end;
     DispatchSplitRange(routes, workers, worker, begin, end);
+    if constexpr (WithScales) {
+        ScatterScaleRows(scales, scale_plane, reinterpret_cast<const __gm__ int32_t*>(dst),
+                         begin, end, capacity, topk, scale_bytes, world);
+    }
     constexpr int64_t tile_size = kMteUbBytes / sizeof(int32_t);
-    auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(copy_buffer.Get<uint8_t>().GetPhyAddr());
     for (int64_t tile = begin; tile < end; tile += tile_size) {
         const uint32_t count = static_cast<uint32_t>(end - tile < tile_size ? end - tile : tile_size);
         CopyGmInt32ToUb(indices, reinterpret_cast<__gm__ int32_t*>(dst) + tile, count);
@@ -855,13 +889,6 @@ __aicore__ inline void ScatterLocalRowsAndScales(GM_ADDR hidden, GM_ADDR receive
             const int64_t token = (tile + i) / topk;
             if (peer == rank) {
                 CopyLocalBytes(receive + row * row_bytes, hidden + token * row_bytes, row_bytes, copy_buffer);
-            }
-            if constexpr (WithScales) {
-                if (peer >= world) continue;
-                aclshmemx_mte_put_nbi(scale_plane + row * scale_bytes, scales + token * scale_bytes,
-                    scratch, kLocalCopyTileBytes, scale_bytes, peer, EVENT_ID0);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
         }
     }
