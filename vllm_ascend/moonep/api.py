@@ -508,6 +508,12 @@ class Buffer:
         assert ctx is not None, "Buffer is destroyed"
         return int(ctx['shmem_footprint_bytes'])
 
+    @property
+    def combine_output(self) -> torch.Tensor:
+        """BF16 GMM2 destination on the current stream after GMM1 consumes Dispatch."""
+        self._ensure_shmem_views()
+        return self._require_ctx()["hidden_buf_local"]
+
     def _require_ctx(self) -> dict:
         assert not self._destroyed, "MoonEP-Ascend Buffer has been destroyed"
         assert self._ctx is not None, "MoonEP-Ascend Buffer is not initialized"
@@ -906,7 +912,8 @@ class Buffer:
         row_counts stay on the device. clear_publish_tail=False permits
         leaving the remaining capacity unchanged. Use it only with plans
         whose reads are confined to the published prefix on every rank.
-        Legacy calls and zero-copy semantics are unchanged.
+        zero_copy=True consumes the BF16 shard directly after its producer
+        finishes on this stream. The inter-rank synchronization still applies.
         """
         ctx = self._require_ctx()
         self._ensure_shmem_views()

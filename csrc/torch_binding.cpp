@@ -3372,6 +3372,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
                 "int topk, int ranks, int rank, Tensor(b!)? sync=None, Tensor(c!)? scratch=None) -> ()");
     ops.impl("moonep_combine_weighted", torch::kPrivateUse1, &ascend_moonep::ops::CombineWeighted);
 
+    ops.def("moonep_gmm2_out(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
+            "Tensor? bias, Tensor counts, Tensor(a!) out) -> ()");
+    ops.impl("moonep_gmm2_out", torch::kPrivateUse1, &ascend_moonep::ops::GroupedMatmulOut);
     ops.def("moonep_home_gmm_core_count() -> int", &ascend_moonep::ops::HomeGmmCoreCount);
     ops.def("moonep_home_gmm(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
                 "Tensor counts, int[] config, bool transposed, bool nz, Tensor(a!) output) -> ()");

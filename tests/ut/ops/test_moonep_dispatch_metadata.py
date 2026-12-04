@@ -91,6 +91,14 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
 
     assert dispatcher.token_combine(rows, out.combine_metadata).shape == inputs.hidden_states.shape
     assert combine.call_args.kwargs["row_counts"] is out.group_list
+    # GMM2 can write the whole symmetric shard. Its Combine still synchronizes ranks,
+    # but neither publishes the result nor consumes the device-side prefix counts.
+    buffer.combine_output = rows
+    assert dispatcher.token_combine(rows, out.combine_metadata).shape == inputs.hidden_states.shape
+    assert combine.call_args.kwargs["zero_copy"]
+    assert combine.call_args.kwargs["inter_rank_sync"]
+    assert "fused_publish" not in combine.call_args.kwargs
+    assert "row_counts" not in combine.call_args.kwargs
     source_weights = combine.call_args.kwargs["source_topk_weights_sk"]
     assert source_weights.dtype == torch.float32
     torch.testing.assert_close(source_weights[:2, :2], original_weights)

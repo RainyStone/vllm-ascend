@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
@@ -53,19 +53,31 @@ class SlotMLPLayerView:
         return getattr(self.original, name)
 
 
-def apply_slot_mlp(mlp_compute_input: MoEMlpComputeInput, quant_method, *, record_before_gmm2: bool = False):
-    if quant_method is None or mlp_compute_input.layer is None:
-        raise RuntimeError("MoonEP v0.30 MLP requires its routed-expert layer and quant method")
+def _apply_gmm2(mci, quant_method, hidden, act_scale, out):
+    """Use the regular quant hook or write BF16/FP8 GMM2 into the Combine shard."""
+    mx = mci.quant.quant_type == QuantType.W4A8MXFP and hidden.dtype == torch.float8_e4m3fn
+    bf16 = not mci.quant.is_quant and hidden.dtype == torch.bfloat16
+    if out is None or mci.group_list_type != 1 or not (mx or bf16):
+        return quant_method.apply_gmm2(mci, hidden, act_scale)
+
+    weight = _one_tensor(mci.weights.w2, "w2")
+    if not mx and mci.need_trans:
+        weight = weight.transpose(1, 2)
+    scale = _one_tensor(mci.weights.w2_scale, "w2_scale") if mx else None
+    bias = None if mx else mci.weights.w2_bias
+    if bias is not None:
+        bias = bias.to(torch.float32)
+    torch.ops._C_ascend.moonep_gmm2_out(hidden, weight, scale, act_scale, bias, mci.group_list.long(), out)
+    return out
+
+
+def apply_slot_mlp(
+    slot_input: MoEMlpComputeInput, quant_method, *, combine_output=None, record_before_gmm2: bool = False
+):
     if getattr(quant_method, "use_expert_weight_list", False):
         raise NotImplementedError("MoonEP Slot does not support split expert weight lists")
-    if mlp_compute_input.lora_context is not None:
+    if slot_input.lora_context is not None:
         raise NotImplementedError("MoonEP Slot does not support MoE LoRA")
-    slot_input = replace(
-        mlp_compute_input,
-        layer=SlotMLPLayerView(mlp_compute_input.layer, mlp_compute_input.weights),
-    )
-    # Reuse v0.30 quant-method hooks with the explicit alias view. Keep the
-    # MoonEP activation/event adaptations local to this backend.
     if quant_method.supports_fused_activation(slot_input.activation):
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(slot_input)
     else:
@@ -79,7 +91,7 @@ def apply_slot_mlp(mlp_compute_input: MoEMlpComputeInput, quant_method, *, recor
         hidden_states, act_out_scale = quant_method.apply_act_quant(slot_input, hidden_states)
 
     before_gmm2_evt = torch.npu.current_stream().record_event() if record_before_gmm2 else None
-    return quant_method.apply_gmm2(slot_input, hidden_states, act_out_scale), before_gmm2_evt
+    return _apply_gmm2(slot_input, quant_method, hidden_states, act_out_scale, combine_output), before_gmm2_evt
 
 
 def _one_tensor(value, name):
@@ -113,7 +125,9 @@ def home_gemm_apply_mlp(
     home_experts: int,
     intermediate_size: int,
     range_kernel,
+    quant_method,
     prefetch_ready=None,
+    combine_output=None,
     record_before_gmm2: bool = False,
 ):
     """Only GEMM1 is split. Both launches write one original-order output.
@@ -176,7 +190,6 @@ def home_gemm_apply_mlp(
             quant_x = x
             x_scale = DeviceOperator.maybe_normalize_mxfp_scale_layout(mci.dynamic_scale)
         w1_scale = _one_tensor(weights.w1_scale, "w1_scale")
-        w2_scale = _one_tensor(weights.w2_scale, "w2_scale")
         range_kernel.mxfp4(quant_x, w1, w1_scale, x_scale, counts, gate_up, 0, home_experts)
         if prefetch_ready is not None:
             main.wait_event(prefetch_ready)
@@ -192,30 +205,11 @@ def home_gemm_apply_mlp(
         )
         hidden_scale = DeviceOperator.maybe_normalize_mxfp_scale_layout(hidden_scale)
         dispose_tensor(gate_up)
-        mxfp = mci.quant.mxfp
         before_gmm2_evt = main.record_event() if record_before_gmm2 else None
-        rows = DeviceOperator.npu_grouped_matmul_gmm2(
-            hidden_states=hidden,
-            weight=w2,
-            weight_scale=w2_scale,
-            per_token_scale=hidden_scale,
-            group_list=counts,
-            group_list_type=1,
-            input_dtype=torch.bfloat16,
-            act_quant_type=torch.float8_e4m3fn,
-            weight_quant_type=mxfp.weight_quant_type,
-            scale_type=mxfp.scale_dtype,
-            per_token_scale_type=mxfp.per_token_scale_dtype,
-            use_bf16=mxfp.use_bf16,
-            use_mxfp_quant=True,
-            bias=None,
-            fallback_output_dtype=torch.bfloat16,
-            mxfp_quant_dtype=QuantType.W4A8MXFP,
-        )
-        return rows, before_gmm2_evt
+        return _apply_gmm2(mci, quant_method, hidden, hidden_scale, combine_output), before_gmm2_evt
 
     if mci.need_trans:
-        w1, w2 = w1.transpose(1, 2), w2.transpose(1, 2)
+        w1 = w1.transpose(1, 2)
     range_kernel.bf16(x, w1, counts, gate_up, 0, home_experts)
     if prefetch_ready is not None:
         main.wait_event(prefetch_ready)
@@ -224,12 +218,4 @@ def home_gemm_apply_mlp(
     if mci.topk_scales is not None:
         hidden *= mci.topk_scales
     before_gmm2_evt = main.record_event() if record_before_gmm2 else None
-    rows = torch_npu.npu_grouped_matmul(
-        x=[hidden],
-        weight=[w2],
-        split_item=2,
-        group_list_type=1,
-        group_type=0,
-        group_list=counts,
-    )[0]
-    return rows, before_gmm2_evt
+    return _apply_gmm2(mci, quant_method, hidden, None, combine_output), before_gmm2_evt

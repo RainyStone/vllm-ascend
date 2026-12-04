@@ -36,9 +36,10 @@ Both MXFP8 Dispatch variants accept source-side deduplication with
 with the same setting. Dispatch expands duplicate rows in both receive planes,
 and weighted Combine applies the original weight to each expert output.
 
-MoE inference publishes the valid expert rows to SHMEM, synchronizes ranks, and
-calls weighted Combine. One ACLNN operator has separate AIV binaries for MTE
-and UDMA. The BF16 hidden descriptor selects MTE, and the byte view of the same
+BF16 and W4A8MXFP inference supply the local SHMEM shard as the output of the
+CANN grouped matmul down projection. Other output tensors use the prefix
+publish operation. In both cases, ranks synchronize before weighted Combine.
+One ACLNN operator has separate AIV binaries for MTE and UDMA. The BF16 hidden descriptor selects MTE, and the byte view of the same
 BF16 storage selects UDMA. Both variants apply local FP32 route weights before
 casting the token output to BF16.
 
