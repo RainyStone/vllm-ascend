@@ -1,11 +1,8 @@
 #pragma once
 
-// MoonEP dispatch UDMA kernel with SIMT weight scatter — migrated from shmem_dev_moonep dispatch_moonep.
-// Multi-QP UDMA path: scatter hidden via aclshmemx_udma_qp_put_nbi directly
-// into hidden_buf; weights 由 SIMT 线程直接离散写入目标 rank 的 weights_buf。
-// DispatchEpilogue 最后直接在 hidden_buf 上展开 duplicate，QP 信号使用独立 sync_buffer。
-//
-// Token 保留 group 流控，后 16 个非 Token AIV 按算子内常量并行或串行执行 Weight SIMT scatter。
+// Dedicated peer workers send remote primary activations over UDMA. The other
+// AIVs share local primary copies, MXFP8 scale writes and optional route weights.
+// A cross-rank barrier separates all scatter writes from duplicate expansion.
 
 #include "kernel_operator.h"
 #include "ascend_moonep/kernels/types.h"
@@ -222,7 +219,7 @@ __aicore__ inline uint32_t GetDispatchGroupWidth(int32_t world_size)
 }
 
 // group 流控要求偶数 rank，并保证全部 rank 能完整拆分到等宽 group；kernel 固定启动 32 AIV，
-// 前 group_width 个执行 Hidden，其余 AIV 与 Hidden 并行执行 Weight。
+// The first group_width AIVs own the peer queues, leaving AIVs for local scatter.
 __aicore__ inline bool CanUseGroupFlowControl(int32_t world_size, int64_t aiv_count)
 {
     const uint32_t group_width = GetDispatchGroupWidth(world_size);
@@ -732,7 +729,8 @@ __aicore__ inline void DispatchScatterToken(
         }
 
         // 当前 AIV 完整处理当前 peer 的所有 chunk，再进入自己的下一个 peer。
-        for (int64_t chunk_start = 0; chunk_start < route_count; chunk_start += slotChunkCount) {
+        for (int64_t chunk_start = 0; dst_rank != current_rank && chunk_start < route_count;
+             chunk_start += slotChunkCount) {
             const int64_t chunk_index = chunk_start / static_cast<int64_t>(slotChunkCount);
             const uint32_t qp_slot = GetChunkQpSlot(chunk_index, active_qp_count);
             const uint32_t qp_idx = kActiveUdmaQpIndices[qp_slot];
@@ -783,53 +781,19 @@ __aicore__ inline void DispatchScatterToken(
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
-            // 每个 peer 固定由唯一 sender 处理完整筛选列表，保留全局 QP 流量配比和完整 WQE batch。
+            // One sender owns this peer's compacted routes and batches writes on its QP.
             const uint64_t local_selected_count = selected_route_count;
+            aclshmemx_submit_state_t udma_submit_state{};
+            aclshmemx_defer_t defer_action(udma_submit_state);
+            aclshmemx_submit_t submit_action(udma_submit_state);
 
-            // 步骤 4：整个 chunk 使用同一个 QP，筛选列表内只负责生成并批量提交 WQE。
-            // dst_rank 在整个筛选列表内不变，整体分流避免每条 route 重复判断。
-            if (dst_rank == current_rank) {
-                // Local primary rows use the same compacted indices as remote writes.
-                for (uint64_t selected = 0; selected < local_selected_count; ++selected) {
-                    const int64_t route_index = selected_route_indices.GetValue(selected);
-                    const int64_t token_index = route_index / num_topk;
-                    // 输出位置始终按当前 route 的真实 dst 解码。
-                    const int64_t output_offset =
-                        dst_local.GetValue(route_index - chunk_start) - first_slot;
-                    __gm__ uint8_t *hidden_destination =
-                        hidden_window + output_offset * hidden_row_bytes;
-                    // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
-                    __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                    CopyLocalBytes(reinterpret_cast<GM_ADDR>(hidden_destination),
-                        reinterpret_cast<GM_ADDR>(hidden_source), hidden_row_bytes, local_copy_buffer);
-                }
-            } else {
-                aclshmemx_submit_state_t udma_submit_state{};
-                aclshmemx_defer_t defer_action(udma_submit_state);
-                aclshmemx_submit_t submit_action(udma_submit_state);
+            // 每批前 N-1 条只填 WQE，最后一条固定提交，消除逐 WQE 的 submit 判断。
+            for (uint64_t batch_start = 0; batch_start < local_selected_count; batch_start += kUdmaWqeBatchSize) {
+                const uint64_t batch_end = local_selected_count - batch_start > kUdmaWqeBatchSize ?
+                    batch_start + kUdmaWqeBatchSize : local_selected_count;
 
-                // 每批前 N-1 条只填 WQE，最后一条固定提交，消除逐 WQE 的 submit 判断。
-                for (uint64_t batch_start = 0; batch_start < local_selected_count; batch_start += kUdmaWqeBatchSize) {
-                    const uint64_t batch_end = local_selected_count - batch_start > kUdmaWqeBatchSize ?
-                        batch_start + kUdmaWqeBatchSize : local_selected_count;
-
-                    // 当前 batch 除最后一条外全部 defer。
-                    for (uint64_t selected = batch_start; selected + 1 < batch_end; ++selected) {
-                        const int64_t route_index = selected_route_indices.GetValue(selected);
-                        const int64_t token_index = route_index / num_topk;
-                        const int64_t output_offset =
-                            dst_local.GetValue(route_index - chunk_start) - first_slot;
-                        __gm__ uint8_t *hidden_destination =
-                            hidden_window + output_offset * hidden_row_bytes;
-                        // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
-                        __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoNoCqeConfig>(hidden_destination, hidden_source,
-                            udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
-                            EVENT_ID0, defer_action);
-                    }
-
-                    // 当前 batch 最后一条填完 WQE 后立即提交整批。
-                    const uint64_t selected = batch_end - 1;
+                // 当前 batch 除最后一条外全部 defer。
+                for (uint64_t selected = batch_start; selected + 1 < batch_end; ++selected) {
                     const int64_t route_index = selected_route_indices.GetValue(selected);
                     const int64_t token_index = route_index / num_topk;
                     const int64_t output_offset =
@@ -838,10 +802,24 @@ __aicore__ inline void DispatchScatterToken(
                         hidden_window + output_offset * hidden_row_bytes;
                     // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
                     __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
-                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoNoCqeConfig>(hidden_destination, hidden_source,
                         udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
-                        EVENT_ID0, submit_action);
+                        EVENT_ID0, defer_action);
                 }
+
+                // 当前 batch 最后一条填完 WQE 后立即提交整批。
+                const uint64_t selected = batch_end - 1;
+                const int64_t route_index = selected_route_indices.GetValue(selected);
+                const int64_t token_index = route_index / num_topk;
+                const int64_t output_offset =
+                    dst_local.GetValue(route_index - chunk_start) - first_slot;
+                __gm__ uint8_t *hidden_destination =
+                    hidden_window + output_offset * hidden_row_bytes;
+                // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
+                __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
+                    udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
+                    EVENT_ID0, submit_action);
             }
         }
 
@@ -853,28 +831,38 @@ __aicore__ inline void DispatchScatterToken(
     }
 }
 
-// Non-token AIVs publish the small group32 scales while the token workers
-// send activation rows over UDMA. Both finish before duplicate expansion.
-__aicore__ inline void ScatterMxfp8Scales(GM_ADDR scales, GM_ADDR scale_plane, GM_ADDR dst,
-    int64_t routes, int64_t capacity, int64_t topk, uint32_t scale_bytes, int64_t world_size,
-    int64_t worker, int64_t workers, AscendC::LocalTensor<int32_t> indices, AscendC::LocalTensor<uint8_t> staging)
+// Auxiliary AIVs split primary rows by source route. Local activations use
+// ordinary GM copies while the dedicated peer workers submit remote WQEs.
+template <bool WithScales>
+__aicore__ inline void ScatterLocalRowsAndScales(GM_ADDR hidden, GM_ADDR receive, GM_ADDR dst,
+    GM_ADDR scales, GM_ADDR scale_plane, int64_t routes, int64_t capacity, int64_t topk,
+    uint32_t row_bytes, uint32_t scale_bytes, int32_t rank, int32_t world,
+    int64_t worker, int64_t workers, AscendC::LocalTensor<int32_t> indices,
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> &copy_buffer)
 {
     int64_t begin, end;
     DispatchSplitRange(routes, workers, worker, begin, end);
     constexpr int64_t tile_size = kMteUbBytes / sizeof(int32_t);
-    auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.GetPhyAddr());
+    auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(copy_buffer.Get<uint8_t>().GetPhyAddr());
     for (int64_t tile = begin; tile < end; tile += tile_size) {
         const uint32_t count = static_cast<uint32_t>(end - tile < tile_size ? end - tile : tile_size);
         CopyGmInt32ToUb(indices, reinterpret_cast<__gm__ int32_t*>(dst) + tile, count);
         for (uint32_t i = 0; i < count; ++i) {
             const int32_t encoded = indices.GetValue(i);
-            if (encoded < 0 || encoded / capacity >= world_size) continue;
+            if (encoded < 0) continue;
             const int32_t peer = encoded / capacity;
-            const int64_t row = encoded % capacity;
-            aclshmemx_mte_put_nbi(scale_plane + row * scale_bytes, scales + ((tile + i) / topk) * scale_bytes,
-                scratch, kLocalCopyTileBytes, scale_bytes, peer, EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            const int64_t row = encoded - peer * capacity;
+            const int64_t token = (tile + i) / topk;
+            if (peer == rank) {
+                CopyLocalBytes(receive + row * row_bytes, hidden + token * row_bytes, row_bytes, copy_buffer);
+            }
+            if constexpr (WithScales) {
+                if (peer >= world) continue;
+                aclshmemx_mte_put_nbi(scale_plane + row * scale_bytes, scales + token * scale_bytes,
+                    scratch, kLocalCopyTileBytes, scale_bytes, peer, EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
         }
     }
 }
@@ -1199,9 +1187,9 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         }
         const int64_t token_aiv_count = DispatchMoonep::GetDispatchGroupWidth(world_size);
         const bool token_worker = aiv_index < token_aiv_count;
-        const bool weight_worker = !token_worker;
-        const int64_t weight_aiv_index = aiv_index - token_aiv_count;
-        const int64_t weight_aiv_count = aiv_count - token_aiv_count;
+        const bool auxiliary_worker = !token_worker;
+        const int64_t auxiliary_index = aiv_index - token_aiv_count;
+        const int64_t auxiliary_count = aiv_count - token_aiv_count;
 
         AscendC::TPipe pipe;
         AscendC::TBuf<AscendC::TPosition::VECOUT> udma_wqe_buffer;
@@ -1231,7 +1219,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         // 等待全部 rank 准备好普通 GM 输入和本地 symmetric window。
         aclshmemx_sync_vec_all();
 
-        // Scatter 步骤 1：前 16 个 AIV 聚合下发 Token，后 16 个非 Token AIV 保留给 Weight。
+        // Peer workers own UDMA queues and publish per-peer completion credits.
         if (token_worker) {
             DispatchMoonep::DispatchScatterToken(
                 hidden_gm, dst_gm, hidden_buf_gm, sync_buffer_gm,
@@ -1240,27 +1228,28 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
                 udma_wqe, local_copy_buffer, slot_select_buffer);
         }
 
-        // 串行模式先汇合 Token；默认并行模式让后 16 个 AIV 直接进入 Weight。
+        // The normal path overlaps auxiliary work with remote sends.
         if constexpr (!DispatchMoonep::kEnableParallelTokenWeight) {
             aclshmemx_sync_vec_all();
         }
 
-        if constexpr (FusedMxfp8) {
-            if (weight_worker) {
-                DispatchMoonep::ScatterMxfp8Scales(mxfp8_input_scales, ScalePlane(hidden_buf_gm, nvs_slots, logical_hidden),
-                    dst_gm, route_count, nvs_slots, num_topk, logical_hidden / kGroup, world_size,
-                    weight_aiv_index, weight_aiv_count, mte_buffer.Get<int32_t>(), local_copy_buffer.Get<uint8_t>());
-            }
+        if (auxiliary_worker) {
+            const uint32_t row_bytes = FusedMxfp8 ? logical_hidden : hidden_dim * sizeof(DispatchMoonep::DataType);
+            GM_ADDR scale_plane = FusedMxfp8 ? ScalePlane(hidden_buf_gm, nvs_slots, logical_hidden) : nullptr;
+            DispatchMoonep::ScatterLocalRowsAndScales<FusedMxfp8>(
+                hidden_gm, hidden_buf_gm, dst_gm, mxfp8_input_scales, scale_plane, route_count, nvs_slots,
+                num_topk, row_bytes, logical_hidden / kGroup, aclshmem_my_pe(), world_size, auxiliary_index,
+                auxiliary_count, mte_buffer.Get<int32_t>(), local_copy_buffer);
         }
 
-        // Scatter 步骤 2：只由非 Token AIV 执行 SIMT Weight，128P 下固定为后 16 个 AIV。
-        if (weight_worker && with_weights != 0) {
+        // The same auxiliary AIVs scatter any requested route weights.
+        if (auxiliary_worker && with_weights != 0) {
             DispatchMoonep::DispatchScatterWeightsSimt(
                 weights_gm, dst_gm, weights_buf_gm,
-                route_count, nvs_slots, weight_aiv_index, weight_aiv_count);
+                route_count, nvs_slots, auxiliary_index, auxiliary_count);
         }
 
-        // 并行模式在这里汇合 Token/Weight；串行模式汇合 Weight 和空闲的 Token AIV。
+        // Duplicate expansion requires every local and remote primary to be visible.
         aclshmemx_sync_vec_all();
 
         // Scatter 步骤 3：所有远端输出可见后，在本 rank 的 Hidden window 内展开 duplicate。
