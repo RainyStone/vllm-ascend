@@ -11,6 +11,9 @@ extern "C" __global__ __aicore__ void moonep_combine_weighted(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     (void)workspace;
+    (void)dup_groups;
+    (void)dup_loffs;
+    (void)dup_counts;
 #if ORIG_DTYPE_HIDDEN_BUF == DT_BF16
     (void)sync_buffer;
     (void)local_workspace;
@@ -19,16 +22,12 @@ extern "C" __global__ __aicore__ void moonep_combine_weighted(
     REGISTER_TILING_DEFAULT(MoonepCombineWeightedTiling);
     GET_TILING_DATA_WITH_STRUCT(MoonepCombineWeightedTiling, params, tiling);
     moonep_combine_weighted_kernel(
-        hidden_buf, source_topk_weights_sk, dst, dup_groups,
-        dup_loffs, dup_counts, output_sh, params.config);
+        hidden_buf, source_topk_weights_sk, dst, output_sh, params.config);
 #else
     REGISTER_TILING_DEFAULT(MoonepCombineUdmaWeightedTiling);
     GET_TILING_DATA_WITH_STRUCT(MoonepCombineUdmaWeightedTiling, params, tiling);
-    // Weighted UDMA uses source-rank coefficients. The old gather-weights
-    // arguments are unused in this specialization.
     moonep_udma_combine_weighted_kernel(
-        hidden_buf, hidden_buf, dst, dup_groups, dup_loffs, dup_counts,
-        output_sh, output_sh, sync_buffer, local_workspace, bandwidth_scratch,
-        params.config, params.invocation_magic, source_topk_weights_sk, normalized_dst);
+        hidden_buf, source_topk_weights_sk, dst, output_sh, sync_buffer, local_workspace,
+        bandwidth_scratch, normalized_dst, params.config, params.invocation_magic);
 #endif
 }

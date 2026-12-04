@@ -4,19 +4,10 @@
 // The kernel normalizes alias destinations, stages remote rows in local memory,
 // and applies source-rank FP32 route weights before writing BF16 token outputs.
 
-#ifndef ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE
-#define ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE 0
-#endif
-
-// Production default: order scalar route-coefficient reads before vector use.
-// Modes 0/2 are retained only for numerical negative-control builds.
-#ifndef ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE
-#define ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE 1
-#endif
-
 #include "kernel_operator.h"
 #include "ascend_moonep/kernels/types.h"
 #include "shmem.h"
+#include "moonep_combine_reduce.h"
 
 using namespace AscendC;
 
@@ -30,25 +21,7 @@ static constexpr uint32_t kCombineUdmaQpNum =
     ascend_moonep::kMoonEPUdmaCombineQpCount;
 static_assert(kCombineUdmaQpNum == 2,
               "MoonEP weighted UDMA GET assignment requires exactly two QPs");
-static constexpr uint32_t kCombineUbHiddenRowBytes = 128 * 1024;
-static constexpr uint32_t kCombineAccBytesPerElement =
-    sizeof(bf16_t) + 2 * sizeof(float);
-static constexpr uint32_t kCombineAccTileAlignElements =
-    32 / sizeof(bf16_t);
-static constexpr uint32_t kCombineMaxAccTileElements =
-    (kCombineUbHiddenRowBytes /
-     kCombineAccBytesPerElement /
-     kCombineAccTileAlignElements) *
-    kCombineAccTileAlignElements;
-static constexpr uint32_t kCombineAccTileBf16Bytes =
-    kCombineMaxAccTileElements * sizeof(bf16_t);
-static constexpr uint32_t kCombineAccTileFp32Bytes =
-    kCombineMaxAccTileElements * sizeof(float);
-static constexpr uint32_t kCombineAccTileBytes =
-    kCombineAccTileBf16Bytes + 2 * kCombineAccTileFp32Bytes;
 static constexpr uint32_t kCombineMaxDataCopyPadBytes = 65504;
-static constexpr uint32_t kCombineWeightStageBytes = 32;
-static constexpr uint32_t kCombineWeightStagingBytes = 2 * kCombineWeightStageBytes;
 // Group credit caps the readers admitted by each source, so restore dispatch's
 // 128-WQE doorbell batch without recreating the unbounded cross-node fan-in.
 static constexpr uint32_t kCombineUdmaWqeBatchSize = 128;
@@ -63,9 +36,7 @@ static constexpr uint32_t kCombineGroupSignalSlots = 2;
 static constexpr uint32_t kCombineGrantSignalSlot = 0;
 static constexpr uint32_t kCombineDoneSignalSlot = 1;
 static constexpr uint64_t kCombineGroupMagicPrefix = 0x434F4D4200000000ULL;
-// Match the published Dispatch/PUT vector selection granularity. The selection
-// buffers are phase-local and may exceed the hidden-row accumulator, so place
-// the persistent weight/WQE staging after the larger scratch requirement.
+// Match Dispatch vector selection granularity. Queue staging follows the selection buffers.
 static constexpr uint32_t kCombineSlotChunkCount = 8192;
 static constexpr uint32_t kCombineVectorSlotSelectCountAlign = 64;
 static constexpr uint32_t kCombineSlotTensorBytes =
@@ -74,35 +45,8 @@ static constexpr uint32_t kCombineSlotMaskBytes =
     ((kCombineSlotChunkCount / 8U + 31U) / 32U) * 32U;
 static constexpr uint32_t kCombineSlotSelectBytes =
     4U * kCombineSlotTensorBytes + kCombineSlotMaskBytes;
-static constexpr uint32_t kCombineWeightOutputStageBytes =
-    kCombineSlotChunkCount * sizeof(float);
-// Prologue / reduce full-row DB (UBMem style): 2 load + 2 store + fp32 acc/tmp.
-static constexpr uint32_t kCombinePrologueGroupFields = 3;
-static constexpr uint32_t kCombinePrologueEntryWindow = 1024;
-static constexpr uint32_t kCombinePrologueMaxSrcs = 16;
-static constexpr uint32_t kCombinePrologueDbBytesPerElement =
-    4U * sizeof(bf16_t) + 2U * sizeof(float);
-static constexpr uint32_t kCombinePrologueDbMaxBytes =
-    kCombineUbHiddenRowBytes;
-static constexpr uint32_t kCombineProloguePlanBytes =
-    kCombinePrologueEntryWindow * kCombinePrologueGroupFields *
-    sizeof(int32_t);
-static constexpr uint32_t kCombineProloguePlanOffset =
-    kCombinePrologueDbMaxBytes;
-static constexpr uint32_t kCombinePrologueScratchBytes =
-    kCombineProloguePlanOffset + kCombineProloguePlanBytes;
-static constexpr uint32_t kCombinePhaseScratchBytes =
-    kCombineSlotSelectBytes > kCombineUbHiddenRowBytes
-        ? (kCombineSlotSelectBytes > kCombinePrologueScratchBytes
-               ? kCombineSlotSelectBytes
-               : kCombinePrologueScratchBytes)
-        : (kCombineUbHiddenRowBytes > kCombinePrologueScratchBytes
-               ? kCombineUbHiddenRowBytes
-               : kCombinePrologueScratchBytes);
-static constexpr uint32_t kCombineWeightStagingOffset =
-    kCombinePhaseScratchBytes;
-static constexpr uint32_t kCombineUdmaStagingOffset =
-    kCombineWeightStagingOffset + kCombineWeightStagingBytes;
+// The reducer reuses the slot-selection and queue staging space after quiet.
+static constexpr uint32_t kCombineUdmaStagingOffset = kCombineSlotSelectBytes;
 static constexpr uint32_t kCombineUbBytes = kCombineUdmaStagingOffset + kCombineUdmaStagingBytes;
 // Keep each AIV's bandwidth and phase counters on a separate 64-byte line.
 static constexpr uint32_t kCombineBandwidthStatsStride =
@@ -111,10 +55,6 @@ static constexpr float kCombineCyclesPerMicrosecond = 1000.0F;
 static constexpr uint32_t kCombineStatHiddenBytes = 0U;
 static constexpr uint32_t kCombineStatGatherCycles = 1U;
 static constexpr uint32_t kCombineStatHiddenSubmitCycles = 2U;
-static constexpr uint32_t kCombineStatWeightGetCycles = 3U;
-static constexpr uint32_t kCombineStatWeightSyncCycles = 4U;
-static constexpr uint32_t kCombineStatWeightAssembleCycles = 5U;
-static constexpr uint32_t kCombineStatHiddenQuietCycles = 6U;
 static constexpr uint32_t kCombineStatFinalSyncCycles = 7U;
 static_assert(kCombineBandwidthStatsStride > kCombineStatFinalSyncCycles,
               "MoonEP combine profile counters must fit one cache line");
@@ -123,32 +63,11 @@ struct CombineGatherResult {
     uint64_t hidden_bytes;
 #if MOONEP_UDMA_PROFILE_STATISTIC
     uint64_t hidden_submit_cycles;
-    uint64_t weight_get_cycles;
-    uint64_t weight_sync_cycles;
-    uint64_t weight_assemble_cycles;
-    uint64_t hidden_quiet_cycles;
     uint64_t final_sync_cycles;
 #endif
 };
-static_assert(kCombineMaxAccTileElements > 0,
-              "MoonEP accumulation tile must contain at least one aligned block");
-static_assert(kCombineAccTileBytes <= kCombineUbHiddenRowBytes,
-              "MoonEP accumulation tile must fit the hidden UB region");
-static_assert(kCombineSlotSelectBytes <= kCombinePhaseScratchBytes,
-              "MoonEP vector slot-select buffers must fit the phase scratch region");
-static_assert(2U * kCombineWeightOutputStageBytes + kCombineSlotTensorBytes <=
-                  kCombinePhaseScratchBytes,
-              "MoonEP direct weight gather buffers must fit phase scratch");
 static_assert(kCombineUdmaStagingBytes >= ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE,
               "MoonEP aggregate WQE staging must satisfy SHMEM's minimum size");
-static_assert(
-    kCombinePrologueDbMaxBytes <= kCombineUbHiddenRowBytes,
-    "Prologue/reduce full-row double-buffer must fit the hidden UB region");
-static_assert(
-    kCombineProloguePlanOffset + kCombineProloguePlanBytes <=
-        kCombinePhaseScratchBytes,
-    "Prologue plan AoS must sit in phase scratch above the reduce DB");
-
 __forceinline__ __aicore__ void CombineSplitRange(
     uint32_t total,
     uint32_t parts,
@@ -388,34 +307,6 @@ __forceinline__ __aicore__ void CombineCopyGmToUbForScalar(
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 }
 
-// Like CombineCopyGmToUbForScalar, but MTE2_S waits on `event_id` so a
-// preceding large MTE2 (e.g. hidden row on ID0) can keep MTE2_V ownership.
-__forceinline__ __aicore__ void CombineCopyGmToUbForScalarOnEvent(
-    LocalTensor<int32_t> ub,
-    const __gm__ int32_t* gm,
-    uint32_t elements,
-    TEventID event_id) {
-    uint32_t copied = 0;
-    while (copied < elements) {
-        uint32_t chunk_elements = elements - copied;
-        uint32_t max_chunk_elements =
-            kCombineMaxDataCopyPadBytes / sizeof(int32_t);
-        if (chunk_elements > max_chunk_elements) {
-            chunk_elements = max_chunk_elements;
-        }
-        uint32_t chunk_bytes = chunk_elements * sizeof(int32_t);
-        GlobalTensor<int32_t> srcGM;
-        srcGM.SetGlobalBuffer(
-            const_cast<__gm__ int32_t*>(gm) + copied,
-            chunk_elements);
-        DataCopyParams cp {1, static_cast<uint16_t>(chunk_bytes), 0, 0};
-        DataCopyPad(ub[copied], srcGM, cp, DataCopyPadParams{});
-        copied += chunk_elements;
-    }
-    SetFlag<HardEvent::MTE2_S>(event_id);
-    WaitFlag<HardEvent::MTE2_S>(event_id);
-}
-
 template <typename T>
 __forceinline__ __aicore__ void CombineIssueUbToGm(
     __gm__ T* gm,
@@ -446,295 +337,6 @@ __forceinline__ __aicore__ void CombineIssueUbToGm(
         copied += chunk_elements;
     }
 }
-
-__forceinline__ __aicore__ void CombineStoreAccAsBf16(
-    __gm__ bf16_t* dst,
-    LocalTensor<float> acc,
-    LocalTensor<bf16_t> out_row,
-    uint32_t elements) {
-    Cast(out_row, acc, RoundMode::CAST_RINT, static_cast<int32_t>(elements));
-    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    CombineIssueUbToGm(dst, out_row, elements);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-}
-
-// ============================================================
-// Phase 1: Prologue — reduce duplicates into primary (inverse of epilogue)
-// ============================================================
-// UBMem-style full-row load ping-pong (ID0/ID1) + dual store credits (ID2/ID3).
-// GET plans stay 3-field (primary, dup_start, dup_n). Contiguous AIV SplitRange
-// replaces the old strided gid walk so windowed group meta loads stay coherent.
-// Drain store credits before the cross-rank barrier / gather.
-
-template <typename HiddenT>
-__forceinline__ __aicore__ void PlanPrologueIssueHiddenLoad(
-    LocalTensor<HiddenT> row,
-    __gm__ HiddenT* local_hidden,
-    uint32_t loff,
-    uint32_t H,
-    TEventID event_id) {
-    CombineCopyGmToUb(
-        row, local_hidden + static_cast<uint64_t>(loff) * H, H);
-    SetFlag<HardEvent::MTE2_V>(event_id);
-}
-
-template <typename HiddenT>
-__aicore__ void PlanPrologueReduceGroup(
-    LocalTensor<uint8_t> ub_base,
-    LocalTensor<int32_t> metaLocal,
-    __gm__ HiddenT* local_hidden,
-    const __gm__ int32_t* dup_loffs,
-    int32_t primary_loff,
-    int32_t dup_start,
-    int32_t dup_n,
-    uint32_t H,
-    uint32_t NvS,
-    uint32_t kMetaStageElements,
-    uint32_t& store_stage) {
-    if (H == 0U ||
-        H * kCombinePrologueDbBytesPerElement > kCombineUbHiddenRowBytes) {
-        return;
-    }
-
-    const uint32_t row_bytes = H * sizeof(HiddenT);
-    LocalTensor<HiddenT> row0 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 0, H);
-    LocalTensor<HiddenT> row1 =
-        CombineMakeUbTensor<HiddenT>(ub_base, row_bytes, H);
-    LocalTensor<HiddenT> store0 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 2U * row_bytes, H);
-    LocalTensor<HiddenT> store1 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 3U * row_bytes, H);
-    LocalTensor<float> acc =
-        CombineMakeUbTensor<float>(ub_base, 4U * row_bytes, H);
-    LocalTensor<float> tmp = CombineMakeUbTensor<float>(
-        ub_base, 4U * row_bytes + H * sizeof(float), H);
-
-    uint32_t src_loff[kCombinePrologueMaxSrcs];
-    uint32_t n_src = 0;
-    src_loff[n_src++] = static_cast<uint32_t>(primary_loff);
-
-    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-    PlanPrologueIssueHiddenLoad<HiddenT>(
-        row0, local_hidden, src_loff[0], H, EVENT_ID0);
-
-    // Small dup_loffs MTE2 tucked behind the first large hidden load (ID1).
-    for (int32_t j = 0; j < dup_n && n_src < kCombinePrologueMaxSrcs;) {
-        uint32_t loff_count = static_cast<uint32_t>(dup_n - j);
-        if (loff_count > kMetaStageElements) {
-            loff_count = kMetaStageElements;
-        }
-        if (n_src + loff_count > kCombinePrologueMaxSrcs) {
-            loff_count = kCombinePrologueMaxSrcs - n_src;
-        }
-        CombineCopyGmToUbForScalarOnEvent(
-            metaLocal, dup_loffs + dup_start + j, loff_count, EVENT_ID1);
-        for (uint32_t loff_i = 0; loff_i < loff_count; ++loff_i) {
-            int32_t dst_i = metaLocal.GetValue(loff_i);
-            if (dst_i < 0) {
-                continue;
-            }
-            uint32_t dst_loff = static_cast<uint32_t>(dst_i);
-            if (dst_loff >= NvS) {
-                continue;
-            }
-            src_loff[n_src++] = dst_loff;
-            if (n_src >= kCombinePrologueMaxSrcs) {
-                break;
-            }
-        }
-        j += static_cast<int32_t>(loff_count);
-    }
-
-    SetFlag<HardEvent::S_MTE2>(EVENT_ID1);
-    WaitFlag<HardEvent::S_MTE2>(EVENT_ID1);
-
-    bool ping_pending = false;
-    bool pong_pending = false;
-    int32_t cur = 0;
-    for (uint32_t i = 0; i < n_src; ++i) {
-        TEventID cur_ev = cur == 0 ? EVENT_ID0 : EVENT_ID1;
-        LocalTensor<HiddenT> cur_row = cur == 0 ? row0 : row1;
-        WaitFlag<HardEvent::MTE2_V>(cur_ev);
-
-        uint32_t next_i = i + 1U;
-        if (next_i < n_src) {
-            int32_t next_buf = 1 - cur;
-            TEventID next_ev = next_buf == 0 ? EVENT_ID0 : EVENT_ID1;
-            LocalTensor<HiddenT> next_row = next_buf == 0 ? row0 : row1;
-            if (next_buf == 0 && ping_pending) {
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                ping_pending = false;
-            } else if (next_buf == 1 && pong_pending) {
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                pong_pending = false;
-            }
-            PlanPrologueIssueHiddenLoad<HiddenT>(
-                next_row, local_hidden, src_loff[next_i], H, next_ev);
-        }
-
-        if (i == 0U) {
-            Cast(acc, cur_row, RoundMode::CAST_NONE, static_cast<int32_t>(H));
-        } else {
-            Cast(tmp, cur_row, RoundMode::CAST_NONE, static_cast<int32_t>(H));
-            PipeBarrier<PIPE_V>();
-            Add(acc, acc, tmp, static_cast<int32_t>(H));
-        }
-        SetFlag<HardEvent::V_MTE2>(cur_ev);
-        if (cur == 0) {
-            ping_pending = true;
-        } else {
-            pong_pending = true;
-        }
-        cur = 1 - cur;
-    }
-
-    if (ping_pending) {
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    }
-    if (pong_pending) {
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-    }
-
-    TEventID store_ev = store_stage == 0U ? EVENT_ID2 : EVENT_ID3;
-    LocalTensor<HiddenT> store_row = store_stage == 0U ? store0 : store1;
-    WaitFlag<HardEvent::MTE3_MTE2>(store_ev);
-    Cast(store_row, acc, RoundMode::CAST_RINT, static_cast<int32_t>(H));
-    SetFlag<HardEvent::V_MTE3>(store_ev);
-    WaitFlag<HardEvent::V_MTE3>(store_ev);
-    CombineIssueUbToGm(
-        local_hidden + static_cast<uint64_t>(primary_loff) * H,
-        store_row,
-        H);
-    SetFlag<HardEvent::MTE3_MTE2>(store_ev);
-    store_stage ^= 1U;
-}
-
-template <typename HiddenT>
-__aicore__ void PlanProloguePhase(
-    LocalTensor<uint8_t> ub_base,
-    __gm__ HiddenT* local_hidden,
-    const __gm__ int32_t* dup_groups,
-    const __gm__ int32_t* dup_loffs,
-    const __gm__ int32_t* dup_counts,
-    uint32_t H,
-    uint32_t NvS,
-    uint32_t core_idx,
-    uint32_t core_num) {
-
-    constexpr uint32_t kMetaStageElements =
-        kCombineWeightStagingBytes / sizeof(int32_t);
-    LocalTensor<int32_t> metaLocal = CombineMakeUbTensor<int32_t>(
-        ub_base, kCombinePhaseScratchBytes, kMetaStageElements);
-    CombineCopyGmToUbForScalar(metaLocal, dup_counts, 2);
-
-    int32_t n_groups_i = metaLocal.GetValue(0);
-    int32_t n_dup_loffs_i = metaLocal.GetValue(1);
-    if (n_groups_i <= 0) {
-        PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
-        CombineLocalAivBarrier();
-        return;
-    }
-    uint32_t n_groups = static_cast<uint32_t>(n_groups_i);
-    uint32_t n_dup_loffs = static_cast<uint32_t>(n_dup_loffs_i);
-    if (n_groups > NvS) {
-        n_groups = NvS;
-    }
-    if (n_dup_loffs > NvS) {
-        n_dup_loffs = NvS;
-    }
-
-    uint32_t group_beg = 0;
-    uint32_t group_end = 0;
-    CombineSplitRange(n_groups, core_num, core_idx, group_beg, group_end);
-    if (group_beg >= group_end) {
-        PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
-        CombineLocalAivBarrier();
-        return;
-    }
-
-    LocalTensor<int32_t> planChunkLocal = CombineMakeUbTensor<int32_t>(
-        ub_base, kCombineProloguePlanOffset,
-        kCombinePrologueEntryWindow * kCombinePrologueGroupFields);
-
-    uint32_t store_stage = 0;
-    bool store_db_live = false;
-
-    for (uint32_t window_start = group_beg;
-         window_start < group_end;
-         window_start += kCombinePrologueEntryWindow) {
-        uint32_t window_count = group_end - window_start;
-        if (window_count > kCombinePrologueEntryWindow) {
-            window_count = kCombinePrologueEntryWindow;
-        }
-        const uint32_t flat_count =
-            window_count * kCombinePrologueGroupFields;
-        CombineCopyGmToUb(
-            planChunkLocal,
-            dup_groups +
-                static_cast<uint64_t>(window_start) * kCombinePrologueGroupFields,
-            flat_count);
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
-
-        for (uint32_t li = 0; li < window_count; ++li) {
-            const uint32_t gid = window_start + li;
-            const uint32_t base = li * kCombinePrologueGroupFields;
-            int32_t primary_loff = planChunkLocal.GetValue(base);
-            int32_t dup_start = planChunkLocal.GetValue(base + 1);
-            int32_t dup_n = planChunkLocal.GetValue(base + 2);
-            bool group_ok =
-                primary_loff >= 0 &&
-                primary_loff < static_cast<int32_t>(NvS) &&
-                dup_start >= 0 &&
-                dup_n > 0;
-            if (group_ok) {
-                if (dup_start > static_cast<int32_t>(n_dup_loffs)) {
-                    group_ok = false;
-                } else {
-                    int32_t available_dups =
-                        static_cast<int32_t>(n_dup_loffs) - dup_start;
-                    if (dup_n > available_dups) {
-                        dup_n = available_dups;
-                    }
-                    if (dup_n <= 0) {
-                        group_ok = false;
-                    }
-                }
-            }
-
-            if (group_ok) {
-                if (!store_db_live) {
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-                    store_db_live = true;
-                }
-                PlanPrologueReduceGroup<HiddenT>(
-                    ub_base, metaLocal, local_hidden, dup_loffs,
-                    primary_loff, dup_start, dup_n, H, NvS, kMetaStageElements,
-                    store_stage);
-            }
-        }
-    }
-
-    if (store_db_live) {
-        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-    }
-
-    PipeBarrier<PIPE_ALL>();
-    DataSyncBarrier<MemDsbT::DDR>();
-    CombineLocalAivBarrier();
-}
-
-// ============================================================
-// Phase 2: basic UDMA Get gather into route-major local GM
-// ============================================================
 
 __forceinline__ __aicore__ uint32_t CombineDecodeRank(
     int32_t dst_val,
@@ -839,107 +441,23 @@ __forceinline__ __aicore__ void CombineUdmaGet(
 }
 #endif
 
-__aicore__ void AssembleWeightsFromStagingPhase(
-    LocalTensor<uint8_t> ub_base,
-    __gm__ float* published_weights,
-    const __gm__ float* gathered_weights,
-    const __gm__ int32_t* dst,
-    __gm__ float* output_sk,
-    uint32_t R,
-    uint32_t NvS,
-    uint32_t route_count,
-    uint32_t rank,
-    uint32_t worker_idx,
-    uint32_t worker_num) {
-    uint32_t route_start = 0;
-    uint32_t route_end = 0;
-    // Walk only the real dst entries; NvS stays the decode stride.
-    CombineSplitRange(
-        route_count, worker_num, worker_idx, route_start, route_end);
-    if (route_start >= route_end) {
-        return;
-    }
-
-    LocalTensor<int32_t> dst_local = CombineMakeUbTensor<int32_t>(
-        ub_base,
-        2U * kCombineWeightOutputStageBytes,
-        kCombineSlotChunkCount);
-
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-    uint32_t output_stage_idx = 0;
-
-    for (uint32_t chunk_start = route_start;
-         chunk_start < route_end;
-         chunk_start += kCombineSlotChunkCount) {
-        uint32_t chunk_count = route_end - chunk_start;
-        if (chunk_count > kCombineSlotChunkCount) {
-            chunk_count = kCombineSlotChunkCount;
-        }
-
-        const TEventID store_ev =
-            output_stage_idx == 0U ? EVENT_ID2 : EVENT_ID3;
-        LocalTensor<float> output_local = CombineMakeUbTensor<float>(
-            ub_base,
-            output_stage_idx * kCombineWeightOutputStageBytes,
-            kCombineSlotChunkCount);
-        WaitFlag<HardEvent::MTE3_MTE2>(store_ev);
-        CombineCopyGmToUbForScalarOnEvent(
-            dst_local, dst + chunk_start, chunk_count, EVENT_ID0);
-
-        for (uint32_t route_i = 0; route_i < chunk_count; ++route_i) {
-            const int32_t dst_val = dst_local.GetValue(route_i);
-            const uint32_t dest_rank = CombineDecodeRank(dst_val, NvS);
-            const uint32_t loff = CombineDecodeLoff(dst_val, NvS);
-            float weight = 0.0f;
-            if (dest_rank >= R || loff >= NvS) {
-                output_local.SetValue(route_i, weight);
-                continue;
-            }
-            weight = dest_rank == rank
-                ? published_weights[loff]
-                : gathered_weights[
-                      static_cast<uint64_t>(dest_rank) * NvS + loff];
-            output_local.SetValue(route_i, weight);
-        }
-
-        SetFlag<HardEvent::S_MTE3>(store_ev);
-        WaitFlag<HardEvent::S_MTE3>(store_ev);
-        CombineIssueUbToGm(
-            output_sk + chunk_start, output_local, chunk_count);
-        SetFlag<HardEvent::MTE3_MTE2>(store_ev);
-        output_stage_idx ^= 1U;
-    }
-
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-}
-
 template <typename HiddenT>
 __aicore__ CombineGatherResult GatherToStagingPhase(
     LocalTensor<uint8_t> ub_base,
     __gm__ HiddenT* published_hidden,
-    __gm__ float* published_weights,
     __gm__ uint8_t* sync_buffer,
     GM_ADDR workspace,
     const __gm__ int32_t* dst,
-    __gm__ float* output_sk,
     uint32_t H,
     uint32_t R,
     uint32_t NvS,
     uint32_t route_count,
-    bool with_weights,
     uint64_t invocation_magic,
     uint32_t rank,
-    uint32_t core_idx,
-    uint32_t core_num) {
+    uint32_t core_idx) {
 
     __gm__ HiddenT* gathered_hidden = reinterpret_cast<__gm__ HiddenT*>(
         workspace);
-    const uint64_t gathered_weights_off_bytes =
-        static_cast<uint64_t>(NvS) * H * sizeof(HiddenT);
-    __gm__ float* gathered_weights = reinterpret_cast<__gm__ float*>(
-        workspace + gathered_weights_off_bytes);
     __ubuf__ uint8_t* wqe_staging = reinterpret_cast<__ubuf__ uint8_t*>(
         CombineUbPtr(CombineMakeUbTensor<uint8_t>(
             ub_base, kCombineUdmaStagingOffset, kCombineUdmaStagingBytes)));
@@ -1254,27 +772,12 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
         }
         }
 
-        // Weight GET overlaps the already submitted hidden GETs for this peer.
-        // done is not returned until both UDMA QPs and MTE are complete.
-        if (dest_rank != rank && with_weights && NvS != 0U) {
-            aclshmemx_mte_get_nbi<float>(
-                gathered_weights + static_cast<uint64_t>(dest_rank) * NvS,
-                published_weights,
-                reinterpret_cast<__ubuf__ float*>(wqe_staging),
-                kCombineUdmaStagingBytes,
-                NvS,
-                static_cast<int32_t>(dest_rank),
-                EVENT_ID0);
-        }
         if (dest_rank != rank) {
             for (uint32_t qp_idx = 0;
                  qp_idx < kCombineUdmaQpNum;
                  ++qp_idx) {
                 aclshmemx_udma_qp_quiet(
                     static_cast<int32_t>(dest_rank), qp_idx);
-            }
-            if (with_weights && NvS != 0U) {
-                aclshmemx_mte_quiet();
             }
         }
 
@@ -1295,382 +798,19 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
             group_token);
     }
 
-    // Group completion above already includes hidden QP quiet and the optional
-    // weight MTE quiet. Keep the legacy profile fields ABI-stable: the complete
-    // grouped transfer is reported in hidden_submit.
+    // The grant/done protocol has quieted every remote queue. All AIVs must
+    // finish submitting before other AIVs reuse the staging area for reduction.
 #if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t hidden_submit_end_cycle = AscendC::GetSystemCycle();
-#endif
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t weight_get_end_cycle = AscendC::GetSystemCycle();
+    const uint64_t submitted = AscendC::GetSystemCycle();
 #endif
     CombineLocalAivBarrier();
 #if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t weight_sync_end_cycle = AscendC::GetSystemCycle();
-#endif
-    if (with_weights) {
-        AssembleWeightsFromStagingPhase(
-            ub_base,
-            published_weights,
-            gathered_weights,
-            dst,
-            output_sk,
-            R,
-            NvS,
-            route_count,
-            rank,
-            core_idx,
-            core_num);
-    }
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t weight_assemble_end_cycle = AscendC::GetSystemCycle();
-#endif
-
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t hidden_quiet_end_cycle = AscendC::GetSystemCycle();
-#endif
-    CombineLocalAivBarrier();
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t final_sync_end_cycle = AscendC::GetSystemCycle();
-    result.hidden_submit_cycles =
-        hidden_submit_end_cycle - hidden_submit_start_cycle;
-    result.weight_get_cycles =
-        weight_get_end_cycle - hidden_submit_end_cycle;
-    result.weight_sync_cycles =
-        weight_sync_end_cycle - weight_get_end_cycle;
-    result.weight_assemble_cycles =
-        weight_assemble_end_cycle - weight_sync_end_cycle;
-    result.hidden_quiet_cycles =
-        hidden_quiet_end_cycle - weight_assemble_end_cycle;
-    result.final_sync_cycles =
-        final_sync_end_cycle - hidden_quiet_end_cycle;
+    result.hidden_submit_cycles = submitted - hidden_submit_start_cycle;
+    result.final_sync_cycles = AscendC::GetSystemCycle() - submitted;
 #endif
     result.hidden_bytes =
         hidden_rows * static_cast<uint64_t>(H) * sizeof(HiddenT);
     return result;
-}
-
-// ============================================================
-// Phase 3: K-sum staged rows into token-major output
-// ============================================================
-// Token-parallel AIV split. Weights are already in output_sk from Phase 2.
-// Hidden: full-row load ping-pong (ID0/ID1) and dual store credits (ID2/ID3).
-// Ported from get_opt: dst window MTE2'd into UB; load credits live across
-// tokens; next-token decode+preload overlaps store Cast; Cast → V_MTE2 → Add
-// with no Cast↔Add PipeBarrier so MTE2 overlaps accumulate.
-
-template <typename HiddenT>
-__forceinline__ __aicore__ void Phase3IssueHiddenLoad(
-    LocalTensor<HiddenT> row,
-    __gm__ HiddenT* published_hidden,
-    const __gm__ HiddenT* gathered_hidden,
-    uint32_t dest_rank,
-    uint32_t loff,
-    uint32_t route_idx,
-    uint32_t H,
-    uint32_t rank,
-    TEventID event_id) {
-    const __gm__ HiddenT* source_row =
-        dest_rank == rank
-            ? published_hidden + static_cast<uint64_t>(loff) * H
-            : gathered_hidden + static_cast<uint64_t>(route_idx) * H;
-    CombineCopyGmToUb(row, source_row, H);
-    SetFlag<HardEvent::MTE2_V>(event_id);
-}
-
-__forceinline__ __aicore__ uint32_t Phase3DecodeTokenSrcs(
-    LocalTensor<int32_t> ub_dst,
-    uint32_t local_base,
-    uint32_t token_id,
-    uint32_t K,
-    uint32_t R,
-    uint32_t NvS,
-    uint32_t* src_rank,
-    uint32_t* src_loff,
-    uint32_t* src_route) {
-    uint32_t n_src = 0;
-    const uint32_t route_base = token_id * K;
-    for (uint32_t topk_id = 0; topk_id < K; ++topk_id) {
-        int32_t dst_val = ub_dst.GetValue(local_base + topk_id);
-        if (dst_val < 0) {
-            continue;
-        }
-        uint32_t dest_rank = CombineDecodeRank(dst_val, NvS);
-        if (dest_rank >= R) {
-            continue;
-        }
-        uint32_t loff = CombineDecodeLoff(dst_val, NvS);
-        if (loff >= NvS) {
-            continue;
-        }
-        src_rank[n_src] = dest_rank;
-        src_loff[n_src] = loff;
-        src_route[n_src] = route_base + topk_id;
-        ++n_src;
-    }
-    return n_src;
-}
-
-template <typename HiddenT, bool ApplySourceWeights = false>
-__aicore__ void GatherAccumulatePhase(
-    LocalTensor<uint8_t> ub_base,
-    __gm__ HiddenT* published_hidden,
-    GM_ADDR workspace,
-    const __gm__ int32_t* dst,
-    __gm__ HiddenT* output_sh,
-    uint32_t S,
-    uint32_t H,
-    uint32_t K,
-    uint32_t R,
-    uint32_t NvS,
-    uint32_t rank,
-    uint32_t core_idx,
-    uint32_t core_num,
-    const __gm__ float* source_topk_weights = nullptr) {
-
-    uint32_t tok_start = 0;
-    uint32_t tok_end = 0;
-    CombineSplitRange(S, core_num, core_idx, tok_start, tok_end);
-    if (tok_start >= tok_end) {
-        return;
-    }
-    if (H == 0U || K == 0U ||
-        H * kCombinePrologueDbBytesPerElement > kCombineUbHiddenRowBytes ||
-        K > kCombinePrologueMaxSrcs) {
-        return;
-    }
-
-    const uint32_t row_bytes = H * sizeof(HiddenT);
-    LocalTensor<HiddenT> row0 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 0, H);
-    LocalTensor<HiddenT> row1 =
-        CombineMakeUbTensor<HiddenT>(ub_base, row_bytes, H);
-    LocalTensor<HiddenT> store0 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 2U * row_bytes, H);
-    LocalTensor<HiddenT> store1 =
-        CombineMakeUbTensor<HiddenT>(ub_base, 3U * row_bytes, H);
-    LocalTensor<float> acc =
-        CombineMakeUbTensor<float>(ub_base, 4U * row_bytes, H);
-    LocalTensor<float> tmp = CombineMakeUbTensor<float>(
-        ub_base, 4U * row_bytes + H * sizeof(float), H);
-
-    constexpr uint32_t kDstUbCap =
-        kCombineProloguePlanBytes / sizeof(int32_t);
-    const uint32_t max_tok_window = kDstUbCap / K;
-    if (max_tok_window == 0U) {
-        return;
-    }
-    LocalTensor<int32_t> ubDst = CombineMakeUbTensor<int32_t>(
-        ub_base, kCombineProloguePlanOffset, kDstUbCap);
-
-    const uint32_t source_weight_stride = ((K + 7U) / 8U) * 8U;
-    // Phase2 has completed; its two 32-byte weight stages are free for reuse.
-    LocalTensor<float> source_weights = CombineMakeUbTensor<float>(
-        ub_base, kCombineWeightStagingOffset, source_weight_stride);
-
-    const __gm__ HiddenT* gathered_hidden = reinterpret_cast<const __gm__ HiddenT*>(
-        workspace);
-
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
-    uint32_t store_stage = 0;
-    bool ping_pending = false;
-    bool pong_pending = false;
-    bool preload_issued = false;
-
-    uint32_t src_rank[kCombinePrologueMaxSrcs];
-    uint32_t src_loff[kCombinePrologueMaxSrcs];
-    uint32_t src_route[kCombinePrologueMaxSrcs];
-    uint32_t n_src = 0;
-
-    for (uint32_t win_start = tok_start; win_start < tok_end;
-         win_start += max_tok_window) {
-        uint32_t win_end = win_start + max_tok_window;
-        if (win_end > tok_end) {
-            win_end = tok_end;
-        }
-        if (ping_pending) {
-            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            ping_pending = false;
-        }
-        if (pong_pending) {
-            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-            pong_pending = false;
-        }
-        preload_issued = false;
-
-        const uint32_t win_elems = (win_end - win_start) * K;
-        CombineCopyGmToUbForScalar(
-            ubDst, dst + static_cast<uint64_t>(win_start) * K, win_elems);
-
-        n_src = Phase3DecodeTokenSrcs(
-            ubDst, 0, win_start, K, R, NvS,
-            src_rank, src_loff, src_route);
-
-        for (uint32_t token_id = win_start; token_id < win_end; ++token_id) {
-            if constexpr (ApplySourceWeights) {
-#if ASCEND_MOONEP_UDMA_WEIGHT_REUSE_FENCE
-                // GetValue reads this UB window on the scalar pipe. Do not
-                // overwrite it for the next token until those reads complete.
-                SetFlag<HardEvent::S_MTE2>(EVENT_ID4);
-                WaitFlag<HardEvent::S_MTE2>(EVENT_ID4);
-#endif
-                // Reinterpret bits for the int32 scalar-copy helper; no numeric cast.
-                CombineCopyGmToUbForScalar(source_weights.ReinterpretCast<int32_t>(),
-                    reinterpret_cast<const __gm__ int32_t*>(
-                        source_topk_weights + static_cast<uint64_t>(token_id) * source_weight_stride),
-                    source_weight_stride);
-            }
-            if (n_src == 0U) {
-                Duplicate(acc, 0.0f, static_cast<int32_t>(H));
-                PipeBarrier<PIPE_V>();
-            } else {
-                if (!preload_issued) {
-                    if (ping_pending) {
-                        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                        ping_pending = false;
-                    }
-                    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-                    Phase3IssueHiddenLoad<HiddenT>(
-                        row0, published_hidden, gathered_hidden,
-                        src_rank[0], src_loff[0], src_route[0], H, rank,
-                        EVENT_ID0);
-                }
-                preload_issued = false;
-
-                int32_t cur = 0;
-                for (uint32_t i = 0; i < n_src; ++i) {
-                    TEventID cur_ev = cur == 0 ? EVENT_ID0 : EVENT_ID1;
-                    LocalTensor<HiddenT> cur_row = cur == 0 ? row0 : row1;
-                    WaitFlag<HardEvent::MTE2_V>(cur_ev);
-
-                    uint32_t next_i = i + 1U;
-                    if (next_i < n_src) {
-                        int32_t next_buf = 1 - cur;
-                        TEventID next_ev =
-                            next_buf == 0 ? EVENT_ID0 : EVENT_ID1;
-                        LocalTensor<HiddenT> next_row =
-                            next_buf == 0 ? row0 : row1;
-                        if (next_buf == 0 && ping_pending) {
-                            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                            ping_pending = false;
-                        } else if (next_buf == 1 && pong_pending) {
-                            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                            pong_pending = false;
-                        }
-                        Phase3IssueHiddenLoad<HiddenT>(
-                            next_row, published_hidden, gathered_hidden,
-                            src_rank[next_i], src_loff[next_i],
-                            src_route[next_i], H, rank, next_ev);
-                    }
-
-                    if (i == 0U) {
-                        Cast(acc, cur_row, RoundMode::CAST_NONE,
-                             static_cast<int32_t>(H));
-                        if constexpr (ApplySourceWeights) {
-                            PipeBarrier<PIPE_V>();
-#if ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE
-                            // MTE2_S protects the UB load, not this S -> V dependency.
-                            const float source_weight = source_weights.GetValue(
-                                src_route[i] - token_id * K);
-#if ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE == 1
-                            SetFlag<HardEvent::S_V>(EVENT_ID4);
-                            WaitFlag<HardEvent::S_V>(EVENT_ID4);
-#endif
-                            Muls(acc, acc, source_weight, static_cast<int32_t>(H));
-#else
-                            Muls(acc, acc, source_weights.GetValue(
-                                src_route[i] - token_id * K), static_cast<int32_t>(H));
-#endif
-                        }
-                        SetFlag<HardEvent::V_MTE2>(cur_ev);
-                        if (cur == 0) {
-                            ping_pending = true;
-                        } else {
-                            pong_pending = true;
-                        }
-                    } else {
-                        Cast(tmp, cur_row, RoundMode::CAST_NONE,
-                             static_cast<int32_t>(H));
-                        if constexpr (ApplySourceWeights) {
-                            PipeBarrier<PIPE_V>();
-#if ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE
-                            // MTE2_S protects the UB load, not this S -> V dependency.
-                            const float source_weight = source_weights.GetValue(
-                                src_route[i] - token_id * K);
-#if ASCEND_MOONEP_UDMA_WEIGHT_SCALAR_FENCE == 1
-                            SetFlag<HardEvent::S_V>(EVENT_ID4);
-                            WaitFlag<HardEvent::S_V>(EVENT_ID4);
-#endif
-                            Muls(tmp, tmp, source_weight, static_cast<int32_t>(H));
-#else
-                            Muls(tmp, tmp, source_weights.GetValue(
-                                src_route[i] - token_id * K), static_cast<int32_t>(H));
-#endif
-                            PipeBarrier<PIPE_V>();
-                        }
-                        SetFlag<HardEvent::V_MTE2>(cur_ev);
-                        if (cur == 0) {
-                            ping_pending = true;
-                        } else {
-                            pong_pending = true;
-                        }
-                        Add(acc, acc, tmp, static_cast<int32_t>(H));
-                    }
-                    cur = 1 - cur;
-                }
-            }
-
-            PipeBarrier<PIPE_V>();
-            TEventID store_ev =
-                store_stage == 0U ? EVENT_ID2 : EVENT_ID3;
-            LocalTensor<HiddenT> store_row =
-                store_stage == 0U ? store0 : store1;
-            WaitFlag<HardEvent::MTE3_MTE2>(store_ev);
-            Cast(store_row, acc, RoundMode::CAST_RINT, static_cast<int32_t>(H));
-            SetFlag<HardEvent::V_MTE3>(store_ev);
-
-            const uint32_t next_token = token_id + 1U;
-            if (next_token < win_end) {
-                n_src = Phase3DecodeTokenSrcs(
-                    ubDst, (next_token - win_start) * K, next_token, K, R, NvS,
-                    src_rank, src_loff, src_route);
-                if (n_src > 0U) {
-                    if (ping_pending) {
-                        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                        ping_pending = false;
-                    }
-                    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-                    Phase3IssueHiddenLoad<HiddenT>(
-                        row0, published_hidden, gathered_hidden,
-                        src_rank[0], src_loff[0], src_route[0], H, rank,
-                        EVENT_ID0);
-                    preload_issued = true;
-                }
-            } else {
-                n_src = 0;
-            }
-
-            WaitFlag<HardEvent::V_MTE3>(store_ev);
-            CombineIssueUbToGm(
-                output_sh + static_cast<uint64_t>(token_id) * H,
-                store_row,
-                H);
-            SetFlag<HardEvent::MTE3_MTE2>(store_ev);
-            store_stage ^= 1U;
-        }
-    }
-
-    if (ping_pending) {
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    }
-    if (pong_pending) {
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-    }
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
 }
 
 #if MOONEP_UDMA_PROFILE_STATISTIC
@@ -1698,14 +838,6 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
         static_cast<int64_t>(gather_cycles);
     localStats(kCombineStatHiddenSubmitCycles) =
         static_cast<int64_t>(gather_result.hidden_submit_cycles);
-    localStats(kCombineStatWeightGetCycles) =
-        static_cast<int64_t>(gather_result.weight_get_cycles);
-    localStats(kCombineStatWeightSyncCycles) =
-        static_cast<int64_t>(gather_result.weight_sync_cycles);
-    localStats(kCombineStatWeightAssembleCycles) =
-        static_cast<int64_t>(gather_result.weight_assemble_cycles);
-    localStats(kCombineStatHiddenQuietCycles) =
-        static_cast<int64_t>(gather_result.hidden_quiet_cycles);
     localStats(kCombineStatFinalSyncCycles) =
         static_cast<int64_t>(gather_result.final_sync_cycles);
     AscendC::PipeBarrier<PIPE_ALL>();
@@ -1720,8 +852,8 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
     if (core_idx == 0U) {
         uint64_t rank_hidden_bytes = 0;
         uint64_t max_gather_cycles = 0;
-        uint64_t max_phase_cycles[6] = {0, 0, 0, 0, 0, 0};
-        uint32_t max_phase_aiv[6] = {0, 0, 0, 0, 0, 0};
+        uint64_t max_phase_cycles[2] = {};
+        uint32_t max_phase_aiv[2] = {};
         for (uint32_t aiv_idx = 0; aiv_idx < core_num; ++aiv_idx) {
             AscendC::GlobalTensor<int64_t> coreStats =
                 statsGlobal[aiv_idx * kCombineBandwidthStatsStride];
@@ -1741,10 +873,10 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
             if (core_gather_cycles > max_gather_cycles) {
                 max_gather_cycles = core_gather_cycles;
             }
-            for (uint32_t phase_idx = 0; phase_idx < 6U; ++phase_idx) {
+            for (uint32_t phase_idx = 0; phase_idx < 2U; ++phase_idx) {
                 const uint64_t phase_cycles = static_cast<uint64_t>(
                     coreStats.GetValue(
-                        kCombineStatHiddenSubmitCycles + phase_idx));
+                        phase_idx == 0 ? kCombineStatHiddenSubmitCycles : kCombineStatFinalSyncCycles));
                 if (phase_cycles > max_phase_cycles[phase_idx]) {
                     max_phase_cycles[phase_idx] = phase_cycles;
                     max_phase_aiv[phase_idx] = aiv_idx;
@@ -1770,34 +902,9 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
             hidden_bandwidth_gbps);
 
         AscendC::printf(
-            "[moonep_combine_udma_weighted] rank=%u phase_max_us: "
-            "hidden_submit=%f(aiv=%u), weight_get=%f(aiv=%u), "
-            "weight_sync=%f(aiv=%u)\n",
-            rank,
-            static_cast<float>(max_phase_cycles[0]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[0],
-            static_cast<float>(max_phase_cycles[1]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[1],
-            static_cast<float>(max_phase_cycles[2]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[2]);
-        AscendC::printf(
-            "[moonep_combine_udma_weighted] rank=%u phase_max_us: "
-            "weight_assemble=%f(aiv=%u), hidden_quiet=%f(aiv=%u), "
-            "final_sync=%f(aiv=%u)\n",
-            rank,
-            static_cast<float>(max_phase_cycles[3]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[3],
-            static_cast<float>(max_phase_cycles[4]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[4],
-            static_cast<float>(max_phase_cycles[5]) /
-                kCombineCyclesPerMicrosecond,
-            max_phase_aiv[5]);
-
+            "[moonep_combine_udma_weighted] rank=%u submit_and_quiet=%f us (aiv=%u), final_sync=%f us (aiv=%u)\n",
+            rank, static_cast<float>(max_phase_cycles[0]) / kCombineCyclesPerMicrosecond, max_phase_aiv[0],
+            static_cast<float>(max_phase_cycles[1]) / kCombineCyclesPerMicrosecond, max_phase_aiv[1]);
         AscendC::printf(
             "[moonep_combine_udma_weighted] rank=%u group_width=%u group_count=%u "
             "slowest_group_aiv=%u\n",
@@ -1811,10 +918,8 @@ __aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
 }
 #endif
 
-// Args order: buffers, workspace, bandwidth scratch, tiling.
-// The legacy gather ignores negative dst encodings. Weighted reduction needs
-// every alias k with its own coefficient: normalize ~encoded to encoded without
-// mutating the caller's plan. Storage is the unused first weight-gather region.
+// Queue selection operates on positive destinations. Decode the negative
+// dedup markers in workspace so each original top-k weight is still applied.
 __aicore__ inline void NormalizeWeightedDestinations(
     LocalTensor<uint8_t> ub_base, const __gm__ int32_t* source,
     __gm__ int32_t* normalized, uint32_t count, uint32_t core_idx) {
@@ -1842,23 +947,11 @@ __aicore__ inline void NormalizeWeightedDestinations(
     PipeBarrier<PIPE_ALL>();
 }
 
-template <bool ApplySourceWeights>
-__aicore__ inline void MoonEPUdmaCombineWeightedImpl(
-    GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
-    GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
-    GM_ADDR dst_gm,               // int32 [S*K]
-    GM_ADDR dup_groups_gm,        // int32 [NvS, 3]
-    GM_ADDR dup_loffs_gm,         // int32 [NvS]
-    GM_ADDR dup_counts_gm,        // int32 [2]
-    GM_ADDR output_sh_gm,         // bf16 [S, H]
-    GM_ADDR output_sk_gm,         // fp32 [S, K]
-    GM_ADDR sync_buffer_gm,       // symmetric grant/done cacheline pool
-    GM_ADDR workspace_gm,         // rank-local GM gather workspace
-    GM_ADDR bandwidth_scratch,    // int64 bandwidth scratch, 1 line per AIV
-    ascend_moonep::MoonEPUdmaCombineTilingData tiling,
-    uint64_t invocation_magic,
-    GM_ADDR source_topk_weights_gm, GM_ADDR normalized_dst_gm)
-{
+__aicore__ inline void moonep_udma_combine_weighted_kernel(
+    GM_ADDR hidden_gm, GM_ADDR weights_gm, GM_ADDR dst_gm, GM_ADDR output_gm,
+    GM_ADDR sync_buffer_gm, GM_ADDR workspace_gm, GM_ADDR bandwidth_scratch,
+    GM_ADDR normalized_dst_gm, const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
+    uint64_t invocation_magic) {
     uint32_t S = tiling.S;
     uint32_t H = tiling.H;
     uint32_t K = tiling.K;
@@ -1867,7 +960,6 @@ __aicore__ inline void MoonEPUdmaCombineWeightedImpl(
     uint32_t NvS = S * K;
     uint32_t T = tiling.num_valid_tokens != 0 ? tiling.num_valid_tokens : S;
     uint32_t route_count = T * K;
-    uint32_t with_weights = tiling.with_weights;
     uint32_t rank = tiling.rank;
 
     uint32_t core_idx = get_block_idx();
@@ -1877,72 +969,23 @@ __aicore__ inline void MoonEPUdmaCombineWeightedImpl(
     ub_base.address_.bufferAddr = 0;
     ub_base.address_.dataLen = kCombineUbBytes;
 
-    const __gm__ bf16_t* hidden_nvsh = reinterpret_cast<const __gm__ bf16_t*>(hidden_nvsh_gm);
-    const __gm__ float* rw = reinterpret_cast<const __gm__ float*>(route_weights_nvs_gm);
-    const __gm__ int32_t* dst_ptr = reinterpret_cast<const __gm__ int32_t*>(dst_gm);
-    if constexpr (ApplySourceWeights) {
-        auto* normalized = reinterpret_cast<__gm__ int32_t*>(normalized_dst_gm);
-        NormalizeWeightedDestinations(ub_base, dst_ptr, normalized, route_count, core_idx);
-        dst_ptr = normalized;
-    }
-    const __gm__ int32_t* dgrp = reinterpret_cast<const __gm__ int32_t*>(dup_groups_gm);
-    const __gm__ int32_t* dloff = reinterpret_cast<const __gm__ int32_t*>(dup_loffs_gm);
-    const __gm__ int32_t* dcnt = reinterpret_cast<const __gm__ int32_t*>(dup_counts_gm);
-    __gm__ bf16_t* output_sh = reinterpret_cast<__gm__ bf16_t*>(output_sh_gm);
-    __gm__ float* output_sk = reinterpret_cast<__gm__ float*>(output_sk_gm);
-
-    // Buffer publishes expert outputs into the symmetric shard before the gather.
-    __gm__ bf16_t* published_hidden =
-        const_cast<__gm__ bf16_t*>(hidden_nvsh);
-    __gm__ float* published_weights = const_cast<__gm__ float*>(rw);
-
-    if constexpr (!ApplySourceWeights) {
-        PlanProloguePhase<bf16_t>(
-            ub_base, published_hidden, dgrp, dloff, dcnt,
-            H, NvS, core_idx, kCombineAivNum);
-    }
-
-    // Every prologue GM write is already completed by the MTE3 dependency in
-    // CombineStoreAccAsBf16, and PlanProloguePhase ends with PIPE_ALL. Avoid
-    // aclshmemx_mte_quiet here: it repeats the pipe drain and flushes the whole
-    // data cache on every AIV before the cross-rank barrier.
+    auto* published_hidden = reinterpret_cast<__gm__ bf16_t*>(hidden_gm);
+    auto* dst_ptr = reinterpret_cast<__gm__ int32_t*>(normalized_dst_gm);
+    auto* output_sh = reinterpret_cast<__gm__ bf16_t*>(output_gm);
+    NormalizeWeightedDestinations(
+        ub_base, reinterpret_cast<__gm__ int32_t*>(dst_gm), dst_ptr, route_count, core_idx);
+    // All ranks must publish their expert outputs before submitting remote reads.
     aclshmemx_sync_vec_all();
 
 #if MOONEP_UDMA_PROFILE_STATISTIC
-    for (int i = 0; i < 1; i++) {
-        (void)GatherToStagingPhase<bf16_t>(
-        ub_base, published_hidden, published_weights,
-        reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
-        workspace_gm, dst_ptr, output_sk,
-        H, tiling.R, NvS, route_count, false,
-        invocation_magic * 2U,
-        rank, core_idx, kCombineAivNum);
-    }
+    (void)GatherToStagingPhase<bf16_t>(
+        ub_base, published_hidden, reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
+        workspace_gm, dst_ptr, H, tiling.R, NvS, route_count, invocation_magic * 2U, rank, core_idx);
     const uint64_t gather_start_cycle = AscendC::GetSystemCycle();
 #endif
-
-    CombineGatherResult gather_result{};
-    for (int i = 0; i < 1; i++) {
-        const CombineGatherResult iter_result =
-            GatherToStagingPhase<bf16_t>(
-                ub_base, published_hidden, published_weights,
-                reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
-                workspace_gm, dst_ptr, output_sk,
-                H, tiling.R, NvS, route_count, with_weights != 0,
-                invocation_magic * 2U + 1U,
-                rank, core_idx, kCombineAivNum);
-        gather_result.hidden_bytes += iter_result.hidden_bytes;
-#if MOONEP_UDMA_PROFILE_STATISTIC
-        gather_result.hidden_submit_cycles +=
-            iter_result.hidden_submit_cycles;
-        gather_result.weight_get_cycles += iter_result.weight_get_cycles;
-        gather_result.weight_sync_cycles += iter_result.weight_sync_cycles;
-        gather_result.weight_assemble_cycles +=
-            iter_result.weight_assemble_cycles;
-        gather_result.hidden_quiet_cycles += iter_result.hidden_quiet_cycles;
-        gather_result.final_sync_cycles += iter_result.final_sync_cycles;
-#endif
-    }
+    const auto gather_result = GatherToStagingPhase<bf16_t>(
+        ub_base, published_hidden, reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
+        workspace_gm, dst_ptr, H, tiling.R, NvS, route_count, invocation_magic * 2U + 1U, rank, core_idx);
 
 #if MOONEP_UDMA_PROFILE_STATISTIC
     const uint64_t gather_end_cycle = AscendC::GetSystemCycle();
@@ -1956,33 +999,13 @@ __aicore__ inline void MoonEPUdmaCombineWeightedImpl(
         kCombineAivNum);
 #endif
 
-    GatherAccumulatePhase<bf16_t, ApplySourceWeights>(
-        ub_base, published_hidden,
-        workspace_gm, dst_ptr, output_sh,
-        T, H, K, tiling.R, NvS,
-        rank, core_idx, kCombineAivNum,
-        reinterpret_cast<const __gm__ float*>(source_topk_weights_gm));
-}
-
-__aicore__ inline void
-moonep_udma_combine_weighted_kernel(
-    GM_ADDR hidden_nvsh_gm,       // bf16 [NvS, H]
-    GM_ADDR route_weights_nvs_gm, // fp32 [NvS]
-    GM_ADDR dst_gm,               // int32 [S*K]
-    GM_ADDR dup_groups_gm,        // int32 [NvS, 3]
-    GM_ADDR dup_loffs_gm,         // int32 [NvS]
-    GM_ADDR dup_counts_gm,        // int32 [2]
-    GM_ADDR output_sh_gm,         // bf16 [S, H]
-    GM_ADDR output_sk_gm,         // fp32 [S, K]
-    GM_ADDR sync_buffer_gm,       // symmetric grant/done cacheline pool
-    GM_ADDR workspace_gm,         // rank-local GM gather workspace
-    GM_ADDR bandwidth_scratch,    // int64 bandwidth scratch, 1 line per AIV
-    ascend_moonep::MoonEPUdmaCombineTilingData tiling,
-    uint64_t invocation_magic,
-    GM_ADDR source_topk_weights_gm, GM_ADDR normalized_dst_gm)
-{
-    MoonEPUdmaCombineWeightedImpl<true>(
-        hidden_nvsh_gm, route_weights_nvs_gm, dst_gm, dup_groups_gm,
-        dup_loffs_gm, dup_counts_gm, output_sh_gm, output_sk_gm,
-        sync_buffer_gm, workspace_gm, bandwidth_scratch, tiling, invocation_magic, source_topk_weights_gm, normalized_dst_gm);
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    CombineSplitRange(T, kCombineAivNum, core_idx, begin, end);
+    if (begin < end) {
+        ascend_moonep::combine::WeightedReduction<true> reduction(
+            ub_base, kCombineUbBytes, published_hidden, reinterpret_cast<__gm__ bf16_t*>(workspace_gm),
+            dst_ptr, reinterpret_cast<__gm__ float*>(weights_gm), output_sh, H, K, rank, tiling.R, NvS);
+        reduction.Run(begin, end);
+    }
 }
