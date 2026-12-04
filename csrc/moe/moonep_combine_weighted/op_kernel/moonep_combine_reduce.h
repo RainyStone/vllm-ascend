@@ -6,6 +6,12 @@
 
 namespace ascend_moonep::combine {
 using namespace AscendC;
+// A 256-byte A5 vector register holds 64 FP32 accumulators.
+constexpr uint32_t kFloatLanes = 64;
+constexpr MicroAPI::CastTrait kToFloat{
+    MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::UNKNOWN,
+    MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+
 
 // Staged remote rows come from UDMA workspace in source-route order. Direct
 // gathers issue MTE reads against the destination rank's symmetric BF16 shard.
@@ -23,9 +29,10 @@ public:
         weights_.SetGlobalBuffer(coefficients);
         output_.SetGlobalBuffer(output);
         weight_stride_ = (topk + 7U) / 8U * 8U;
-        row_bytes_ = hidden * sizeof(bfloat16_t);
-        // Two FP32 arithmetic rows and two BF16 output rows precede the banks.
-        const uint32_t fixed = kMetadataBytes + 6U * row_bytes_;
+        // Register loads read a full vector even on the last masked iteration.
+        row_bytes_ = ((hidden + kFloatLanes - 1U) / kFloatLanes) * kFloatLanes * sizeof(bfloat16_t);
+        // One FP32 accumulator and two BF16 output rows precede the banks.
+        const uint32_t fixed = kMetadataBytes + 4U * row_bytes_;
         if (hidden > 0U && hidden % 16U == 0U && topk > 0U && topk <= kMaxK && fixed < ub_bytes) {
             rows_per_bank_ = (ub_bytes - fixed) / (2U * row_bytes_);
             if (rows_per_bank_ > kMaxBankRows) {
@@ -60,18 +67,11 @@ public:
                 WaitFlag<HardEvent::MTE2_V>(event);
                 for (uint32_t i = 0; i < rows_per_bank_ && first + i < routes; ++i) {
                     if (masks[bank] & (1U << i)) {
-                        const float coefficient = Weights().GetValue((result - token) * weight_stride_ + k);
-                        auto acc = Acc();
-                        auto term = have_value ? Tmp() : acc;
-                        Cast(term, Row(bank, i), RoundMode::CAST_NONE, hidden_);
-                        PipeBarrier<PIPE_V>();
-                        SetFlag<HardEvent::S_V>(EVENT_ID4);
-                        WaitFlag<HardEvent::S_V>(EVENT_ID4);
-                        Muls(term, term, coefficient, hidden_);
-                        PipeBarrier<PIPE_V>();
+                        const uint32_t weight = (result - token) * weight_stride_ + k;
                         if (have_value) {
-                            Add(acc, acc, term, hidden_);
-                            PipeBarrier<PIPE_V>();
+                            Accumulate<false>(Row(bank, i), weight);
+                        } else {
+                            Accumulate<true>(Row(bank, i), weight);
                         }
                         have_value = true;
                     }
@@ -110,9 +110,8 @@ private:
     __aicore__ LocalTensor<int32_t> Dst() { return ub_.template ReinterpretCast<int32_t>(); }
     __aicore__ LocalTensor<float> Weights() { return ub_[kMetadataBytes / 2].template ReinterpretCast<float>(); }
     __aicore__ LocalTensor<float> Acc() { return ub_[kMetadataBytes].template ReinterpretCast<float>(); }
-    __aicore__ LocalTensor<float> Tmp() { return ub_[kMetadataBytes + 2 * row_bytes_].template ReinterpretCast<float>(); }
     __aicore__ LocalTensor<bfloat16_t> Row(uint32_t bank, uint32_t i) {
-        return ub_[kMetadataBytes + (6 + rows_per_bank_ * bank + i) * row_bytes_].template ReinterpretCast<bfloat16_t>();
+        return ub_[kMetadataBytes + (4 + rows_per_bank_ * bank + i) * row_bytes_].template ReinterpretCast<bfloat16_t>();
     }
 
     __aicore__ void LoadMetadata(uint32_t token, uint32_t count) {
@@ -158,6 +157,33 @@ private:
         DataCopy(row, local, hidden_);
     }
 
+    template <bool First>
+    __aicore__ void Accumulate(LocalTensor<bfloat16_t> row, uint32_t weight_index) {
+        auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr());
+        auto* accumulator = reinterpret_cast<__ubuf__ float*>(Acc().GetPhyAddr());
+        auto* coefficient = reinterpret_cast<__ubuf__ float*>(Weights().GetPhyAddr()) + weight_index;
+        const uint32_t hidden = hidden_;
+        __VEC_SCOPE__ {
+            MicroAPI::RegTensor<float> scale, term, previous;
+            MicroAPI::RegTensor<bfloat16_t> packed;
+            MicroAPI::LoadAlign<float, MicroAPI::LoadDist::DIST_BRC_B32>(scale, coefficient);
+            uint32_t left = hidden;
+            for (uint16_t block = 0; block < static_cast<uint16_t>((hidden + kFloatLanes - 1U) / kFloatLanes); ++block) {
+                auto mask = MicroAPI::UpdateMask<float>(left);
+                MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_UNPACK_B16>(packed, input + block * kFloatLanes);
+                MicroAPI::Cast<float, bfloat16_t, kToFloat>(term, packed, mask);
+                // Preserve the reference rounding of multiply followed by add.
+                MicroAPI::Mul(term, term, scale, mask);
+                if constexpr (!First) {
+                    MicroAPI::LoadAlign(previous, accumulator + block * kFloatLanes);
+                    MicroAPI::Add(term, previous, term, mask);
+                }
+                MicroAPI::StoreAlign(accumulator + block * kFloatLanes, term, mask);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ void Store(uint32_t token, bool have_value) {
         auto acc = Acc();
         if (!have_value) {
@@ -166,7 +192,7 @@ private:
         }
         const uint32_t bank = token & 1U;
         const auto event = bank == 0 ? EVENT_ID2 : EVENT_ID3;
-        auto row = ub_[kMetadataBytes + (4 + bank) * row_bytes_].template ReinterpretCast<bfloat16_t>();
+        auto row = ub_[kMetadataBytes + (2 + bank) * row_bytes_].template ReinterpretCast<bfloat16_t>();
         WaitFlag<HardEvent::MTE3_V>(event);
         Cast(row, acc, RoundMode::CAST_RINT, hidden_);
         PipeBarrier<PIPE_V>();
