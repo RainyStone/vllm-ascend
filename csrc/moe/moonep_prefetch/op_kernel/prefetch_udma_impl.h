@@ -193,5 +193,12 @@ prefetch_weight_kernel_udma(
             }
         }
     }
-    aclshmem_quiet();
+    if (prefetch_qp < 0) {
+        aclshmem_quiet();
+    } else {
+        // Every remote GET has already completed on the owned QP. Keep the
+        // local MTE/cache fence without polling another stream's dispatch CQs.
+        AscendC::PipeBarrier<PIPE_ALL>();
+        dcci_entire_cache();
+    }
 }
