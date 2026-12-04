@@ -249,7 +249,7 @@ void MoonEPMxfp8Dispatch(
     constexpr int64_t max_hidden = 16384;
     const bool use_source_dedup = !PlanningSkipsSourceDup();
     TORCH_CHECK(packed_input.has_value() == use_udma,
-                "Only UDMA MXFP8 dispatch requires packed input workspace");
+                "Only UDMA MXFP8 dispatch requires a send workspace");
     TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::ScalarType::Float8_e4m3fn,
                 "MXFP8 activations must be E4M3FN [T,H]");
     const auto H = input.size(1);
@@ -285,7 +285,7 @@ void MoonEPMxfp8Dispatch(
         CheckSameDevice(packed, input, "packed_input");
         TORCH_CHECK(packed.scalar_type() == torch::kBFloat16 && packed.dim() == 2 &&
                     packed.size(0) == S && packed.size(1) == carrier_width,
-                    "MXFP8 packed workspace must be BF16 [S,carrier_width]");
+                    "MXFP8 send workspace must be BF16 [S,carrier_width]");
         CheckNpuContiguous(sync_buffer, "sync_buffer");
         CheckSameDevice(sync_buffer, input, "sync_buffer");
     }

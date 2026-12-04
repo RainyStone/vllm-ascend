@@ -52,6 +52,15 @@ supports W4A8MXFP with SiLU only and rejects other activations before device wor
 The old quantized Home path accepted some non-SiLU configurations while executing
 SiLU; that unchecked behavior is not restored.
 
+On Ascend950, MTE and UDMA dispatch MXFP8 activation rows and group32 scales
+into separate contiguous planes in the symmetric receive window. GMM reads
+both in place before combine publishes expert outputs to the same window.
+In UDMA mode, token workers send the activation rows over UDMA; the remaining
+vector cores transfer the small scale rows with MTE before duplicate expansion.
+With source deduplication, the receiving rank expands the primary row in both
+planes. BF16 uses a single contiguous activation plane. Standalone Buffer
+callers can opt into the shared window with `dispatch_mxfp8(..., zero_copy=True)`.
+
 MXFP8 selection recognizes both the torch-npu E8M0 format identifier emitted by
 v0.30 quantization methods and the native torch E8M0 tensor dtype. An unspecified
 scale format retains the implicit-E8M0 convention. A byte-carrier dtype alone

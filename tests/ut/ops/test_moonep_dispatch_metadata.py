@@ -141,7 +141,8 @@ def test_moonep_selects_same_capacity_across_ranks(
 
 @pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
 @pytest.mark.parametrize("skip_dedup", [False, True], ids=["dedup", "no-dedup"])
-def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup):
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, zero_copy):
     from vllm_ascend.moonep import launchers, planning
     from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
 
@@ -178,7 +179,12 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup):
     expert_counts = torch.zeros(ctx["E"], dtype=torch.int32)
     activation = torch.zeros(2, hidden, dtype=torch.float8_e4m3fn)
     scales = torch.zeros(2, hidden // 64, 2, dtype=torch.uint8)
-    transport.dispatch(hidden_states, None, topk, expert_counts, quantize=lambda _: (activation, scales))
+    output, output_scales, *_ = transport.dispatch(
+        hidden_states, None, topk, expert_counts, quantize=lambda _: (activation, scales), zero_copy=zero_copy
+    )
+    assert output.is_contiguous() and output_scales.is_contiguous()
+    assert (output.data_ptr() == storage.data_ptr()) == zero_copy
+    assert (output_scales.data_ptr() == storage.data_ptr() + capacity * top_k * hidden) == zero_copy
 
     launch_fused.assert_called_once()
     args = launch_fused.call_args.args

@@ -705,6 +705,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
                 tpe,
                 num_tokens=T,
                 wire_storage=hidden_c,
+                zero_copy=True,
             )
         else:
             # zero_copy=True returns a view of the symmetric shard the dispatch
