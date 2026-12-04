@@ -25,12 +25,15 @@ binaries for BF16 and MXFP8 on MTE and UDMA. The host selects the variant
 using the activation dtype and the destination descriptor. MTE passes the
 INT32 routing table directly. UDMA uses a UINT8 view of the same storage.
 
-MXFP8 always uses fused Dispatch, including packing and unpacking on device.
+MXFP8 fused Dispatch writes activation rows and group32 scale rows to separate
+contiguous planes of the symmetric receive window. Inference passes views of
+both planes to GMM. UDMA sends dense activations from its registered workspace
+and overlaps the MTE transfer of the scales.
 Omit the legacy `wire_library` argument when calling `Buffer.dispatch_mxfp8()`.
 
 Both MXFP8 Dispatch variants accept source-side deduplication with
 `MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=1`. Start all expert-parallel ranks
-with the same setting. Dispatch expands duplicate packets before unpacking,
+with the same setting. Dispatch expands duplicate rows in both receive planes,
 and weighted Combine applies the original weight to each expert output.
 
 MoE inference publishes the valid expert rows to SHMEM, synchronizes ranks, and

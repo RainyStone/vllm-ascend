@@ -8,13 +8,8 @@ namespace ascend_moonep::mxfp8 {
 
 constexpr uint32_t kGroup = 32;
 constexpr uint32_t kMaxHidden = 16384;
-constexpr uint32_t kBufferSlots = 2;
 constexpr uint32_t kRowSlack = 128;
 constexpr uint32_t kMaxPacketBytes = kMaxHidden + kMaxHidden / kGroup;
-
-__aicore__ inline uint32_t PacketBytes(uint32_t hidden) {
-    return hidden + hidden / kGroup;
-}
 
 __aicore__ inline uint32_t LogicalHidden(uint32_t packet_bytes) {
     return packet_bytes / (kGroup + 1) * kGroup;
@@ -29,6 +24,12 @@ __aicore__ inline void LoadPacket(
     AscendC::DataCopy(staging[hidden], scales, hidden / kGroup);
 }
 
+// Symmetric receive storage is [capacity,H] activation bytes followed by
+// [capacity,H/32] scale bytes. Both planes use the same planned row index.
+__aicore__ inline GM_ADDR ScalePlane(GM_ADDR receive, uint64_t capacity, uint32_t hidden) {
+    return receive + capacity * hidden;
+}
+
 // The grouped-matmul tile may read one M block past the valid prefix.
 __aicore__ inline uint32_t BoundedRows(uint32_t capacity, GM_ADDR rows_gm) {
     if (rows_gm == nullptr) {
@@ -41,48 +42,35 @@ __aicore__ inline uint32_t BoundedRows(uint32_t capacity, GM_ADDR rows_gm) {
     return valid >= capacity || capacity - valid < kRowSlack ? capacity : valid + kRowSlack;
 }
 
-// The caller owns two packet-sized, 32-byte-aligned UB slots and events 0/1.
-template<bool Pack>
-__aicore__ inline void CopyRows(
-    AscendC::LocalTensor<uint8_t> local,
-    GM_ADDR activation, GM_ADDR scales, GM_ADDR wire,
-    uint32_t rows, uint32_t hidden, uint32_t blocks) {
+// Copy a dense byte plane through UB, partitioned across AIVs.
+__aicore__ inline void CopyPlane(AscendC::LocalTensor<uint8_t> staging, GM_ADDR dest,
+                                 GM_ADDR source, uint64_t bytes, uint32_t blocks) {
     using namespace AscendC;
-    const uint32_t scale_bytes = hidden / kGroup;
-    const uint32_t packet_bytes = PacketBytes(hidden);
-    GlobalTensor<uint8_t> x, s, p;
-    x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(activation));
-    s.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(scales));
-    p.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(wire));
-
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    uint32_t slot = 0;
-    for (uint32_t row = GetBlockIdx(); row < rows; row += blocks) {
-        const TEventID event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
-        auto staging = local[slot * packet_bytes];
-        const uint64_t x_offset = static_cast<uint64_t>(row) * hidden;
-        const uint64_t scale_offset = static_cast<uint64_t>(row) * scale_bytes;
-        const uint64_t packet_offset = static_cast<uint64_t>(row) * packet_bytes;
-        WaitFlag<HardEvent::MTE3_MTE2>(event);
-        if constexpr (Pack) {
-            LoadPacket(staging, x[x_offset], s[scale_offset], hidden);
-        } else {
-            DataCopy(staging, p[packet_offset], packet_bytes);
-        }
-        SetFlag<HardEvent::MTE2_MTE3>(event);
-        WaitFlag<HardEvent::MTE2_MTE3>(event);
-        if constexpr (Pack) {
-            DataCopy(p[packet_offset], staging, packet_bytes);
-        } else {
-            DataCopy(x[x_offset], staging, hidden);
-            DataCopy(s[scale_offset], staging[hidden], scale_bytes);
-        }
-        SetFlag<HardEvent::MTE3_MTE2>(event);
-        slot ^= 1U;
+    if (dest == source) return;
+    GlobalTensor<uint8_t> src, dst;
+    src.SetGlobalBuffer(source);
+    dst.SetGlobalBuffer(dest);
+    constexpr uint32_t chunk = kMaxHidden;
+    for (uint64_t offset = static_cast<uint64_t>(GetBlockIdx()) * chunk; offset < bytes;
+         offset += static_cast<uint64_t>(blocks) * chunk) {
+        const uint32_t count = bytes - offset < chunk ? static_cast<uint32_t>(bytes - offset) : chunk;
+        DataCopy(staging, src[offset], count);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopy(dst[offset], staging, count);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+}
+
+// Buffer uses aliases; low-level callers can supply independent output storage.
+__aicore__ inline void CopySeparateOutputs(AscendC::LocalTensor<uint8_t> staging, GM_ADDR x,
+    GM_ADDR scales, GM_ADDR receive, GM_ADDR scale_plane, GM_ADDR bound, uint32_t capacity,
+    uint32_t hidden, uint32_t blocks) {
+    if (x == receive && scales == scale_plane) return;
+    const uint64_t rows = BoundedRows(capacity, bound);
+    CopyPlane(staging, x, receive, rows * hidden, blocks);
+    CopyPlane(staging, scales, scale_plane, rows * (hidden / kGroup), blocks);
 }
 
 }  // namespace ascend_moonep::mxfp8

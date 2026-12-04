@@ -360,9 +360,13 @@ __aicore__ void ScatterPhase(
                             WaitFlag<HardEvent::MTE2_MTE3>(event_id);
                             packed = true;
                         }
-                        DispatchIssueShmemUbPut(
-                            reinterpret_cast<__gm__ HiddenT*>(hidden_symmetric + hidden_off_bytes),
-                            stage, row_elements, static_cast<int32_t>(dest_rank), event_id);
+                        auto bytes = stage.template ReinterpretCast<uint8_t>();
+                        const uint32_t scale_bytes = logical_hidden / kGroup;
+                        DispatchIssueShmemUbPut(hidden_symmetric + static_cast<uint64_t>(loff) * logical_hidden,
+                            bytes, logical_hidden, static_cast<int32_t>(dest_rank), event_id);
+                        DispatchIssueShmemUbPut(ScalePlane(hidden_symmetric, NvS, logical_hidden) +
+                            static_cast<uint64_t>(loff) * scale_bytes, bytes[logical_hidden],
+                            scale_bytes, static_cast<int32_t>(dest_rank), event_id);
                     } else if (pipeline_hidden) {
                         TEventID event_id = hidden_stage_idx == 0 ? EVENT_ID0 : EVENT_ID1;
                         LocalTensor<HiddenT> hidden_stage = localRow[
@@ -443,7 +447,7 @@ __aicore__ void ScatterPhase(
     }
 }
 
-template <typename HiddenT>
+template <typename HiddenT, bool Mxfp8 = false>
 __aicore__ void PlanEpiloguePhase(
     LocalTensor<uint8_t> ub_base,
     __gm__ HiddenT* hidden_buf_local,
@@ -455,6 +459,10 @@ __aicore__ void PlanEpiloguePhase(
     uint32_t core_idx,
     uint32_t core_num) {
 
+    using namespace ascend_moonep::mxfp8;
+    static_assert(kMaxPacketBytes <= kScatterHiddenStageBytes);
+    const uint32_t scale_bytes = H / kGroup;
+    auto scales = reinterpret_cast<__gm__ uint8_t*>(hidden_buf_local) + static_cast<uint64_t>(NvS) * H;
     GlobalTensor<int32_t> cntGM;
     cntGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_counts), 2);
 
@@ -588,6 +596,10 @@ __aicore__ void PlanEpiloguePhase(
                 row_elements,
                 event_id);
 
+            if constexpr (Mxfp8) {
+                DispatchCopyGmToUb(hidden_stage[row_elements].template ReinterpretCast<uint8_t>(),
+                    scales + static_cast<uint64_t>(primary_loff) * scale_bytes, scale_bytes, event_id);
+            }
             bool has_pending_writes = false;
             for (uint32_t j = 0; j < dup_n; ++j) {
                 uint32_t loff_idx = dup_start + j;
@@ -606,6 +618,10 @@ __aicore__ void PlanEpiloguePhase(
                     hidden_buf_local + static_cast<uint64_t>(dst_loff) * H,
                     hidden_stage,
                     row_elements);
+                if constexpr (Mxfp8) {
+                    DispatchIssueUbToGm(scales + static_cast<uint64_t>(dst_loff) * scale_bytes,
+                        hidden_stage[row_elements].template ReinterpretCast<uint8_t>(), scale_bytes);
+                }
                 has_pending_writes = true;
             }
             if (pipeline_hidden) {
@@ -702,16 +718,16 @@ moonep_dispatch_mxfp8_mte_kernel(
         tiling.num_valid_tokens, tiling.H, tiling.K, tiling.R, rows, tiling.with_weights != 0,
         core, kMoonEPAivNum, input_scales);
     aclshmemx_sync_vec_all();
+    const uint32_t hidden = LogicalHidden(tiling.H * sizeof(bf16_t));
+    GM_ADDR scale_plane = ScalePlane(hidden_buf, rows, hidden);
     if (dup_groups != nullptr && dup_loffs != nullptr && dup_counts != nullptr) {
-        PlanEpiloguePhase<bf16_t>(
-            ub, reinterpret_cast<__gm__ bf16_t*>(hidden_buf),
-            reinterpret_cast<const __gm__ int32_t*>(dup_groups),
-            reinterpret_cast<const __gm__ int32_t*>(dup_loffs),
-            reinterpret_cast<const __gm__ int32_t*>(dup_counts),
-            tiling.H, rows, core, kMoonEPAivNum);
-        // Unpack can read rows filled by a different AIV on this rank.
-        AscendC::SyncAll<true>();
+        auto groups = reinterpret_cast<const __gm__ int32_t*>(dup_groups);
+        auto offsets = reinterpret_cast<const __gm__ int32_t*>(dup_loffs);
+        auto counts = reinterpret_cast<const __gm__ int32_t*>(dup_counts);
+        PlanEpiloguePhase<uint8_t, true>(ub, hidden_buf, groups, offsets, counts, hidden, rows, core, kMoonEPAivNum);
+        if (output != hidden_buf || output_scales != scale_plane) {
+            AscendC::SyncAll<true>();
+        }
     }
-    CopyRows<false>(ub, output, output_scales, hidden_buf, BoundedRows(rows, row_bound),
-                    LogicalHidden(tiling.H * sizeof(bf16_t)), kMoonEPAivNum);
+    CopySeparateOutputs(ub, output, output_scales, hidden_buf, scale_plane, row_bound, rows, hidden, kMoonEPAivNum);
 }

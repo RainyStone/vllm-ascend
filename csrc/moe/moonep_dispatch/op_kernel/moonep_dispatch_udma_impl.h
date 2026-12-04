@@ -898,6 +898,32 @@ __aicore__ inline void DispatchScatterToken(
     }
 }
 
+// Non-token AIVs publish the small group32 scales while the token workers
+// send activation rows over UDMA. Both finish before duplicate expansion.
+__aicore__ inline void ScatterMxfp8Scales(GM_ADDR scales, GM_ADDR scale_plane, GM_ADDR dst,
+    int64_t routes, int64_t capacity, int64_t topk, uint32_t scale_bytes, int64_t world_size,
+    int64_t worker, int64_t workers, AscendC::LocalTensor<int32_t> indices, AscendC::LocalTensor<uint8_t> staging)
+{
+    int64_t begin, end;
+    DispatchSplitRange(routes, workers, worker, begin, end);
+    constexpr int64_t tile_size = kMteUbBytes / sizeof(int32_t);
+    auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.GetPhyAddr());
+    for (int64_t tile = begin; tile < end; tile += tile_size) {
+        const uint32_t count = static_cast<uint32_t>(end - tile < tile_size ? end - tile : tile_size);
+        CopyGmInt32ToUb(indices, reinterpret_cast<__gm__ int32_t*>(dst) + tile, count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const int32_t encoded = indices.GetValue(i);
+            if (encoded < 0 || encoded / capacity >= world_size) continue;
+            const int32_t peer = encoded / capacity;
+            const int64_t row = encoded % capacity;
+            aclshmemx_mte_put_nbi(scale_plane + row * scale_bytes, scales + ((tile + i) / topk) * scale_bytes,
+                scratch, kLocalCopyTileBytes, scale_bytes, peer, EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        }
+    }
+}
+
 // 每个 SIMT thread 负责冲突窗口中的一个 weight，并直接写入目标 rank 的最终输出。
 __simt_vf__ __launch_bounds__(kWeightSimtThreadCount) inline void
 DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_destinations,
@@ -999,6 +1025,7 @@ __aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR ds
 // 第三阶段函数：直接在本 rank 的 symmetric hidden 输出上按 plan 展开 duplicate hidden。
 // 用 hidden_stage 双缓冲批量搬运 primary 行，再逐 duplicate 写回 GM，替代逐 tile 的
 // CopyLocalBytes 往返。
+template <bool Mxfp8>
 __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_groups_gm,
     GM_ADDR dup_loffs_gm, GM_ADDR dup_counts_gm, int64_t route_count, int64_t hidden_dim,
     AscendC::TBuf<AscendC::QuePosition::VECCALC> &mte_buffer,
@@ -1006,6 +1033,10 @@ __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_group
     AscendC::TBuf<AscendC::QuePosition::VECCALC> &slot_select_buffer)
 {
     const int64_t hidden_row_bytes = hidden_dim * sizeof(DataType);
+    using namespace ascend_moonep::mxfp8;
+    static_assert(kMaxPacketBytes <= kDuplicateHiddenStageBytes);
+    const uint32_t scale_bytes = static_cast<uint32_t>(hidden_row_bytes) / kGroup;
+    GM_ADDR scales = Mxfp8 ? ScalePlane(hidden_buf_gm, route_count, hidden_row_bytes) : nullptr;
     const int64_t aiv_index = AscendC::GetBlockIdx();
     const int64_t aiv_count = AscendC::GetBlockNum();
     __gm__ int32_t *duplicate_groups = reinterpret_cast<__gm__ int32_t *>(dup_groups_gm);
@@ -1107,6 +1138,10 @@ __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_group
                 CopyGmBytesToUb(hidden_stage, primary_hidden_row + hidden_offset_bytes,
                     static_cast<uint32_t>(current_hidden_bytes), event_id);
 
+                if constexpr (Mxfp8) {
+                    CopyGmBytesToUb(hidden_stage[hidden_row_bytes],
+                        scales + static_cast<int64_t>(primary_local_offset) * scale_bytes, scale_bytes, event_id);
+                }
                 for (int64_t duplicate_index = 0; duplicate_index < duplicate_count; ++duplicate_index) {
                     const int64_t loff_index = duplicate_list_begin + duplicate_index;
                     const int32_t duplicate_local_offset = stage_duplicate_offsets ?
@@ -1119,6 +1154,10 @@ __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_group
                         static_cast<int64_t>(duplicate_local_offset) * hidden_row_bytes + hidden_offset_bytes;
                     IssueUbBytesToGm(duplicate_hidden_chunk, hidden_stage,
                         static_cast<uint32_t>(current_hidden_bytes));
+                    if constexpr (Mxfp8) {
+                        IssueUbBytesToGm(scales + static_cast<int64_t>(duplicate_local_offset) * scale_bytes,
+                            hidden_stage[hidden_row_bytes], scale_bytes);
+                    }
                 }
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
                 hidden_stage_index ^= 1U;
@@ -1227,16 +1266,12 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
             static_cast<int64_t>(tiling.S) * num_topk;
 
         using namespace ascend_moonep::mxfp8;
-        static_assert(kBufferSlots * kMaxPacketBytes <= DispatchMoonep::kSlotSelectUbBytes);
         const uint32_t logical_hidden = FusedMxfp8
             ? LogicalHidden(static_cast<uint32_t>(hidden_dim) * 2U) : 0U;
         if constexpr (FusedMxfp8) {
-            // UDMA reads a contiguous GM source. Pack once per token before the
-            // existing input-ready barrier makes every packed row visible.
-            CopyRows<true>(slot_select_buffer.Get<uint8_t>(),
-                           mxfp8_input, mxfp8_input_scales, hidden_gm,
-                           static_cast<uint32_t>(num_tokens), logical_hidden,
-                           static_cast<uint32_t>(aiv_count));
+            // UDMA reads from the registered send workspace, using dense FP8 rows.
+            CopyPlane(slot_select_buffer.Get<uint8_t>(), hidden_gm, mxfp8_input,
+                      static_cast<uint64_t>(num_tokens) * logical_hidden, static_cast<uint32_t>(aiv_count));
         }
         // 等待全部 rank 准备好普通 GM 输入和本地 symmetric window。
         aclshmemx_sync_vec_all();
@@ -1245,13 +1280,22 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         if (token_worker) {
             DispatchMoonep::DispatchScatterToken(
                 hidden_gm, dst_gm, hidden_buf_gm, sync_buffer_gm,
-                num_tokens, hidden_dim, num_topk, nvs_slots, magic, active_qp_count,
+                num_tokens, FusedMxfp8 ? logical_hidden / sizeof(DispatchMoonep::DataType) : hidden_dim,
+                num_topk, nvs_slots, magic, active_qp_count,
                 udma_wqe, local_copy_buffer, slot_select_buffer);
         }
 
         // 串行模式先汇合 Token；默认并行模式让后 16 个 AIV 直接进入 Weight。
         if constexpr (!DispatchMoonep::kEnableParallelTokenWeight) {
             aclshmemx_sync_vec_all();
+        }
+
+        if constexpr (FusedMxfp8) {
+            if (weight_worker) {
+                DispatchMoonep::ScatterMxfp8Scales(mxfp8_input_scales, ScalePlane(hidden_buf_gm, nvs_slots, logical_hidden),
+                    dst_gm, route_count, nvs_slots, num_topk, logical_hidden / kGroup, world_size,
+                    weight_aiv_index, weight_aiv_count, mte_buffer.Get<int32_t>(), local_copy_buffer.Get<uint8_t>());
+            }
         }
 
         // Scatter 步骤 2：只由非 Token AIV 执行 SIMT Weight，128P 下固定为后 16 个 AIV。
@@ -1266,19 +1310,18 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
 
         // Scatter 步骤 3：所有远端输出可见后，在本 rank 的 Hidden window 内展开 duplicate。
         if (!FusedMxfp8 || (dup_groups_gm != nullptr && dup_loffs_gm != nullptr && dup_counts_gm != nullptr)) {
-            DispatchMoonep::DispatchEpilogue(
+            DispatchMoonep::DispatchEpilogue<FusedMxfp8>(
                 hidden_buf_gm, dup_groups_gm, dup_loffs_gm, dup_counts_gm,
-                nvs_slots, hidden_dim,
+                nvs_slots, FusedMxfp8 ? logical_hidden / sizeof(DispatchMoonep::DataType) : hidden_dim,
                 mte_buffer, local_copy_buffer, slot_select_buffer);
         }
 
         // 所有 rank 完成普通 GM 输出后一起退出，Host 不承担 phase 同步。
         aclshmemx_sync_vec_all();
         if constexpr (FusedMxfp8) {
-            CopyRows<false>(slot_select_buffer.Get<uint8_t>(),
-                            mxfp8_output, mxfp8_output_scales, hidden_buf_gm,
-                            BoundedRows(static_cast<uint32_t>(nvs_slots), mxfp8_row_bound),
-                            logical_hidden, static_cast<uint32_t>(aiv_count));
+            CopySeparateOutputs(slot_select_buffer.Get<uint8_t>(), mxfp8_output, mxfp8_output_scales,
+                hidden_buf_gm, ScalePlane(hidden_buf_gm, nvs_slots, logical_hidden), mxfp8_row_bound,
+                static_cast<uint32_t>(nvs_slots), logical_hidden, static_cast<uint32_t>(aiv_count));
         }
     }
 }
