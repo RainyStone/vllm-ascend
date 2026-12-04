@@ -606,7 +606,7 @@ class AscendPCPManager(PCPManager):
         Planned ownership may change between steps because KV
         and hidden states are gathered back to every PCP rank.
         """
-        if self.dcp_world_size <= 1:
+        if not self.is_decode_sharded:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
 
