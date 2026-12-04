@@ -338,25 +338,7 @@ __forceinline__ __aicore__ void CombineIssueUbToGm(
     }
 }
 
-__forceinline__ __aicore__ uint32_t CombineDecodeRank(
-    int32_t dst_val,
-    uint32_t NvS) {
-    uint32_t raw_dst = dst_val >= 0
-        ? static_cast<uint32_t>(dst_val)
-        : static_cast<uint32_t>(-static_cast<int64_t>(dst_val) - 1);
-    return raw_dst / NvS;
-}
-
-__forceinline__ __aicore__ uint32_t CombineDecodeLoff(
-    int32_t dst_val,
-    uint32_t NvS) {
-    uint32_t raw_dst = dst_val >= 0
-        ? static_cast<uint32_t>(dst_val)
-        : static_cast<uint32_t>(-static_cast<int64_t>(dst_val) - 1);
-    return raw_dst % NvS;
-}
-
-__forceinline__ __aicore__ bool CombineCanUseVectorSlotSelect(
+__forceinline__ __aicore__ bool CombineGetSlotShift(
     uint32_t route_count,
     uint32_t& slot_shift) {
     if (route_count == 0 ||
@@ -469,8 +451,8 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
 #endif
 
     uint32_t slot_shift = 0;
-    const bool use_vector_slot_select =
-        CombineCanUseVectorSlotSelect(NvS, slot_shift);
+    const bool power_of_two =
+        CombineGetSlotShift(NvS, slot_shift);
     LocalTensor<int32_t> dstLocal = CombineMakeUbTensor<int32_t>(
         ub_base, 0, kCombineSlotChunkCount);
     LocalTensor<int32_t> dstRankLocal = CombineMakeUbTensor<int32_t>(
@@ -524,10 +506,8 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
 
         // Self occupies one balanced group slot but does not consume UDMA.
         if (dest_rank != rank) {
-        if (use_vector_slot_select) {
-            // NvS is a power of two, so encoded rank is dst >> log2(NvS).
-            // Negative duplicate encodings remain negative after the shift
-            // and therefore cannot match the non-negative destination rank.
+            const int32_t peer_start = static_cast<int32_t>(dest_rank * NvS);
+            const int32_t peer_last = static_cast<int32_t>((dest_rank + 1U) * NvS - 1U);
             for (uint32_t chunk_start = 0;
                  chunk_start < route_count;
                  chunk_start += kCombineSlotChunkCount) {
@@ -562,24 +542,26 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
 
-                ShiftRight(
-                    dstRankLocal,
-                    dstLocal,
-                    static_cast<int32_t>(slot_shift),
-                    padded_count);
-                CreateVecIndex(
-                    routeIndices,
-                    static_cast<int32_t>(chunk_start),
-                    padded_count);
+                // Normalized destinations belonging to this peer occupy one closed
+                // interval. Reuse rank scratch for the upper-bound mask when
+                // the per-peer shard size cannot be decoded with a shift.
+                auto upper_mask = dstRankLocal.ReinterpretCast<uint8_t>();
+                if (power_of_two) {
+                    ShiftRight(dstRankLocal, dstLocal, static_cast<int32_t>(slot_shift), padded_count);
+                } else {
+                    Compares(compareMask, dstLocal, peer_start, CMPMODE::GE, padded_count);
+                    Compares(upper_mask, dstLocal, peer_last, CMPMODE::LE, padded_count);
+                }
+                CreateVecIndex(routeIndices, static_cast<int32_t>(chunk_start), padded_count);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::S_V>(EVENT_ID1);
                 WaitFlag<HardEvent::S_V>(EVENT_ID1);
-                Compares(
-                    compareMask,
-                    dstRankLocal,
-                    static_cast<int32_t>(dest_rank),
-                    CMPMODE::EQ,
-                    padded_count);
+                if (power_of_two) {
+                    Compares(compareMask, dstRankLocal, static_cast<int32_t>(dest_rank), CMPMODE::EQ, padded_count);
+                } else {
+                    auto selected_bits = compareMask.ReinterpretCast<uint16_t>();
+                    And(selected_bits, selected_bits, upper_mask.ReinterpretCast<uint16_t>(), padded_count / 16U);
+                }
                 PipeBarrier<PIPE_V>();
                 uint64_t selected_route_count = 0;
                 GatherMask(
@@ -613,7 +595,7 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
                         const int32_t dst_val =
                             dstLocal.GetValue(route_idx - chunk_start);
                         const uint32_t loff =
-                            static_cast<uint32_t>(dst_val) & (NvS - 1U);
+                            static_cast<uint32_t>(dst_val - peer_start);
                         __gm__ HiddenT* remote_hidden =
                             published_hidden + static_cast<uint64_t>(loff) * H;
                         CombineUdmaGet(
@@ -633,7 +615,7 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
                     const int32_t dst_val =
                         dstLocal.GetValue(route_idx - chunk_start);
                     const uint32_t loff =
-                        static_cast<uint32_t>(dst_val) & (NvS - 1U);
+                        static_cast<uint32_t>(dst_val - peer_start);
                     __gm__ HiddenT* remote_hidden =
                         published_hidden + static_cast<uint64_t>(loff) * H;
                     CombineUdmaGet(
@@ -647,131 +629,7 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
                         submit_action);
                 }
             }
-        } else {
-            // Keep every aggregate batch on one QP. A submit state must never
-            // span a chunk boundary where the 3:1 QP selection may change.
-            for (uint32_t chunk_start = 0;
-                 chunk_start < route_count;
-                 chunk_start += kCombineSlotChunkCount) {
-                uint32_t chunk_end = chunk_start + kCombineSlotChunkCount;
-                if (chunk_end > route_count) {
-                    chunk_end = route_count;
-                }
-                const uint32_t chunk_index =
-                    chunk_start / kCombineSlotChunkCount;
-                const uint32_t qp_idx =
-                    CombineGetChunkQpIndex(chunk_index);
-                aclshmemx_submit_state_t submit_state{};
-                aclshmemx_defer_t defer_action(submit_state);
-                aclshmemx_submit_t submit_action(submit_state);
-                bool has_held_final = false;
-                bool has_held_unsignaled = false;
-                uint32_t held_final_route_idx = 0;
-                uint32_t held_final_loff = 0;
-                uint32_t held_unsignaled_route_idx = 0;
-                uint32_t held_unsignaled_loff = 0;
-                uint32_t deferred_in_batch = 0;
-                // Refresh a complete route window through MTE2. Weighted mode
-                // rewrites its normalized GM scratch every invocation; scalar
-                // GM loads could otherwise reuse stale destination cache lines.
-                CombineCopyGmToUbForScalar(
-                    dstLocal, dst + chunk_start, chunk_end - chunk_start);
-                for (uint32_t route_idx = chunk_start;
-                     route_idx < chunk_end;
-                     ++route_idx) {
-                    const int32_t dst_val = dstLocal.GetValue(route_idx - chunk_start);
-                    if (dst_val < 0 ||
-                        CombineDecodeRank(dst_val, NvS) != dest_rank) {
-                        continue;
-                    }
-                    ++hidden_rows;
-                    const uint32_t loff = CombineDecodeLoff(dst_val, NvS);
-                    if (!has_held_final) {
-                        held_final_route_idx = route_idx;
-                        held_final_loff = loff;
-                        has_held_final = true;
-                        continue;
-                    }
-
-                    if (has_held_unsignaled) {
-                        __gm__ HiddenT* held_remote_hidden = published_hidden +
-                            static_cast<uint64_t>(held_unsignaled_loff) * H;
-                        CombineUdmaGet(
-                            gathered_hidden + static_cast<uint64_t>(
-                                held_unsignaled_route_idx) * H,
-                            held_remote_hidden,
-                            wqe_staging,
-                            H,
-                            dest_rank,
-                            qp_idx,
-                            defer_action);
-                        ++deferred_in_batch;
-                    }
-                    held_unsignaled_route_idx = held_final_route_idx;
-                    held_unsignaled_loff = held_final_loff;
-                    has_held_unsignaled = true;
-                    held_final_route_idx = route_idx;
-                    held_final_loff = loff;
-
-                    if (deferred_in_batch + 2U ==
-                        kCombineUdmaWqeBatchSize) {
-                        __gm__ HiddenT* held_remote_hidden = published_hidden +
-                            static_cast<uint64_t>(held_unsignaled_loff) * H;
-                        CombineUdmaGet(
-                            gathered_hidden + static_cast<uint64_t>(
-                                held_unsignaled_route_idx) * H,
-                            held_remote_hidden,
-                            wqe_staging,
-                            H,
-                            dest_rank,
-                            qp_idx,
-                            defer_action);
-                        __gm__ HiddenT* final_remote_hidden = published_hidden +
-                            static_cast<uint64_t>(held_final_loff) * H;
-                        CombineUdmaGet(
-                            gathered_hidden + static_cast<uint64_t>(
-                                held_final_route_idx) * H,
-                            final_remote_hidden,
-                            wqe_staging,
-                            H,
-                            dest_rank,
-                            qp_idx,
-                            submit_action);
-                        deferred_in_batch = 0;
-                        has_held_final = false;
-                        has_held_unsignaled = false;
-                    }
-                }
-                if (has_held_unsignaled) {
-                    __gm__ HiddenT* held_remote_hidden = published_hidden +
-                        static_cast<uint64_t>(held_unsignaled_loff) * H;
-                    CombineUdmaGet(
-                        gathered_hidden + static_cast<uint64_t>(
-                            held_unsignaled_route_idx) * H,
-                        held_remote_hidden,
-                        wqe_staging,
-                        H,
-                        dest_rank,
-                        qp_idx,
-                        defer_action);
-                }
-                if (has_held_final) {
-                    __gm__ HiddenT* held_remote_hidden = published_hidden +
-                        static_cast<uint64_t>(held_final_loff) * H;
-                    CombineUdmaGet(
-                        gathered_hidden + static_cast<uint64_t>(
-                            held_final_route_idx) * H,
-                        held_remote_hidden,
-                        wqe_staging,
-                        H,
-                        dest_rank,
-                        qp_idx,
-                        submit_action);
-                }
-            }
         }
-        }
-
         if (dest_rank != rank) {
             for (uint32_t qp_idx = 0;
                  qp_idx < kCombineUdmaQpNum;
