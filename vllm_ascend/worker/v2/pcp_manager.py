@@ -341,7 +341,11 @@ class AscendPCPManager(PCPManager):
         if not self.decode_balance_enabled:
             return
         counts = num_scheduled_tokens.copy()
-        prefilling = is_prefilling.copy()
+        # Plan with the same effective phase mask that partition_batch uses:
+        # upstream may reclassify one-token prompt tails as decode work via
+        # _dispatch_prefill_runs_as_decode_np after this snapshot is taken.
+        # The helper is idempotent when the mask was already applied.
+        prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
         computed = cost_context_lens.copy()
         if (
             counts.ndim != 1
