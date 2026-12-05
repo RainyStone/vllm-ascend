@@ -396,15 +396,15 @@ class AscendPCPManager(PCPManager):
         fall back to the shared short-prefill-aware classification.
         """
         plan = self._decode_partition_plan
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
         if plan is not None:
             if not (
                 np.array_equal(plan.num_scheduled_tokens, num_scheduled_tokens)
-                and np.array_equal(plan.is_prefilling_np, is_prefilling)
+                and np.array_equal(plan.is_prefilling_np, effective_is_prefilling)
             ):
                 self.clear_decode_partition_plan()
                 raise RuntimeError("PCP dispatch metadata changed after decode planning.")
             return plan.max_num_tokens
-        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     def get_num_reqs_for_dispatch(self, num_tokens: int, uniform_token_count: int | None) -> int:
