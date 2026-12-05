@@ -1,0 +1,10 @@
+{
+ "vllm_ascend_commit": "7153a4242a0b4d3a98c8a451cc1225b517612bc1",
+ "vllm_commit": "65ada0c40e18d1100deee9c3deb351326a309e82",
+ "sha256_lf": {
+  "vllm_ascend/worker/v2/pcp_manager.py": "54343157ac9c1fbba1bdf343d60a40b42f2c418ac1b4ced54f55f795ea0678d9",
+  "vllm_ascend/worker/v2/model_runner.py": "680965ae9135f7b9b782d6f46bff032ad65d23c108d5cf5062c03558e00eab0f",
+  "vllm_ascend/patch/worker/patch_model_runner.py": "8755021648cc58fbe1d6ed7ef67e38ca1c4a3ca6d71bc14bb7f22ceecb3aef44",
+  "vllm_ascend/ascend_config.py": "338beac39f91a2342d502658b496bcf8eff01d726c57478dfef0481dfe87342e"
+ }
+}

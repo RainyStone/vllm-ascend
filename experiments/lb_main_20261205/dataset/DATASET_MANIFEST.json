@@ -1,0 +1,188 @@
+{
+ "sh221k": {
+  "file_rel": "run_root_single_hot_64_221k_newlb/data64-shared99/single_hot_221k.json",
+  "bytes": 10872277,
+  "file_sha256": "bb6f9bb934021df608a4b65cec141ceabbe4849707f97fe322945a435f3205ef",
+  "name": "single_hot_221k",
+  "pcp": 8,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 64,
+  "prompt_sha256": "a74ad62b4c40226f26b0b9f7d2ff22e68af51d4e2ed40dcbdf79b2165faef69b",
+  "length_hist": {
+   "226304": 8,
+   "512": 56
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.9860801781737194,
+  "shared_long_indices": [
+   0,
+   8,
+   16,
+   24,
+   32,
+   40,
+   48,
+   56
+  ],
+  "expected_cached_tokens": 1813504,
+  "expected_query_tokens": 1839104
+ },
+ "hq245k": {
+  "file_rel": "run_root_pcp16_hq254k_control/data64-hq-shared99/hot_quarter_245k.json",
+  "bytes": 23872681,
+  "file_sha256": "918a222138fe38ab54cf0bce7d79e24d65523715ddb0864638fab9116d0fa3ca",
+  "name": "hot_quarter_245k",
+  "pcp": 16,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 64,
+  "prompt_sha256": "97a6dfcb8551e12cfb0109a4b4dd996ad54ce659ceda3114ab1d9ec6c2760821",
+  "length_hist": {
+   "250880": 16,
+   "512": 48
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.9883367139959433,
+  "shared_long_indices": [
+   0,
+   1,
+   2,
+   3,
+   16,
+   17,
+   18,
+   19,
+   32,
+   33,
+   34,
+   35,
+   48,
+   49,
+   50,
+   51
+  ],
+  "expected_cached_tokens": 3991552,
+  "expected_query_tokens": 4038656
+ },
+ "hq221k_i8": {
+  "file_rel": "run_root_quarter_221k_int8_golden_control/data32-shared99/hot_quarter_221k.json",
+  "bytes": 10774801,
+  "file_sha256": "3172cb3c2997fdc5f280a47ac5a45acffaf04a29cc3078001dcb68fd5a5b19bc",
+  "name": "hot_quarter_221k",
+  "pcp": 8,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 32,
+  "prompt_sha256": "6e7c22da9c6f30b312782705d9d052165df6d80eb1da4de3eb9730a9207bce3e",
+  "length_hist": {
+   "226304": 8,
+   "512": 24
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.9882022471910112,
+  "shared_long_indices": [
+   0,
+   1,
+   8,
+   9,
+   16,
+   17,
+   24,
+   25
+  ],
+  "expected_cached_tokens": 1801216,
+  "expected_query_tokens": 1822720
+ },
+ "sh254k_bf16": {
+  "file_rel": "run_root_pcp16_sh254k_proxy/data64-shared99/single_hot_254k.json",
+  "bytes": 6332939,
+  "file_sha256": "404673a27e8ff76a3af7c673bab0fcc81f662dd9a152e9c6be8471f37947a210",
+  "name": "single_hot_254k",
+  "pcp": 16,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 64,
+  "prompt_sha256": "3c175d675f8e7800cc75eab03f66f63122e79cf9639e8faf86f53063d7e48be2",
+  "length_hist": {
+   "260096": 4,
+   "512": 60
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.982791586998088,
+  "shared_long_indices": [
+   0,
+   16,
+   32,
+   48
+  ],
+  "expected_cached_tokens": 1052672,
+  "expected_query_tokens": 1071104
+ },
+ "sh254k_i8idx": {
+  "file_rel": "run_root_pcp16_sh254k_int8idx/data64-shared99/single_hot_254k.json",
+  "bytes": 6332939,
+  "file_sha256": "404673a27e8ff76a3af7c673bab0fcc81f662dd9a152e9c6be8471f37947a210",
+  "name": "single_hot_254k",
+  "pcp": 16,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 64,
+  "prompt_sha256": "3c175d675f8e7800cc75eab03f66f63122e79cf9639e8faf86f53063d7e48be2",
+  "length_hist": {
+   "260096": 4,
+   "512": 60
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.982791586998088,
+  "shared_long_indices": [
+   0,
+   16,
+   32,
+   48
+  ],
+  "expected_cached_tokens": 1052672,
+  "expected_query_tokens": 1071104
+ },
+ "sh442k": {
+  "file_rel": "run_root_dp2_single_hot16_long452608_abba/data16-singlehot-442k/single_hot_442k.json",
+  "bytes": 5393699,
+  "file_sha256": "6a4be6b75b14ca83b0a670c41c5351cb0b25c6e789915f2c0059ddd4a784dfd3",
+  "name": "single_hot_442k",
+  "pcp": 8,
+  "seed": 20261014,
+  "model": "glm52",
+  "shared_long_prefix": true,
+  "n_prompts": 16,
+  "prompt_sha256": "0033afcb7ec0d58338893b9be4604586f87006bd86e00e5d4bcbbce2f581e433",
+  "length_hist": {
+   "452608": 2,
+   "512": 14
+  },
+  "cache_mode": "primed_prefix_shared_long",
+  "block_size": 128,
+  "target_ratio": 0.99,
+  "aligned_hit_ratio": 0.9879349046015713,
+  "shared_long_indices": [
+   0,
+   8
+  ],
+  "expected_cached_tokens": 901376,
+  "expected_query_tokens": 912384
+ }
+}

@@ -1,0 +1,36 @@
+{
+  "model_path": "<MODEL_DIR>/glm-5.2-w4a8",
+  "served_model_name": "glm52",
+  "host": "0.0.0.0",
+  "port": 50001,
+  "tp": 2,
+  "pcp": 8,
+  "dp": 1,
+  "pp": 1,
+  "dcp": 1,
+  "visible_devices": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+  "max_model_len": 462848,
+  "max_num_batched_tokens": 8192,
+  "block_size": 128,
+  "gpu_memory_utilization": 0.97,
+  "quantization": "ascend",
+  "kv_cache_dtype": "int8",
+  "enforce_eager": false,
+  "attention_config": {
+    "indexer_kv_dtype": "int8"
+  },
+  "compilation_config": {
+    "cudagraph_mode": "FULL_DECODE_ONLY"
+  },
+  "additional_config": {
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": true,
+      "enable_static_kernel": false
+    },
+    "enable_cpu_binding": true,
+    "enable_flashcomm1": true,
+    "multistream_overlap_shared_expert": true
+  },
+  "speculative_config": null,
+  "kv_cache_memory_bytes": null
+}
