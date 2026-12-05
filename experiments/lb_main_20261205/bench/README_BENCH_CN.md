@@ -22,7 +22,7 @@
 
 1. 两个独立的 16 卡 A3 节点（每场景双节点复刻）。
 2. 可运行该 checkpoint 的软件栈（本报告环境：CANN 9.3 nightly、torch 2.10.0+cpu、torch_npu 2.10.0.post7）。
-3. vLLM `65ada0c40`，vLLM-Ascend `b389a6a2b`（分支 `pcp_decode_load_balance_latest_fix`，基于 `cae9b2175`）。若使用其它 commit，必须同步修改 `code_requirements.json` 并把四个生产文件的 sha256 重钉，否则 `preflight.py` 会拒绝启动。
+3. vLLM `65ada0c40`，vLLM-Ascend `05a6a594c`（分支 `pcp_decode_load_balance_latest_fix`，基于 `cae9b2175`）。若使用其它 commit，必须同步修改 `code_requirements.json` 并把四个生产文件的 sha256 重钉，否则 `preflight.py` 会拒绝启动。
 4. 环境变量 `VLLM_VERSION=0.34.1`（`run_arm.sh` 已设置）。该钉版下**不能**设为 0.34.0，否则版本闸门会误入 legacy 车道。
 5. 数据集已按 `../dataset/DATASET_README_CN.md` 放到 `$RUNROOT/data/<场景键>/<case名>.json`。
 6. 修改 `server_config_*.json` 中的 `model_path`（占位符 `<MODEL_DIR>/glm-5.2-w4a8`）为本机 checkpoint 路径；也可在调用 `preflight.py` 时用 `--model-path` 覆盖。

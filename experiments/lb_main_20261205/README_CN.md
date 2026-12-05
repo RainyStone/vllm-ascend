@@ -48,6 +48,6 @@ lb_main_20261205/
 
 ## 关键约束
 
-- 服务端钉版：vLLM `65ada0c40`、vLLM-Ascend `b389a6a2b`（`pcp_decode_load_balance_latest_fix`，基于 `cae9b2175`）；`VLLM_VERSION=0.34.1`。
+- 服务端钉版：vLLM `65ada0c40`、vLLM-Ascend `05a6a594c`（`pcp_decode_load_balance_latest_fix`，基于 `cae9b2175`）；`VLLM_VERSION=0.34.1`。
 - 数据集由同一 checkpoint 的 tokenizer 与固定种子 `20261014` 生成；换 tokenizer 会导致 `prompt_sha256` 不匹配、绝对 TPS 不可比。
 - 比较时只看同一配对内的 Δ，不跨环境比较绝对 TPS。
