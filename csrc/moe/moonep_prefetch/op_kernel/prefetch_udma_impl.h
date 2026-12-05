@@ -132,7 +132,6 @@ prefetch_weight_kernel_udma(
         reinterpret_cast<__ubuf__ bfloat16_t*>(wqe_local.GetPhyAddr());
     __ubuf__ bfloat16_t* ub =
         reinterpret_cast<__ubuf__ bfloat16_t*>(ub_local.GetPhyAddr());
-    Duplicate(wqe_local, static_cast<bfloat16_t>(0), kUdmaWqeElements);
 
     int64_t active_experts = 0;
     for (int64_t slot = 0; slot < B; ++slot) {
