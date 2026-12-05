@@ -1,5 +1,5 @@
 {
- "vllm_ascend_commit": "7153a4242a0b4d3a98c8a451cc1225b517612bc1",
+ "vllm_ascend_commit": "b389a6a2b2438c97c4027a62c5f3fdcc7121678c",
  "vllm_commit": "65ada0c40e18d1100deee9c3deb351326a309e82",
  "sha256_lf": {
   "vllm_ascend/worker/v2/pcp_manager.py": "54343157ac9c1fbba1bdf343d60a40b42f2c418ac1b4ced54f55f795ea0678d9",
