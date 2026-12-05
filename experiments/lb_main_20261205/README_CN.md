@@ -14,6 +14,10 @@
 3. **实验脚本**：`bench/README_BENCH_CN.md`
    - 服务端/客户端/编排脚本、五个服务配置、钉版指纹；
    - `run_arm.sh` 单臂运行，`run_abba.sh` 双节点 ABBA 编排。
+4. **设计原理与探索过程**：`DESIGN_AND_EXPLORATION_CN.md`（英文版：`DESIGN_AND_EXPLORATION.md`）
+   - 线性 `q·c` 代理、行优先贪心、容量约束、压平护栏的设计动机与取舍；
+   - 从 legacy LB、七场景、MTP、q·c 升级、rebase 归因到 DCP=1 空转根因纠正的完整过程；
+   - 相关实验汇总、适用边界与“如何验证 LB 真的生效”。
 
 ## 最短复现路径
 
@@ -40,6 +44,8 @@ lb_main_20261205/
 ├── README_CN.md                        # 本文件
 ├── REPORT_PCP_LB_MAIN_20261205_CN.md   # 中文实验报告
 ├── REPORT_PCP_LB_MAIN_20261205.md      # 英文实验报告
+├── DESIGN_AND_EXPLORATION_CN.md        # 设计原理与探索过程（中文）
+├── DESIGN_AND_EXPLORATION.md           # 设计原理与探索过程（英文）
 ├── results.json                        # 波级统计
 ├── figures/fig_performance.svg         # 性能对比图
 ├── dataset/                            # 数据集构造与校验

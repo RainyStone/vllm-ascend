@@ -29,6 +29,8 @@ lb_main_20261205/
 ├── README_CN.md                        # 交付包入口
 ├── REPORT_PCP_LB_MAIN_20261205_CN.md   # 本文件（中文）
 ├── REPORT_PCP_LB_MAIN_20261205.md      # 英文版
+├── DESIGN_AND_EXPLORATION_CN.md        # 设计原理与探索过程（中文）
+├── DESIGN_AND_EXPLORATION.md           # 设计原理与探索过程（英文）
 ├── results.json                        # 波级统计（节点已匿名化）
 ├── figures/fig_performance.svg         # 图 1
 ├── dataset/                            # 数据集构造（代码 + 说明 + 指纹 + 校验）
@@ -50,6 +52,8 @@ lb_main_20261205/
     ├── code_requirements.json
     └── PINS.txt
 ```
+
+策略的设计原理、关键取舍与完整探索过程见 `DESIGN_AND_EXPLORATION_CN.md`（英文版 `DESIGN_AND_EXPLORATION.md`）。
 
 ## 1. 被测改动
 

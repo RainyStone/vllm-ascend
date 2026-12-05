@@ -29,6 +29,8 @@ lb_main_20261205/
 ├── README_CN.md                        # deliverable entry point
 ├── REPORT_PCP_LB_MAIN_20261205_CN.md   # Chinese report
 ├── REPORT_PCP_LB_MAIN_20261205.md      # this report
+├── DESIGN_AND_EXPLORATION_CN.md        # design and exploration (Chinese)
+├── DESIGN_AND_EXPLORATION.md           # design and exploration (English)
 ├── results.json                        # wave-level statistics (nodes anonymized)
 ├── figures/fig_performance.svg         # Figure 1
 ├── dataset/                            # dataset construction (code + doc + hashes + verifier)
@@ -50,6 +52,8 @@ lb_main_20261205/
     ├── code_requirements.json
     └── PINS.txt
 ```
+
+The policy rationale, key trade-offs and the full exploration path are in `DESIGN_AND_EXPLORATION.md` (Chinese: `DESIGN_AND_EXPLORATION_CN.md`).
 
 ## 1. Change under test
 
