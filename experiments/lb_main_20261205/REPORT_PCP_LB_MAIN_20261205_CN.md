@@ -53,10 +53,10 @@ lb_main_20261205/
 
 ## 1. 被测改动
 
-- vLLM-Ascend 分支 `lb_latest_fix`（在 `main` 之上 11 个 commit）：8 个负载均衡 commit + 3 个集成修复。
+- vLLM-Ascend 分支 `pcp_decode_load_balance_latest_fix`（在 `main` 之上 11 个 commit）：8 个负载均衡 commit + 3 个集成修复。
 - 基线：`cae9b2175`（实验时的 vLLM-Ascend `main`）。
 - vLLM：`65ada0c40`——该 vLLM-Ascend main 的 `.github/vllm-main-verified.commit`（Main2Main 配对）。
-- 头 commit：`7153a4242`。
+- 头 commit：`b389a6a2b`。
 
 三个修复在当前 `main` 上是必需的（它们不改变策略本身）：
 1. `_iter_rank_chunks` 入口闸门：`dcp_world_size <= 1` → `not is_decode_sharded`——否则在 DCP=1 下计划会被绕过。
@@ -71,7 +71,7 @@ lb_main_20261205/
 | 镜像 | `antsys/vllm:nightly-main-a3-openeuler-20261203142956_aarch64`（CANN 9.3.0） |
 | torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
 | vLLM | 65ada0c40（Main2Main 钉版） |
-| vLLM-Ascend | `lb_latest_fix` @ 7153a4242（base cae9b2175） |
+| vLLM-Ascend | `pcp_decode_load_balance_latest_fix` @ b389a6a2b（base cae9b2175） |
 | `VLLM_VERSION` | 0.34.1（原生车道；该钉版下不能设为 0.34.0） |
 | 前缀缓存 | 开启；block size 128 |
 | Graph 模式 | `FULL_DECODE_ONLY` |
@@ -169,7 +169,7 @@ export RUNROOT="$HOME/lb_run"
 
 # 1) 两仓钉版并安装
 git -C "$VLLM_DIR" checkout 65ada0c40
-git -C "$VLLM_ASCEND_DIR" checkout 7153a4242      # 或 fetch 交付的 lb_latest_fix 分支后 checkout
+git -C "$VLLM_ASCEND_DIR" checkout b389a6a2b      # 或 fetch 交付的 pcp_decode_load_balance_latest_fix 分支后 checkout
 pip install -e "$VLLM_DIR" --no-build-isolation
 pip install -e "$VLLM_ASCEND_DIR" --no-deps --no-build-isolation
 
@@ -198,20 +198,20 @@ BENCH="$BENCH" RUNROOT="$RUNROOT" bash "$BENCH/run_arm.sh" sh221k rr_a round_rob
 - 该钉版要求 `VLLM_VERSION=0.34.1`：vLLM-Ascend 中的版本闸门与 0.34.0 比较，强制设为 0.34.0 会在 post-0.34 API 上误选 legacy 车道。
 
 
-## 附录 A. 被测 commit 栈（`lb_latest_fix`）
+## 附录 A. 被测 commit 栈（`pcp_decode_load_balance_latest_fix`）
 
 ```
-7153a4242 fix: compare dispatch metadata against the effective phase mask
-5c5210e07 fix: build decode plan with the effective prefill-as-decode mask
-41132ed33 fix: decode-balance owners bypassed at DCP=1 (restore not is_decode_sharded gate)
-e4d29d3a7 Fix duplicated get_num_tokens_for_dispatch shadowing after rebase merge
-f8349221c Fix Literal import and planned-owner guard merge after rebase onto main
-1b401eae8 Weight the decode balance proxy by scheduled queries
-e919d58e9 Use attention_work in baseline accumulation after dense proxy removal
-15d19298b Drop the dense decode-balance cost proxy
-8a96e6fa8 Enable decode load balance under PP + speculation
-ae4d6cbc1 Linear indexer proxy and flatten guard for decode load balance
-96cf3cf86 Add decode owner load-balance policy for sharded decode
+b389a6a2b fix: compare dispatch metadata against the effective phase mask
+952af0315 fix: build decode plan with the effective prefill-as-decode mask
+052e010b8 fix: decode-balance owners bypassed at DCP=1 (restore not is_decode_sharded gate)
+5199dffa3 Fix duplicated get_num_tokens_for_dispatch shadowing after rebase merge
+a7f9098b5 Fix Literal import and planned-owner guard merge after rebase onto main
+6b3b4991b Weight the decode balance proxy by scheduled queries
+ba4f5202e Use attention_work in baseline accumulation after dense proxy removal
+5718ba237 Drop the dense decode-balance cost proxy
+b80590731 Enable decode load balance under PP + speculation
+b4989f5d7 Linear indexer proxy and flatten guard for decode load balance
+2c9a7941f Add decode owner load-balance policy for sharded decode
 ```
 
 基线：vLLM-Ascend `main` @ `cae9b2175`；vLLM @ `65ada0c40`。

@@ -53,10 +53,10 @@ lb_main_20261205/
 
 ## 1. Change under test
 
-- vLLM-Ascend branch `lb_latest_fix` (11 commits on top of `main`): 8 load-balance commits + 3 integration fixes.
+- vLLM-Ascend branch `pcp_decode_load_balance_latest_fix` (11 commits on top of `main`): 8 load-balance commits + 3 integration fixes.
 - Base: `cae9b2175` (vLLM-Ascend `main` at experiment time).
 - vLLM: `65ada0c40` — the `.github/vllm-main-verified.commit` of that vLLM-Ascend main (Main2Main pairing).
-- Headline commit: `7153a4242`.
+- Headline commit: `b389a6a2b`.
 
 The three fixes are required on current `main` (they do not change the policy itself):
 1. `_iter_rank_chunks` entry gate: `dcp_world_size <= 1` → `not is_decode_sharded` — otherwise the plan is bypassed at DCP=1.
@@ -71,7 +71,7 @@ The three fixes are required on current `main` (they do not change the policy it
 | Image | `antsys/vllm:nightly-main-a3-openeuler-20261203142956_aarch64` (CANN 9.3.0) |
 | torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
 | vLLM | 65ada0c40 (Main2Main pin) |
-| vLLM-Ascend | `lb_latest_fix` @ 7153a4242 (base cae9b2175) |
+| vLLM-Ascend | `pcp_decode_load_balance_latest_fix` @ b389a6a2b (base cae9b2175) |
 | `VLLM_VERSION` | 0.34.1 (native lane; must not be 0.34.0 for this pin) |
 | Prefix cache | enabled; block size 128 |
 | Graph mode | `FULL_DECODE_ONLY` |
@@ -169,7 +169,7 @@ export RUNROOT="$HOME/lb_run"
 
 # 1) check out the pinned revisions and install
 git -C "$VLLM_DIR" checkout 65ada0c40
-git -C "$VLLM_ASCEND_DIR" checkout 7153a4242      # or fetch the delivered lb_latest_fix branch
+git -C "$VLLM_ASCEND_DIR" checkout b389a6a2b      # or fetch the delivered pcp_decode_load_balance_latest_fix branch
 pip install -e "$VLLM_DIR" --no-build-isolation
 pip install -e "$VLLM_ASCEND_DIR" --no-deps --no-build-isolation
 
@@ -198,20 +198,20 @@ BENCH="$BENCH" RUNROOT="$RUNROOT" bash "$BENCH/run_arm.sh" sh221k rr_a round_rob
 - `VLLM_VERSION=0.34.1` is required with this pin: the version gates in vLLM-Ascend compare against 0.34.0, and forcing 0.34.0 selects the legacy lane against post-0.34 APIs.
 
 
-## Appendix A. Commit stack under test (`lb_latest_fix`)
+## Appendix A. Commit stack under test (`pcp_decode_load_balance_latest_fix`)
 
 ```
-7153a4242 fix: compare dispatch metadata against the effective phase mask
-5c5210e07 fix: build decode plan with the effective prefill-as-decode mask
-41132ed33 fix: decode-balance owners bypassed at DCP=1 (restore not is_decode_sharded gate)
-e4d29d3a7 Fix duplicated get_num_tokens_for_dispatch shadowing after rebase merge
-f8349221c Fix Literal import and planned-owner guard merge after rebase onto main
-1b401eae8 Weight the decode balance proxy by scheduled queries
-e919d58e9 Use attention_work in baseline accumulation after dense proxy removal
-15d19298b Drop the dense decode-balance cost proxy
-8a96e6fa8 Enable decode load balance under PP + speculation
-ae4d6cbc1 Linear indexer proxy and flatten guard for decode load balance
-96cf3cf86 Add decode owner load-balance policy for sharded decode
+b389a6a2b fix: compare dispatch metadata against the effective phase mask
+952af0315 fix: build decode plan with the effective prefill-as-decode mask
+052e010b8 fix: decode-balance owners bypassed at DCP=1 (restore not is_decode_sharded gate)
+5199dffa3 Fix duplicated get_num_tokens_for_dispatch shadowing after rebase merge
+a7f9098b5 Fix Literal import and planned-owner guard merge after rebase onto main
+6b3b4991b Weight the decode balance proxy by scheduled queries
+ba4f5202e Use attention_work in baseline accumulation after dense proxy removal
+5718ba237 Drop the dense decode-balance cost proxy
+b80590731 Enable decode load balance under PP + speculation
+b4989f5d7 Linear indexer proxy and flatten guard for decode load balance
+2c9a7941f Add decode owner load-balance policy for sharded decode
 ```
 
 Base: vLLM-Ascend `main` @ `cae9b2175`; vLLM @ `65ada0c40`.

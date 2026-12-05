@@ -1,4 +1,4 @@
-va=7153a4242 (lb_latest_fix, base cae9b2175)
+va=b389a6a2b (pcp_decode_load_balance_latest_fix, base cae9b2175)
 vllm=65ada0c40
 VLLM_VERSION=0.34.1
 image=nightly-main-a3-openeuler-20261203142956
