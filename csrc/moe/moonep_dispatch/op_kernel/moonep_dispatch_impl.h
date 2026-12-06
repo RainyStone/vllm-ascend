@@ -717,6 +717,9 @@ moonep_dispatch_mxfp8_mte_kernel(
         reinterpret_cast<const __gm__ int32_t*>(dst), hidden_buf, weights_buf,
         tiling.num_valid_tokens, tiling.H, tiling.K, tiling.R, rows, tiling.with_weights != 0,
         core, kMoonEPAivNum, input_scales);
+    // Publish both receive planes before signaling scatter completion to the other ranks.
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     aclshmemx_sync_vec_all();
     const uint32_t hidden = LogicalHidden(tiling.H * sizeof(bf16_t));
     GM_ADDR scale_plane = ScalePlane(hidden_buf, rows, hidden);
