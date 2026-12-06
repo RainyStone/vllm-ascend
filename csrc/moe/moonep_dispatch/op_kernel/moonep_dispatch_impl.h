@@ -690,6 +690,8 @@ moonep_dispatch_kernel(
 
     // Completes the scatter RMA updates and synchronizes all vector cores on
     // every rank before the local duplicate expansion reads the receive buffer.
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     aclshmemx_sync_vec_all();
 
     __gm__ bf16_t* hbuf = reinterpret_cast<__gm__ bf16_t*>(hidden_buf_gm);
