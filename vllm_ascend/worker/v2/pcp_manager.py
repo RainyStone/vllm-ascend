@@ -125,14 +125,7 @@ class PCPDecodePartitionPlan:
     req_ids: tuple[str, ...]
     num_scheduled_tokens: np.ndarray
     is_prefilling_np: np.ndarray
-    # Scheduler counts are cost estimates, not execution sequence lengths.
-    cost_context_lens: np.ndarray
     owner_ranks: np.ndarray
-    per_rank_num_tokens: tuple[int, ...]
-    per_rank_num_decode_reqs: tuple[int, ...]
-    per_rank_num_prefill_segments: tuple[int, ...]
-    # Includes the one zero-token placeholder row of an empty rank.
-    per_rank_num_local_rows: tuple[int, ...]
     max_num_tokens: int
     max_num_local_rows: int
 
@@ -146,7 +139,7 @@ class AscendPCPManager(PCPManager):
     # Maximum fractional excess over the mean attention work per rank.
     decode_balance_flatten_guard_tau: float = 0.10
     _decode_partition_plan: PCPDecodePartitionPlan | None = None
-    # Temporary owners used only while constructing or consuming a plan.
+    # Temporary owners for the chunk iterator during sizing and partitioning.
     _decode_owner_ranks: np.ndarray | None = None
     kv_cache_config: KVCacheConfig | None = None
     _hidden_restore_idx: torch.Tensor | None
@@ -338,48 +331,60 @@ class AscendPCPManager(PCPManager):
         # Snapshot the effective phase mask, including prompt tails that run as
         # decode. The helper can return the original array without an override.
         prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np).copy()
-        computed = cost_context_lens.copy()
         if (
             counts.ndim != 1
             or counts.shape != prefilling.shape
-            or counts.shape != computed.shape
+            or counts.shape != cost_context_lens.shape
             or len(req_ids) != len(counts)
             or np.any(counts < 0)
-            or np.any(computed < 0)
+            or np.any(cost_context_lens < 0)
         ):
             raise ValueError("Invalid PCP decode planning metadata.")
-        owners = self._balance_decode_owners(counts, prefilling, computed)
-        self._decode_owner_ranks = owners
-        try:
-            per_rank_tokens = []
-            per_rank_decodes = []
-            per_rank_prefills = []
-            per_rank_rows = []
-            for rank in range(self.pcp_world_size):
-                chunks = list(self._iter_rank_chunks(rank, counts, prefilling))
-                per_rank_tokens.append(sum(q for _, _, q in chunks))
-                per_rank_prefills.append(sum(bool(prefilling[idx]) for idx, _, _ in chunks))
-                per_rank_decodes.append(len(chunks) - per_rank_prefills[-1])
-                per_rank_rows.append(max(1, len(chunks)))
-        finally:
-            self._decode_owner_ranks = None
+        owners = self._balance_decode_owners(counts, prefilling, cost_context_lens)
+        max_num_tokens, max_num_local_rows = self._get_partition_maxima(counts, prefilling, owners)
         # Keep the dispatch snapshot independent of mutable runner metadata.
-        for values in (counts, prefilling, computed, owners):
+        for values in (counts, prefilling, owners):
             values.setflags(write=False)
         self._decode_partition_plan = PCPDecodePartitionPlan(
             req_ids=tuple(req_ids),
             num_scheduled_tokens=counts,
             is_prefilling_np=prefilling,
-            cost_context_lens=computed,
             owner_ranks=owners,
-            per_rank_num_tokens=tuple(per_rank_tokens),
-            per_rank_num_decode_reqs=tuple(per_rank_decodes),
-            per_rank_num_prefill_segments=tuple(per_rank_prefills),
-            per_rank_num_local_rows=tuple(per_rank_rows),
-            max_num_tokens=max(per_rank_tokens),
-            max_num_local_rows=max(per_rank_rows),
+            max_num_tokens=max_num_tokens,
+            max_num_local_rows=max_num_local_rows,
         )
         self._validate_decode_plan_capacity()
+
+    def _get_partition_maxima(
+        self, counts: np.ndarray, prefilling: np.ndarray, owners: np.ndarray
+    ) -> tuple[int, int]:
+        """Return the peak token and row counts for the planned placement."""
+        if self.shard_decode_requests and not prefilling.any():
+            # Each scheduled decode contributes one row to its owner rank.
+            # Ranks without tokens still need a placeholder row.
+            active = owners >= 0
+            ranks = owners[active]
+            tokens_by_rank = np.zeros(self.pcp_world_size, dtype=np.int64)
+            np.add.at(tokens_by_rank, ranks, counts[active])
+            rows_by_rank = np.bincount(ranks, minlength=self.pcp_world_size)
+            return int(tokens_by_rank.max()), max(1, int(rows_by_rank.max()))
+
+        # Use the partition iterator for prefill segments and replicated
+        # queries so capacity follows the actual layout.
+        self._decode_owner_ranks = owners
+        try:
+            max_tokens = 0
+            max_rows = 1
+            for rank in range(self.pcp_world_size):
+                tokens = rows = 0
+                for _, _, chunk_len in self._iter_rank_chunks(rank, counts, prefilling):
+                    tokens += chunk_len
+                    rows += 1
+                max_tokens = max(max_tokens, tokens)
+                max_rows = max(max_rows, rows)
+        finally:
+            self._decode_owner_ranks = None
+        return max_tokens, max_rows
 
     def get_num_tokens_for_dispatch(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> int:
         """Size dispatch from the same phase classification as partitioning.

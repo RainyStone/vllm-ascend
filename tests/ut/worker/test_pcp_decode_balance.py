@@ -79,14 +79,16 @@ def prepare(manager, contexts, counts=None, prefilling=None):
 class TestDecodeBalance(TestCase):
     def test_hot_half_balances_all_sixteen_ranks(self):
         manager = make_manager(16)
-        prepare(manager, ([32768] * 8 + [512] * 8) * 2)
+        contexts = ([32768] * 8 + [512] * 8) * 2
+        prepare(manager, contexts)
         plan = manager._decode_partition_plan
-        self.assertEqual(plan.per_rank_num_local_rows, (2,) * 16)
+        np.testing.assert_array_equal(np.bincount(plan.owner_ranks, minlength=16), np.full(16, 2))
         work = [0] * 16
-        for c, owner in zip(plan.cost_context_lens, plan.owner_ranks):
-            work[owner] += int(c)
+        for context, owner in zip(contexts, plan.owner_ranks, strict=True):
+            work[owner] += context
         self.assertEqual(work, [33280] * 16)
         self.assertEqual(plan.max_num_tokens, 2)
+        self.assertEqual(plan.max_num_local_rows, 2)
 
     def test_uniform_contexts_keep_round_robin(self):
         manager = make_manager()
@@ -107,21 +109,18 @@ class TestDecodeBalance(TestCase):
         prepare(manager, contexts)
         self.assertFalse(np.array_equal(manager._decode_partition_plan.owner_ranks, rr_owners))
 
-    def test_linear_proxy_ignores_query_lengths_in_placement(self):
-        # The cost of a request is its context alone under uniform q: a huge
-        # query_len on a tiny context must not drive placement, and the plan
-        # still records the real scheduled tokens.
+    def test_mixed_query_capacity_counts_all_scheduled_tokens(self):
         manager = make_manager(factor=2)
-        prepare(manager, [2048, 2048, 1, 1], [1, 1, 64, 64])
+        batch = prepare(manager, [2048, 2048, 1, 1], [1, 1, 64, 64])
         plan = manager._decode_partition_plan
-        self.assertEqual(plan.per_rank_num_decode_reqs, (2, 2))
-        self.assertEqual(plan.per_rank_num_tokens, (65, 65))
-        np.testing.assert_array_equal(plan.cost_context_lens, [2048, 2048, 1, 1])
+        np.testing.assert_array_equal(np.bincount(plan.owner_ranks), [2, 2])
+        for rank in range(manager.pcp_world_size):
+            self.assertEqual(batch.num_scheduled_tokens[plan.owner_ranks == rank].sum(), 65)
+        self.assertEqual(plan.max_num_tokens, 65)
 
     def test_uniform_query_factor_reproduces_plain_context_layout(self):
         # Multiplying every q by the same factor (the MTP verify step, q=k+1)
-        # rescales the proxy by a positive affine factor: the greedy order and
-        # the guard ratio are unchanged, so owners must match the q=1 layout.
+        # scales all costs equally, preserving the greedy order and guard ratio.
         contexts = [1000, 1, 1000, 1, 500, 500, 2, 3]
         manager = make_manager()
         prepare(manager, contexts, [1] * len(contexts))
@@ -140,10 +139,11 @@ class TestDecodeBalance(TestCase):
         # req0: q=1, c=250 -> work 250; req1: q=4, c=500 -> work 2000;
         # req2: q=8, c=250 -> work 2000; req3: q=8, c=500 -> work 4000.
         # RR owners (0,1,0,1): true work 2250 vs 6000 — badly imbalanced.
-        prepare(manager, [250, 500, 250, 500], [1, 4, 8, 8])
+        contexts = [250, 500, 250, 500]
+        prepare(manager, contexts, [1, 4, 8, 8])
         plan = manager._decode_partition_plan
         work = [0, 0]
-        for c, q, owner in zip(plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks):
+        for c, q, owner in zip(contexts, plan.num_scheduled_tokens, plan.owner_ranks, strict=True):
             work[owner] += int(c) * int(q)
         # The greedy flattens the true work: req3 (4000) to rank0, req1/req2
         # (2000 each) split across ranks; rank0 also takes req0 to even rows.
@@ -160,7 +160,8 @@ class TestDecodeBalance(TestCase):
         manager = make_manager(factor=1.5)
         batch = prepare(manager, [5, 4, 4])
         plan = manager._decode_partition_plan
-        self.assertEqual(sorted(plan.per_rank_num_local_rows), [1, 2])
+        self.assertEqual(sorted(np.bincount(plan.owner_ranks)), [1, 2])
+        self.assertEqual(plan.max_num_local_rows, 2)
         self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 2)
         manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
 
@@ -190,7 +191,9 @@ class TestDecodeBalance(TestCase):
             with self.subTest(rows=rows, tokens=tokens):
                 manager = make_manager(rows=rows, tokens=tokens)
                 prepare(manager, [5, 4, 4, 4])
-                self.assertEqual(manager._decode_partition_plan.per_rank_num_local_rows, (2, 2))
+                plan = manager._decode_partition_plan
+                np.testing.assert_array_equal(np.bincount(plan.owner_ranks), [2, 2])
+                self.assertEqual(plan.max_num_local_rows, 2)
         manager = make_manager(rows=16)
         manager._local_block_tables = (np.empty((2, 1)),)
         prepare(manager, [5, 4, 4, 4])
@@ -198,21 +201,26 @@ class TestDecodeBalance(TestCase):
 
     def test_prefill_reserves_segments_and_tokens(self):
         manager = make_manager()
-        prepare(manager, [99999, 4, 1, 4, 1], [8, 1, 1, 1, 1], [True, False, False, False, False])
+        batch = prepare(manager, [99999, 4, 1, 4, 1], [8, 1, 1, 1, 1], [True, False, False, False, False])
         plan = manager._decode_partition_plan
-        self.assertEqual(plan.per_rank_num_prefill_segments, (2, 2))
-        self.assertEqual(plan.per_rank_num_decode_reqs, (2, 2))
-        self.assertEqual(plan.per_rank_num_local_rows, (4, 4))
-        self.assertEqual(plan.per_rank_num_tokens, (6, 6))
+        manager._decode_owner_ranks = plan.owner_ranks
+        for rank in range(manager.pcp_world_size):
+            chunks = list(manager._iter_rank_chunks(rank, batch.num_scheduled_tokens, batch.is_prefilling_np))
+            self.assertEqual(sum(bool(batch.is_prefilling_np[i]) for i, _, _ in chunks), 2)
+            self.assertEqual(len(chunks), 4)
+            self.assertEqual(sum(q for _, _, q in chunks), 6)
+        self.assertEqual((plan.max_num_tokens, plan.max_num_local_rows), (6, 4))
         manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None))
 
     def test_empty_ranks_have_placeholder_rows(self):
-        manager = make_manager(world=4)
-        prepare(manager, [9, 9], [1, 0])
-        plan = manager._decode_partition_plan
-        self.assertEqual(plan.per_rank_num_local_rows, (1, 1, 1, 1))
-        self.assertEqual(plan.per_rank_num_tokens, (1, 0, 0, 0))
-        np.testing.assert_array_equal(plan.owner_ranks, [0, -1])
+        for num_tokens, expected_owner in ((1, 0), (0, -1)):
+            with self.subTest(num_tokens=num_tokens):
+                manager = make_manager(world=4)
+                prepare(manager, [9, 9], [num_tokens, 0])
+                plan = manager._decode_partition_plan
+                self.assertEqual(plan.max_num_local_rows, 1)
+                self.assertEqual(plan.max_num_tokens, num_tokens)
+                np.testing.assert_array_equal(plan.owner_ranks, [expected_owner, -1])
 
     def test_plan_does_not_alias_mutable_inputs(self):
         manager = make_manager()
@@ -225,8 +233,7 @@ class TestDecodeBalance(TestCase):
         self.assertEqual(plan.req_ids[0], "r0")
         self.assertEqual(plan.num_scheduled_tokens[0], 1)
         self.assertFalse(plan.is_prefilling_np[0])
-        self.assertEqual(plan.cost_context_lens[0], 1000)
-        for array in (plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks, plan.is_prefilling_np):
+        for array in (plan.num_scheduled_tokens, plan.owner_ranks, plan.is_prefilling_np):
             with self.assertRaises(ValueError):
                 array[0] = 0
 
@@ -279,7 +286,7 @@ class TestDecodeBalance(TestCase):
         # rank), the two short ones keep row counts tied and take rank order.
         np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
         work = [0, 0]
-        for c, q, owner in zip(plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks):
+        for c, q, owner in zip(batch.num_computed_tokens_np, plan.num_scheduled_tokens, plan.owner_ranks, strict=True):
             work[owner] += int(c) * int(q)
         self.assertEqual(work, [4001, 4001])
         # Verify rows (q = 1 + k) also pass dispatch validation as a decode
@@ -322,14 +329,14 @@ class TestDecodeBalance(TestCase):
                 manager.partition_batch(batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2))
             self.assertIsNone(manager._decode_partition_plan)
 
-    def test_seeded_mixed_batches_preserve_coverage_and_never_worsen_objective(self):
+    def test_seeded_batches_preserve_coverage_and_never_worsen_objective(self):
         rng = np.random.default_rng(17803)
-        for _ in range(120):
+        for case in range(240):
             n = int(rng.integers(1, 33))
             world = int(rng.choice([2, 4, 8, 16]))
             q = rng.integers(0, 9, n)
             c = rng.integers(0, 65536, n)
-            prefill = rng.random(n) < 0.25
+            prefill = rng.random(n) < (0.25 if case % 2 else 0.0)
             manager = make_manager(world, tokens=1024)
             batch = prepare(manager, c, q, prefill)
             plan = manager._decode_partition_plan
@@ -347,10 +354,13 @@ class TestDecodeBalance(TestCase):
                 for i, _, length in rank_chunks:
                     coverage[i] += length
             np.testing.assert_array_equal(coverage, q)
-            self.assertEqual(plan.per_rank_num_tokens, tuple(sum(k for _, _, k in cs) for cs in chunks))
+            expected_tokens = max(sum(q for _, _, q in rank_chunks) for rank_chunks in chunks)
+            expected_rows = max(max(1, len(rank_chunks)) for rank_chunks in chunks)
+            self.assertEqual(plan.max_num_tokens, expected_tokens)
+            self.assertEqual(plan.max_num_local_rows, expected_rows)
             self.assertEqual(
                 manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, prefill),
-                max(plan.per_rank_num_tokens),
+                expected_tokens,
             )
 
     def test_partition_checks_structure_but_allows_corrected_execution_lengths(self):
@@ -427,12 +437,14 @@ class TestBalanceRunner(TestCase):
                         return_value=(original_batch, None),
                     ),
                     patch.object(runner_module, "prepare_flashmla_batch_req_state", return_value=(batch, 1)),
+                    patch.object(manager, "prepare_decode_partition", wraps=manager.prepare_decode_partition) as plan_mock,
                 ):
                     self.assertEqual(runner.gather_batch_req_state(scheduler, False), (batch, 1))
                 plan = manager._decode_partition_plan
                 self.assertEqual(plan.req_ids, tuple(batch.req_ids))
-                np.testing.assert_array_equal(plan.cost_context_lens, [42, 20, 1000, 10])
-                self.assertEqual(plan.cost_context_lens.dtype, np.int64)
+                cost_context_lens = plan_mock.call_args.args[3]
+                np.testing.assert_array_equal(cost_context_lens, [42, 20, 1000, 10])
+                self.assertEqual(cost_context_lens.dtype, np.int64)
                 runner._update_seq_lens_cpu.assert_not_called()
                 runner._can_skip_spec_cpu_length_sync.assert_not_called()
                 runner.num_computed_tokens_event.synchronize.assert_not_called()

@@ -824,7 +824,7 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
         # stays far above the fleet mean), so the layout falls back to
         # round-robin instead of forcing a straggle-free-looking split.
         np.testing.assert_array_equal(plan.owner_ranks, [0, 1, 0, 1])
-        assert plan.per_rank_num_local_rows == (2, 2)
+        assert plan.max_num_local_rows == 2
         assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 2 * query_len
         with (
             patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
