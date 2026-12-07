@@ -162,7 +162,6 @@ class TestDecodeBalance(TestCase):
         plan = manager._decode_partition_plan
         self.assertEqual(sorted(plan.per_rank_num_local_rows), [1, 2])
         self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 2)
-        self.assertEqual(manager.get_num_reqs_for_dispatch(2, 1), 2)
         manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
 
     def test_old_graph_bucket_is_rejected(self):
@@ -457,29 +456,6 @@ class TestBalanceRunner(TestCase):
             prepare(runner.pcp_manager, [1000, 1, 1000, 1])
             raise ValueError("failed")
         self.assertIsNone(runner.pcp_manager._decode_partition_plan)
-
-    def test_dispatch_uses_both_plan_dimensions_and_preserves_dp_kwargs(self):
-        manager = make_manager()
-        prepare(manager, [10000, 8000, 3000, 1000])
-        graph = SimpleNamespace(model_runner=SimpleNamespace(pcp_manager=manager), vllm_config=manager.vllm_config)
-        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1)
-        sync = object()
-        with patch.object(dispatch_module, "_dispatch_cg_and_sync_dp", return_value=(desc, sync)) as dispatch:
-            result = dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 2, 1, 2, 0, allow_skip_drafts=True)
-        self.assertEqual(result, (desc, sync))
-        self.assertEqual(dispatch.call_args.args[1:], (2, 2, 1, 2, 0))
-        self.assertEqual(dispatch.call_args.kwargs, {"allow_skip_drafts": True})
-
-    def test_dispatch_validates_the_final_dp_bucket(self):
-        manager = make_manager()
-        prepare(manager, [10000, 8000, 3000, 1000])
-        graph = SimpleNamespace(model_runner=SimpleNamespace(pcp_manager=manager))
-        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1, 1)
-        with (
-            patch.object(dispatch_module, "_dispatch_cg_and_sync_dp", return_value=(desc, object())),
-            self.assertRaisesRegex(RuntimeError, "token capacity"),
-        ):
-            dispatch_module.dispatch_cg_and_sync_dp(graph, 4, 2, 1, 2, 0)
 
     def test_unplanned_dispatch_keeps_existing_uniform_and_profile_behavior(self):
         for graph, rows, tokens, q, expected_rows in (

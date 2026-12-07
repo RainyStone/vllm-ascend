@@ -407,22 +407,6 @@ class AscendPCPManager(PCPManager):
             return plan.max_num_tokens
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
-    def get_num_reqs_for_dispatch(self, num_tokens: int, uniform_token_count: int | None) -> int:
-        """Return the same plan's local row maximum for graph/DP dispatch."""
-        plan = self._decode_partition_plan
-        assert plan is not None
-        if num_tokens != plan.max_num_tokens:
-            self.clear_decode_partition_plan()
-            raise RuntimeError("PCP dispatch token count does not match the decode plan.")
-        if uniform_token_count is not None and (
-            bool(plan.is_prefilling_np.any())
-            or not np.all(plan.num_scheduled_tokens == uniform_token_count)
-            or plan.max_num_local_rows * uniform_token_count != plan.max_num_tokens
-        ):
-            self.clear_decode_partition_plan()
-            raise RuntimeError("PCP uniform dispatch does not match the decode plan.")
-        return plan.max_num_local_rows
-
     def _get_local_request_capacity(self, num_global_reqs: int) -> int:
         # At most two prefill segments or one decode row per global request.
         # The logical bound also supports metadata-only managers without buffers.

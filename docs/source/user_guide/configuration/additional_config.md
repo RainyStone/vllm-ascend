@@ -268,11 +268,12 @@ the peak's cost, which measured runs show is a net loss at deep sparse
 saturation. This fallback may exceed the average-based budget; physical buffer
 and graph capacities remain mandatory.
 
-The same per-step plan supplies **both token and request maxima** to graph/DP
-dispatch and is then consumed by partitioning. Uneven ownership may select a
-larger captured graph or the upstream non-FULL execution path. Final descriptor
-capacities are checked before preparing inputs; an inconsistent descriptor raises
-an error instead of silently changing placement after dispatch.
+The per-step plan supplies the maximum rank-local token count to graph/DP
+dispatch and the request ownership to partitioning. For uniform decode,
+dispatch derives the rank-local request count from the token count and query
+length. Uneven ownership may select a larger captured graph or the upstream
+non-FULL execution path. Input preparation checks that the selected descriptor
+has enough capacity for the plan.
 
 Scheduler counts can be optimistic during asynchronous speculative decoding.
 They are used only for placement cost: the existing execution-length corrections,
