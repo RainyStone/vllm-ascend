@@ -219,8 +219,12 @@ class TestDecodeBalance(TestCase):
         batch = prepare(manager, [1000, 1000, 1, 1])
         plan = manager._decode_partition_plan
         batch.req_ids[0] = "changed"
+        batch.num_scheduled_tokens[0] = 2
+        batch.is_prefilling_np[0] = True
         batch.num_computed_tokens_np[:] = 0
         self.assertEqual(plan.req_ids[0], "r0")
+        self.assertEqual(plan.num_scheduled_tokens[0], 1)
+        self.assertFalse(plan.is_prefilling_np[0])
         self.assertEqual(plan.cost_context_lens[0], 1000)
         for array in (plan.cost_context_lens, plan.num_scheduled_tokens, plan.owner_ranks, plan.is_prefilling_np):
             with self.assertRaises(ValueError):

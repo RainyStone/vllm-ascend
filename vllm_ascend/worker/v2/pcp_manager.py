@@ -143,10 +143,7 @@ class AscendPCPManager(PCPManager):
     vllm_config: VllmConfig
     decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
     decode_balance_token_factor: float = 1.5
-    # load_balance keeps a layout only when it truly flattens the fleet: the
-    # worst per-rank scan may exceed the fleet mean by at most this fraction.
-    # Measured runs flip sign on this: hot_quarter_245k lands at ratio ~1.02
-    # (+4.0% TPS), single_hot_254k stays at ~3.9 after rebalancing (-2.96%).
+    # Maximum fractional excess over the mean attention work per rank.
     decode_balance_flatten_guard_tau: float = 0.10
     _decode_partition_plan: PCPDecodePartitionPlan | None = None
     # Temporary owners used only while constructing or consuming a plan.
@@ -305,11 +302,8 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
-    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
-    # TODO: Remove replicated_requests once the paired vLLM includes #52162.
-    # Keep _iter_rank_chunks' planned-owner path until upstream can consume
-    # a precomputed owner map instead of deriving round-robin ownership.
+    # TODO: Move PCP+DCP short-prefill replication and tail balancing into
+    # upstream vLLM's PCPManager.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
         if self.dcp_world_size <= 1:
             return super().replicated_requests(num_scheduled_tokens, is_prefilling)
@@ -341,11 +335,9 @@ class AscendPCPManager(PCPManager):
         if not self.decode_balance_enabled:
             return
         counts = num_scheduled_tokens.copy()
-        # Plan with the same effective phase mask that partition_batch uses:
-        # upstream may reclassify one-token prompt tails as decode work via
-        # _dispatch_prefill_runs_as_decode_np after this snapshot is taken.
-        # The helper is idempotent when the mask was already applied.
-        prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        # Snapshot the effective phase mask, including prompt tails that run as
+        # decode. The helper can return the original array without an override.
+        prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np).copy()
         computed = cost_context_lens.copy()
         if (
             counts.ndim != 1
@@ -485,23 +477,11 @@ class AscendPCPManager(PCPManager):
                     raise RuntimeError("PCP FULL graph global request capacity is smaller than the decode plan.")
 
     def _balance_decode_owners(self, counts: np.ndarray, prefilling: np.ndarray, computed: np.ndarray) -> np.ndarray:
-        """Balance decode attention work under request and token constraints.
+        """Place decode requests by estimated attention work within rank capacity.
 
-        Allow request counts to vary within local row capacity. Candidate token
-        counts are bounded by a factor of the global per-rank average and local
-        buffers. Dispatch reads both plan dimensions, including any larger FULL
-        graph demand. An infeasible budget keeps the round-robin layout instead.
-        Prefill tokens reserve capacity but contribute no attention work.
-        Only CPU metadata is read; the runner prepares one plan per step.
-
-        The greedy pass balances (rows, weighted context scan) in lexicographic
-        order: even local row counts keep FULL graph buckets uniform, and the
-        weighted context sum tracks the indexer c-scan that dominates real
-        decode attention cost. A layout is kept only if it lowers the maximum
-        per-rank scan to near the fleet mean (within the guard fraction);
-        layouts that still leave one rank far above average — measured runs
-        show those pay the spread tax without removing the straggler — fall
-        back to round-robin.
+        Prefill chunks reserve rows and tokens. Greedy placement prefers ranks
+        with fewer decode rows, breaking ties by their estimated work. Keep
+        round-robin if placement fails or the new peak is too high.
         """
         decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
         round_robin = np.full(len(counts), -1, dtype=np.int32)
@@ -528,14 +508,8 @@ class AscendPCPManager(PCPManager):
             return round_robin
         attention_work: dict[int, int] = {}
         baseline_attention_work = [0] * self.pcp_world_size
-        # Proxy per decode request: each of its q scheduled queries scans all c
-        # visible KV positions, so attention work scales with q*c. With uniform
-        # q (plain decode q=1 or GLM MTP verify q=k+1) the shared factor cancels
-        # in both the greedy order and the guard ratio, reproducing the pure
-        # c-scan layout; with mixed q (draft trimming, finishing requests) it
-        # keeps the guard honest instead of reading a proxy-flattened layout as
-        # balanced. Python integers avoid overflow for long contexts and large
-        # chunks.
+        # Each of q scheduled queries scans c context positions in the indexer.
+        # Use Python integers to avoid overflow when multiplying q and c.
         for req_idx in decode_indices.tolist():
             attention_work[req_idx] = int(counts[req_idx]) * int(computed[req_idx])
             owner = int(round_robin[req_idx])
@@ -572,12 +546,8 @@ class AscendPCPManager(PCPManager):
             rank_query_tokens[owner] += query_len
             rank_attention_work[owner] += attention_work[req_idx]
 
-        # Capacity-constrained greedy assignment is a heuristic. Keep the
-        # existing order unless the maximum decode attention work drops to
-        # near the fleet mean. Total proxy work is invariant to placement, so
-        # flattening always raises the per-rank mean; a new max still far
-        # above that mean means the peak could not actually be removed and
-        # every rank just paid part of it (the measured single_hot loss).
+        # The total work and its mean are fixed. Require a lower peak than
+        # round-robin and keep it within the configured distance of the mean.
         flatten_guard = 1.0 + self.decode_balance_flatten_guard_tau
         if max(rank_attention_work) >= max(baseline_attention_work):
             return round_robin
@@ -588,13 +558,8 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
-        """Split prefills upstream-style and use planned owners, or round-robin.
-
-        Only scheduled decodes count toward the fallback round-robin order.
-        Planned ownership may change between steps because KV
-        and hidden states are gathered back to every PCP rank.
-        """
-        if not self.is_decode_sharded:
+        """Preserve PCP+DCP prefill balancing and apply planned decode owners."""
+        if self.dcp_world_size <= 1 and not self.is_decode_sharded:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
 

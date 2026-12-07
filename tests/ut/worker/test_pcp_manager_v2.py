@@ -275,14 +275,19 @@ def test_factory_partition_decode_ownership(pcp_size, stack_dcp, kpool, query_le
             assert not local.seq_lens_cpu_upper_bound.any()
 
 
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
 @pytest.mark.parametrize(
     "length,expected_chunks,expected_charge,expected_peak",
     [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
 )
-def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(length, expected_chunks, expected_charge, expected_peak):
+def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(
+    length, expected_chunks, expected_charge, expected_peak, balance_policy
+):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
     manager = _make_factory_pcp_manager(config, 0)
+    manager.decode_balance_policy = balance_policy
+    assert not manager.decode_balance_enabled
     counts = np.array([length], dtype=np.int32)
     prefilling = np.array([True])
     assert manager.get_num_tokens_for_dispatch(counts, prefilling) == expected_peak
