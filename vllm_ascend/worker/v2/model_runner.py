@@ -1081,14 +1081,6 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
-        if (
-            self.pcp_manager is not None
-            and self.pcp_manager._decode_partition_plan is not None
-            and batch_desc.cg_mode != CUDAGraphMode.FULL
-        ):
-            # Non-FULL dispatch describes local rows (including two segments
-            # per prefill), not the global input request-array extent.
-            graph_num_reqs = None
         global_graph_num_reqs = (
             self.pcp_manager.get_global_graph_num_reqs(batch_desc) if self.pcp_manager is not None else None
         )

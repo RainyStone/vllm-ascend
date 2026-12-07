@@ -2031,18 +2031,31 @@ def test_prepare_inputs_common_path():
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
 
-@pytest.mark.parametrize("full_graph", [False, True])
-def test_prepare_inputs_separates_planned_local_rows_from_global_request_arrays(full_graph):
+@pytest.mark.parametrize(
+    ("mode", "dispatch_num_reqs", "dispatch_num_tokens", "has_prefill", "expected_tokens"),
+    [
+        pytest.param(CUDAGraphMode.NONE, 1, 2, False, 4, id="eager-local-rows"),
+        pytest.param(CUDAGraphMode.NONE, 2, 4, True, 4, id="eager-global-rows"),
+        pytest.param(CUDAGraphMode.PIECEWISE, None, 6, True, 6, id="piecewise"),
+        pytest.param(CUDAGraphMode.FULL, 3, 6, False, 8, id="full"),
+    ],
+)
+def test_prepare_inputs_validates_dispatch_and_sizes_global_request_arrays(
+    mode, dispatch_num_reqs, dispatch_num_tokens, has_prefill, expected_tokens
+):
+    full_graph = mode == CUDAGraphMode.FULL
     runner, scheduler, state, desc = _prepare_inputs_runner(full_cg=full_graph)
-    desc.num_reqs = 3
-    desc.num_tokens = 6
+    desc.cg_mode = mode
+    desc.num_reqs = dispatch_num_reqs
+    desc.num_tokens = dispatch_num_tokens
+    state.has_prefill = has_prefill
+    state.is_prefilling_np[:] = has_prefill
+    state.decode_graph_eligible = not has_prefill
+    if not has_prefill:
+        state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
     if full_graph:
         desc.uniform_token_count = 2
-        state.has_prefill = False
-        state.is_prefilling_np[:] = False
-        state.decode_graph_eligible = True
     manager = SimpleNamespace(
-        _decode_partition_plan=object(),
         validate_decode_dispatch=Mock(),
         get_global_graph_num_reqs=Mock(return_value=4 if full_graph else None),
         partition_batch=Mock(side_effect=lambda batch, descriptor: batch),
@@ -2052,10 +2065,9 @@ def test_prepare_inputs_separates_planned_local_rows_from_global_request_arrays(
     assert out is batch
     manager.validate_decode_dispatch.assert_called_once_with(desc)
     manager.partition_batch.assert_called_once_with(batch, desc)
-    # FULL expands to the global graph capacity. Non-FULL local segment rows
-    # must not expand the global request metadata (two actual requests here).
+    # Retain the two global requests or pad to the global FULL graph capacity.
     assert batch.constructor_kwargs["num_reqs_after_padding"] == (4 if full_graph else 2)
-    assert batch.constructor_kwargs["num_tokens_after_padding"] == (8 if full_graph else 6)
+    assert batch.constructor_kwargs["num_tokens_after_padding"] == expected_tokens
 
 
 @pytest.mark.parametrize("enabled", [True, False])
