@@ -447,16 +447,6 @@ class TestBalanceRunner(TestCase):
                 runner.gather_batch_req_state(SimpleNamespace(scheduled_spec_decode_tokens={"a": [1]}), dummy)
             self.assertIsNone(manager._decode_partition_plan)
 
-    def test_scope_clears_old_and_failed_plans(self):
-        runner = NPUModelRunner.__new__(NPUModelRunner)
-        runner.pcp_manager = make_manager()
-        prepare(runner.pcp_manager, [1000, 1, 1000, 1])
-        with self.assertRaisesRegex(ValueError, "failed"), runner._pcp_decode_plan_scope():
-            self.assertIsNone(runner.pcp_manager._decode_partition_plan)
-            prepare(runner.pcp_manager, [1000, 1, 1000, 1])
-            raise ValueError("failed")
-        self.assertIsNone(runner.pcp_manager._decode_partition_plan)
-
     def test_unplanned_dispatch_keeps_existing_uniform_and_profile_behavior(self):
         for graph, rows, tokens, q, expected_rows in (
             (SimpleNamespace(vllm_config=make_manager().vllm_config), 4, 2, 1, 2),

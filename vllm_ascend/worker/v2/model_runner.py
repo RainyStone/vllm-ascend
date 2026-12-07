@@ -20,7 +20,7 @@
 import inspect
 import logging
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -894,7 +894,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context, self._pcp_decode_plan_scope():
+        with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -1003,19 +1003,10 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
-    @contextmanager
-    def _pcp_decode_plan_scope(self):
-        manager = self.pcp_manager
-        if manager is not None:
-            manager.clear_decode_partition_plan()
-        try:
-            yield
-        finally:
-            if manager is not None:
-                manager.clear_decode_partition_plan()
-
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         if self.pcp_manager is not None:
+            # A step that fails before partitioning can leave its plan behind.
+            # Clear it before collecting request state for the current step.
             self.pcp_manager.clear_decode_partition_plan()
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if self.pcp_manager is not None:

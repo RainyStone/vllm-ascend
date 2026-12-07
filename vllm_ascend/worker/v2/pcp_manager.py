@@ -772,8 +772,9 @@ class AscendPCPManager(PCPManager):
                 self._decode_owner_ranks = plan.owner_ranks
             local_batch = super().partition_batch(partition_input, batch_desc)
         finally:
-            # Never re-plan after dispatch. Retain upstream's stored local
-            # layout for draft prefill; only discard temporary planning state.
+            # The plan and owner map belong to this step. Clear them on
+            # success and on validation or partitioning failure.
+            # Draft prefill reuses the stored local layout.
             self.clear_decode_partition_plan()
         assert isinstance(local_batch, AscendInputBatch)
         self._global_batch = input_batch
