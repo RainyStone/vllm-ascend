@@ -520,6 +520,16 @@ class AscendPCPManager(PCPManager):
             owner = int(round_robin[req_idx])
             baseline_attention_work[owner] += attention_work[req_idx]
 
+        baseline_peak = max(baseline_attention_work)
+        total_work = sum(baseline_attention_work)
+        guard_limit = (1.0 + self.decode_balance_flatten_guard_tau) * total_work / self.pcp_world_size
+        # The peak is at least the largest whole request and the rounded-up
+        # mean. If that lower bound fails either guard, no placement can pass.
+        mean_ceiling = (total_work + self.pcp_world_size - 1) // self.pcp_world_size
+        peak_lower_bound = max(max(attention_work.values()), mean_ceiling)
+        if peak_lower_bound >= baseline_peak or peak_lower_bound > guard_limit:
+            return round_robin
+
         rank_query_tokens = [0] * self.pcp_world_size
         rank_decode_reqs = [0] * self.pcp_world_size
         rank_attention_work = [0] * self.pcp_world_size
@@ -551,12 +561,8 @@ class AscendPCPManager(PCPManager):
             rank_query_tokens[owner] += query_len
             rank_attention_work[owner] += attention_work[req_idx]
 
-        # The total work and its mean are fixed. Require a lower peak than
-        # round-robin and keep it within the configured distance of the mean.
-        flatten_guard = 1.0 + self.decode_balance_flatten_guard_tau
-        if max(rank_attention_work) >= max(baseline_attention_work):
-            return round_robin
-        if max(rank_attention_work) > flatten_guard * sum(rank_attention_work) / self.pcp_world_size:
+        peak = max(rank_attention_work)
+        if peak >= baseline_peak or peak > guard_limit:
             return round_robin
         return owners
 

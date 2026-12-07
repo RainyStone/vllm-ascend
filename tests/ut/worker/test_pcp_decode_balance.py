@@ -79,6 +79,7 @@ def prepare(manager, contexts, counts=None, prefilling=None):
 class TestDecodeBalance(TestCase):
     def test_hot_half_balances_all_sixteen_ranks(self):
         manager = make_manager(16)
+        manager.decode_balance_flatten_guard_tau = 0.0
         contexts = ([32768] * 8 + [512] * 8) * 2
         prepare(manager, contexts)
         plan = manager._decode_partition_plan
@@ -92,17 +93,20 @@ class TestDecodeBalance(TestCase):
 
     def test_uniform_contexts_keep_round_robin(self):
         manager = make_manager()
-        prepare(manager, [512] * 6)
+        with patch.object(pcp_module, "sorted", create=True) as sort_requests:
+            prepare(manager, [512] * 6)
+        sort_requests.assert_not_called()
         np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0, 1, 0, 1])
 
     def test_flatten_guard_rejects_unshavable_single_hot(self):
-        # Round-robin stacks all longs on rank 0. Rebalancing spreads them but
-        # leaves the fleet mean far below the new maximum: the guard falls back
-        # to round-robin, while a wide-open guard accepts the spread layout.
+        # A single long request costs more than the default guard allows on
+        # any rank. A wider guard still lets the greedy search spread them.
         contexts = [50, 1, 1, 1] * 3
         rr_owners = np.arange(12) % 4
         manager = make_manager(4)
-        prepare(manager, contexts)
+        with patch.object(pcp_module, "sorted", create=True) as sort_requests:
+            prepare(manager, contexts)
+        sort_requests.assert_not_called()
         np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, rr_owners)
         manager = make_manager(4)
         manager.decode_balance_flatten_guard_tau = 10.0
