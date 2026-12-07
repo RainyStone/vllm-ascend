@@ -390,7 +390,7 @@ class TestDecodeBalance(TestCase):
 
 
 class TestBalanceRunner(TestCase):
-    def test_gather_uses_scheduler_counts_after_reorder_without_device_sync(self):
+    def test_gather_indexes_cpu_counts_after_reorder_without_device_sync(self):
         for speculative in (False, True):
             for skip_sync in (False, True):
                 manager = make_manager()
@@ -401,30 +401,38 @@ class TestBalanceRunner(TestCase):
                 runner.adaptive_verification = None
                 runner._update_seq_lens_cpu = Mock(side_effect=AssertionError("cost must not sync device lengths"))
                 runner._can_skip_spec_cpu_length_sync = Mock(return_value=skip_sync)
-                runner.req_states = SimpleNamespace(num_computed_tokens_np=np.array([999] * 4))
+                runner.num_computed_tokens_event = Mock()
+                cpu_counts = [10, 0, 42, 1000, 0, 20]
+                runner.req_states = SimpleNamespace(num_computed_tokens_np=np.array(cpu_counts, dtype=np.int32))
+                original_batch = make_gather_batch_state(4, has_prefill=True)
+                original_batch.req_ids = ["a", "b", "c", "new"]
+                original_batch.idx_mapping_np = np.array([0, 3, 5, 2], dtype=np.intp)
                 batch = SimpleNamespace(
                     req_ids=["new", "c", "b", "a"],
+                    idx_mapping_np=np.array([2, 5, 3, 0], dtype=np.intp),
                     num_scheduled_tokens=np.ones(4, dtype=np.int32),
                     is_prefilling_np=np.zeros(4, dtype=np.bool_),
                 )
                 scheduler = SimpleNamespace(
-                    scheduled_new_reqs=[SimpleNamespace(req_id="new", num_computed_tokens=42)],
-                    scheduled_cached_reqs=SimpleNamespace(req_ids=["a", "b", "c"], num_computed_tokens=[10, 1000, 20]),
                     scheduled_spec_decode_tokens={"b": [1]} if speculative else {},
                 )
                 with (
                     patch.object(
                         GPUModelRunner,
                         "gather_batch_req_state",
-                        return_value=(make_gather_batch_state(4, has_prefill=True), None),
+                        return_value=(original_batch, None),
                     ),
                     patch.object(runner_module, "prepare_flashmla_batch_req_state", return_value=(batch, 1)),
                 ):
                     self.assertEqual(runner.gather_batch_req_state(scheduler, False), (batch, 1))
-                np.testing.assert_array_equal(manager._decode_partition_plan.cost_context_lens, [42, 20, 1000, 10])
+                plan = manager._decode_partition_plan
+                self.assertEqual(plan.req_ids, tuple(batch.req_ids))
+                np.testing.assert_array_equal(plan.cost_context_lens, [42, 20, 1000, 10])
+                self.assertEqual(plan.cost_context_lens.dtype, np.int64)
                 runner._update_seq_lens_cpu.assert_not_called()
                 runner._can_skip_spec_cpu_length_sync.assert_not_called()
-                np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, [999] * 4)
+                runner.num_computed_tokens_event.synchronize.assert_not_called()
+                np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, cpu_counts)
 
     def test_dummy_adaptive_and_disabled_paths_do_not_plan(self):
         for dummy, adaptive, policy in (

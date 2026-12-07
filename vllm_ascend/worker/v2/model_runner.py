@@ -1033,15 +1033,11 @@ class NPUModelRunner(GPUModelRunner):
             and self.pcp_manager.decode_balance_enabled
             and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
         ):
-            # Scheduler counts are shared across PCP ranks, even when async
-            # speculation makes them optimistic. Use them only for cost; keep
-            # the existing device-length correction in prepare_inputs intact.
-            # No device copy, event wait or collective is added for planning.
-            cached = scheduler_output.scheduled_cached_reqs
-            contexts = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
-            contexts.update((req.req_id, req.num_computed_tokens) for req in scheduler_output.scheduled_new_reqs)
-            cost_context_lens = np.fromiter(
-                (contexts[req_id] for req_id in batch_state.req_ids), dtype=np.int64, count=len(batch_state.req_ids)
+            # Read the scheduler-populated CPU counts in the final batch order.
+            # Async speculation can make them optimistic, so use them only for
+            # cost. Input preparation still uses the corrected device lengths.
+            cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np].astype(
+                np.int64, copy=False
             )
             self.pcp_manager.prepare_decode_partition(
                 batch_state.req_ids,
