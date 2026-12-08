@@ -106,19 +106,8 @@
           "format_match_mode": "FormatAgnostic"
         },
         {
-          "name": "bandwidth_scratch",
-          "index": 3,
-          "dtype": "uint8",
-          "format": "ND",
-          "paramType": "optional",
-          "shape": [
-            -2
-          ],
-          "format_match_mode": "FormatAgnostic"
-        },
-        {
           "name": "normalized_dst",
-          "index": 4,
+          "index": 3,
           "dtype": "uint8",
           "format": "ND",
           "paramType": "optional",
@@ -241,19 +230,8 @@
           "format_match_mode": "FormatAgnostic"
         },
         {
-          "name": "bandwidth_scratch",
-          "index": 3,
-          "dtype": "uint8",
-          "format": "ND",
-          "paramType": "optional",
-          "shape": [
-            -2
-          ],
-          "format_match_mode": "FormatAgnostic"
-        },
-        {
           "name": "normalized_dst",
-          "index": 4,
+          "index": 3,
           "dtype": "uint8",
           "format": "ND",
           "paramType": "optional",

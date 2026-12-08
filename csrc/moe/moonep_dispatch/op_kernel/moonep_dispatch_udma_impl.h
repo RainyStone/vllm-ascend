@@ -75,26 +75,10 @@ constexpr uint32_t kDispatchGroupsPerFrame =
 constexpr uint32_t kTwoFrameDispatchWorldSize =
     kDispatchFrameCount * kDispatchRanksPerFrame;
 
-enum class DispatchGroupSchedule : uint32_t {
-    // Keep PR 44's original half-world mapping for every supported world size.
-    Legacy = 0,
-    // Four rounds to one frame, then four rounds to the other frame.
-    Staged = 1,
-    // Alternate local/remote frame on every round while retaining a bijective
-    // source-group -> destination-group mapping.
-    Alternating = 2,
-};
-
-// Compile-time schedule selection; changing it requires rebuilding the kernel.
-// Staged/Alternating affect exactly 128P. Other supported sizes always retain
-// the Legacy mapping. Default to Staged so 128P uses frame-local groups.
-constexpr DispatchGroupSchedule kDispatchGroupSchedule =
-    DispatchGroupSchedule::Staged;
 constexpr int64_t kPeerSyncFlagBytes = 512;
 constexpr int64_t kPeerSyncSlotBytes = kMaxCreatedUdmaQpCount * kPeerSyncFlagBytes;
 constexpr int64_t kRankSyncSlotBytes = kMaxDispatchGroupWidth * kPeerSyncSlotBytes;
 constexpr uint32_t kMaxDispatchAivCount = 32;
-constexpr bool kEnableParallelTokenWeight = true;
 constexpr int64_t kGroupSyncFlagBytes = 512;
 constexpr uint32_t kGroupSyncRoundCount = 4;
 constexpr uint32_t kGroupSyncPhasesPerGroup = 2;
@@ -231,32 +215,18 @@ __aicore__ inline bool CanUseGroupFlowControl(int32_t world_size, int64_t aiv_co
 
 __aicore__ inline bool UseTwoFrameDispatchSchedule(int32_t world_size)
 {
-    return kDispatchGroupSchedule != DispatchGroupSchedule::Legacy &&
-        world_size == static_cast<int32_t>(kTwoFrameDispatchWorldSize);
+    return world_size == static_cast<int32_t>(kTwoFrameDispatchWorldSize);
 }
 
-// 将 128P 的八轮拆成“是否翻转目标框”和“框内子轮次”。两种策略只改变二者的交错顺序：
-//   Alternating: frame_toggle = 0,1,0,1,...; subround = 0,0,1,1,2,2,3,3.
-//   Staged     : frame_toggle = 0,0,0,0,1,1,1,1; subround = 0,1,2,3,0,1,2,3.
-// 参数 group 表示当前逻辑发送轮次（0..7），不是源/目标红框 group 的编号。
-// frame_toggle 还要和下方的 source_group_side 组合，单独的 0/1 不直接等价于本框/跨框。
-// 这里不引入全局 barrier，仍沿用 PR 44 的 completion/credit 链，各 active AIV 异步推进。
+// The 128-rank schedule runs four subrounds per destination frame.
 __aicore__ inline uint32_t GetDispatchFrameToggle(uint32_t group)
 {
-    if constexpr (kDispatchGroupSchedule == DispatchGroupSchedule::Alternating) {
-        // 轮次奇偶位作为 frame_toggle，使目标框逐轮交替。
-        return group % kDispatchFrameCount;
-    }
     // 每四轮切换一次 frame_toggle，使同一目标框连续处理四个框内子轮次。
     return group / kDispatchGroupsPerFrame;
 }
 
 __aicore__ inline uint32_t GetDispatchFrameSubround(uint32_t group)
 {
-    if constexpr (kDispatchGroupSchedule == DispatchGroupSchedule::Alternating) {
-        // 每相邻两轮共用一个 subround，仅切换 frame_toggle。
-        return group / kDispatchFrameCount;
-    }
     // 每四轮依次枚举 subround 0..3，然后在另一个 frame_toggle 下重复。
     return group % kDispatchGroupsPerFrame;
 }
@@ -1255,11 +1225,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
                 udma_wqe, local_copy_buffer, slot_select_buffer);
         }
 
-        // The normal path overlaps auxiliary work with remote sends.
-        if constexpr (!DispatchMoonep::kEnableParallelTokenWeight) {
-            aclshmemx_sync_vec_all();
-        }
-
+        // Auxiliary workers can copy local rows and scatter scales while peers send remote tokens.
         if (auxiliary_worker) {
             const uint32_t row_bytes = FusedMxfp8 ? logical_hidden : hidden_dim * sizeof(DispatchMoonep::DataType);
             GM_ADDR scale_plane = FusedMxfp8 ? ScalePlane(hidden_buf_gm, nvs_slots, logical_hidden) : nullptr;

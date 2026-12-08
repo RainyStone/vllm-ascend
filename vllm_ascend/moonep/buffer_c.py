@@ -13,9 +13,7 @@ from ._C import (
     acl_dist_alloc,
     acl_dist_map,
     acl_shmem_ptr,
-    acl_shmem_init,
     acl_shmem_get_unique_id,
-    acl_shmem_init_uid,
     acl_shmem_finalize,
     # CANN VMM（aclrt* 物理分配 + shareable VA）
     acl_vmm_granularity,
@@ -76,20 +74,8 @@ def _chunk_nbytes(chunk_shape, dtype: torch.dtype) -> int:
 
 
 # ---------------------------------------------------------------------------
-# shmem 初始化 / 终结（UID bootstrap）
+# Buffer-backed SHMEM lifecycle
 # ---------------------------------------------------------------------------
-
-def shmem_init(group=None, mem_size: int = None) -> None:
-    """[已移除] 遗留的 UID+``local_mem_size`` 对称堆初始化。
-
-    当前只支持 buffer-backed 初始化（``ShmemRuntime.init_with_buffer`` →
-    ``shmem_init_with_buffer``）。遗留路径与本进程的 buffer-backed 堆互斥
-    （会触发二次 init），因此保留符号但显式报错，避免误用被 _C 的幂等检查静默吞掉。
-    """
-    raise RuntimeError(
-        "legacy UID bootstrap shmem init (local_mem_size) 已移除：仅支持 "
-        "buffer-backed ShmemRuntime.init_with_buffer（PR-653）")
-
 
 def shmem_finalize() -> int:
     """Finalize the shmem symmetric heap and return the native status code.

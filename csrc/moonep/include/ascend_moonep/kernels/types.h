@@ -8,12 +8,6 @@ namespace ascend_moonep {
 // kernels do not redefine a file-local kMoonEPAivNum.
 inline constexpr uint32_t kMoonEPAivNum = 32;
 inline constexpr uint32_t kMoonEPUdmaCombineQpCount = 2;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthScratchAlign = 64;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthStatsStride = 8;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthStatsElems =
-    kMoonEPAivNum * kMoonEPUdmaCombineBandwidthStatsStride;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthScratchBytes =
-    kMoonEPUdmaCombineBandwidthStatsElems * sizeof(int64_t);
 
 struct alignas(8) MoonEPCombineTilingData {
     uint32_t rank;              // current rank

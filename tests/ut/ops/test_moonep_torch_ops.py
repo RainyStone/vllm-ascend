@@ -45,7 +45,7 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
         assert not hasattr(torch.ops._moonep_runtime, "communication_state")
 
         from vllm_ascend import moonep
-        assert moonep.ShmemInstance is not None
+        assert moonep.ShmemRuntime is not None
         assert len(shmem_paths()) == 1
         try:
             torch.ops._moonep_runtime.communication_state()
@@ -110,7 +110,7 @@ def test_launchers_use_registered_schemas(native_ops, monkeypatch, udma):
                                      1, 1, 1, 1, 1, 1, 8, 0, 1, local_counts=None)
         launchers.launch_dispatch_op(hidden, None, ids, ids, ids, ids, hidden, None, sync, 1, 1, 1, 1, 1, 0)
         launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, hidden if udma else None, None, plan)
-        assert launchers.launch_prefetch(home, slots, ids, 8) is slots
+        assert launchers.launch_prefetch(home, slots, ids) is slots
     assert [call[0] for call in capture.calls] == [
         native_ops.moonep_planning.default, native_ops.moonep_dispatch.default,
         native_ops.moonep_dispatch.mxfp8, native_ops.moonep_prefetch.default,
@@ -141,8 +141,9 @@ def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
     assert all(op == native_ops.moonep_combine_weighted.default for op, _ in capture.calls)
     args4, args8, args4_again = [args for _, args in capture.calls[1:]]
     assert all(args[-2] is sync for args in (args4, args8, args4_again))
-    assert args4[-1].numel() == native_ops.moonep_combine_workspace_bytes(4, 32, 1, 1)
-    assert args8[-1].numel() == native_ops.moonep_combine_workspace_bytes(8, 32, 1, 1)
+    bytes_per_route = hidden.size(1) * hidden.element_size() + ids.element_size()
+    assert args4[-1].numel() == 4 * bytes_per_route
+    assert args8[-1].numel() == 8 * bytes_per_route
     assert args4_again[-1] is args8[-1]
     stream.synchronize.assert_called_once()
     stage.destroy()

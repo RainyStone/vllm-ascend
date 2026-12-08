@@ -34,7 +34,7 @@ void LaunchMoonEPCombineWeightedKernel(
     const at::Tensor unused;
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
         hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
-        buf_dup_counts, launch_config, buf_hidden_sk_out, unused, unused, unused, unused);
+        buf_dup_counts, launch_config, buf_hidden_sk_out, unused, unused, unused);
 }
 
 void CheckSameDevice(
@@ -93,7 +93,6 @@ void MoonEPCombineWeighted(
     TORCH_CHECK(hidden_sk_out.scalar_type() == torch::kBFloat16 &&
                 hidden_sk_out.dim() == 2 && hidden_sk_out.size(0) == S &&
                 hidden_sk_out.size(1) == H, "hidden_sk_out must be bf16 [S,H]");
-    // Same layout and old ABI, with no repurposing of reserved or with_weight.
     MoonEPCombineTilingData tiling{};
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.world_size = static_cast<uint32_t>(R);

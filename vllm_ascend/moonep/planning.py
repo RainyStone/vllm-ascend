@@ -21,8 +21,8 @@ class MoonEPCommPlan:
     dup_groups: torch.Tensor
     dup_loffs: torch.Tensor
     dup_counts: torch.Tensor
-    # GMM count mode in local weight order, populated by capable planners.
-    local_counts: torch.Tensor | None = None
+    # Expert row counts in local GMM weight order.
+    local_counts: torch.Tensor
 
     def __post_init__(self) -> None:
         N = int(self.N)
@@ -40,10 +40,9 @@ class MoonEPCommPlan:
         assert tuple(self.dup_loffs.shape) == (NvS,)
         assert self.dup_counts.dtype == torch.int32 and self.dup_counts.is_contiguous()
         assert tuple(self.dup_counts.shape) == (2,)
-        if self.local_counts is not None:
-            assert self.local_counts.dtype == torch.int64 and self.local_counts.is_contiguous()
-            assert tuple(self.local_counts.shape) == (E // R + B,)
-            assert self.local_counts.device == self.dst.device
+        assert self.local_counts.dtype == torch.int64 and self.local_counts.is_contiguous()
+        assert tuple(self.local_counts.shape) == (E // R + B,)
+        assert self.local_counts.device == self.dst.device
 
     def clone(self) -> "MoonEPCommPlan":
         """Snapshot the routing plan before its backing tensors are reused."""
@@ -53,7 +52,7 @@ class MoonEPCommPlan:
             dup_groups=self.dup_groups.clone(),
             dup_loffs=self.dup_loffs.clone(),
             dup_counts=self.dup_counts.clone(),
-            local_counts=self.local_counts.clone() if self.local_counts is not None else None,
+            local_counts=self.local_counts.clone(),
             N=self.N,
             R=self.R,
             E=self.E,
@@ -61,51 +60,6 @@ class MoonEPCommPlan:
             NvS=self.NvS,
             K=self.K,
         )
-
-
-def validate_tensor_layout(
-    tensor: torch.Tensor,
-    name: str,
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    if tensor.dtype != dtype or not tensor.is_contiguous():
-        raise ValueError(f"{name} must be contiguous {dtype}")
-    if tuple(tensor.shape) != shape:
-        raise ValueError(f"{name} must be shape {shape}, got {tuple(tensor.shape)}")
-    if tensor.device != device:
-        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
-
-
-def _validated_routing_dimensions(ctx: dict, operation: str) -> tuple[int, int, int, int]:
-    """Check rank and row capacity, then return S, H, K and NvS for layout checks."""
-    rank = int(ctx["rank"])
-    R = int(ctx["R"])
-    S = int(ctx["S"])
-    H = int(ctx["H"])
-    K = int(ctx["K"])
-    NvS = int(ctx["NvS"])
-    if NvS != S * K:
-        raise ValueError(f"Ascend {operation} requires NvS=S*K, got {NvS} != {S*K}")
-    if rank < 0 or rank >= R:
-        raise ValueError(f"ctx rank must be in [0, {R}), got {rank}")
-    return S, H, K, NvS
-
-
-def validate_routing_plan(plan: MoonEPCommPlan, ctx: dict, device: torch.device) -> None:
-    """Check the geometry and routing tables consumed by dispatch and combine."""
-    routes = int(ctx["S"]) * int(ctx["K"])
-    capacity = int(ctx["NvS"])
-    expected = (routes, int(ctx["R"]), int(ctx["E"]), int(ctx["B"]), int(ctx["K"]), capacity)
-    actual = (plan.N, plan.R, plan.E, plan.B, plan.K, plan.NvS)
-    if actual != expected:
-        raise ValueError(f"plan scalar metadata must match ctx (N, R, E, B, K, NvS): {actual} vs {expected}")
-
-    validate_tensor_layout(plan.dst, "plan.dst", (routes,), torch.int32, device)
-    validate_tensor_layout(plan.dup_groups, "plan.dup_groups", (capacity, 3), torch.int32, device)
-    validate_tensor_layout(plan.dup_loffs, "plan.dup_loffs", (capacity,), torch.int32, device)
-    validate_tensor_layout(plan.dup_counts, "plan.dup_counts", (2,), torch.int32, device)
 
 
 def _round4(n: int) -> int:
@@ -139,10 +93,8 @@ def allocate_planning_outputs(ctx: dict):
     dup_loffs = torch.empty(_round4(NvS), dtype=torch.int32, device=dev)[:NvS]
     dup_counts = torch.empty(_round4(2), dtype=torch.int32, device=dev)[:2]
 
-    local_counts = None
-    if ctx.get("planning_writes_local_counts", False):
-        count_groups = E // ctx["R"] + B
-        local_counts = torch.empty(_round4(count_groups), dtype=torch.int64, device=dev)[:count_groups]
+    count_groups = E // ctx["R"] + B
+    local_counts = torch.empty(_round4(count_groups), dtype=torch.int64, device=dev)[:count_groups]
 
     plan = MoonEPCommPlan(
         dst=dst,
@@ -161,10 +113,10 @@ def allocate_planning_outputs(ctx: dict):
     return plan, cu_seqlens
 
 
-def run_dispatch_planning(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan):
+def run_dispatch_planning(ctx, topk_flat, cu_seqlens, plan):
     """Issue planning, then invoke the prefetch hook before dispatch starts."""
     ctx["kernels"]["planning"].compute(
-        ctx, topk_flat, tokens_per_expert, cu_seqlens, plan
+        ctx, topk_flat, cu_seqlens, plan
     )
     after_planning = ctx.get("after_planning_hook")
     if after_planning is not None:

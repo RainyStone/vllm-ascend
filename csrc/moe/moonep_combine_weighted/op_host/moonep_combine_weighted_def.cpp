@@ -20,7 +20,6 @@ public:
         this->Output("output_sh").ParamType(REQUIRED).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Output("sync_buffer").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Output("local_workspace").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
-        this->Output("bandwidth_scratch").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Output("normalized_dst").ParamType(OPTIONAL).DataType(bytes).Format(nd).UnknownShapeFormat(nd);
         this->Attr("launch_config").AttrType(REQUIRED).ListInt();
         OpAICoreConfig config;

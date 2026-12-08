@@ -13,8 +13,6 @@ using namespace AscendC;
 
 using bf16_t = bfloat16_t;
 
-#define MOONEP_UDMA_CQE_DEBUG 0
-#define MOONEP_UDMA_PROFILE_STATISTIC 0
 static constexpr uint32_t kCombineAivNum =
     ascend_moonep::kMoonEPAivNum;
 static constexpr uint32_t kCombineUdmaQpNum =
@@ -48,24 +46,6 @@ static constexpr uint32_t kCombineSlotSelectBytes =
 // The reducer reuses the slot-selection and queue staging space after quiet.
 static constexpr uint32_t kCombineUdmaStagingOffset = kCombineSlotSelectBytes;
 static constexpr uint32_t kCombineUbBytes = kCombineUdmaStagingOffset + kCombineUdmaStagingBytes;
-// Keep each AIV's bandwidth and phase counters on a separate 64-byte line.
-static constexpr uint32_t kCombineBandwidthStatsStride =
-    64U / sizeof(int64_t);
-static constexpr float kCombineCyclesPerMicrosecond = 1000.0F;
-static constexpr uint32_t kCombineStatHiddenBytes = 0U;
-static constexpr uint32_t kCombineStatGatherCycles = 1U;
-static constexpr uint32_t kCombineStatHiddenSubmitCycles = 2U;
-static constexpr uint32_t kCombineStatFinalSyncCycles = 7U;
-static_assert(kCombineBandwidthStatsStride > kCombineStatFinalSyncCycles,
-              "MoonEP combine profile counters must fit one cache line");
-
-struct CombineGatherResult {
-    uint64_t hidden_bytes;
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    uint64_t hidden_submit_cycles;
-    uint64_t final_sync_cycles;
-#endif
-};
 static_assert(kCombineUdmaStagingBytes >= ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE,
               "MoonEP aggregate WQE staging must satisfy SHMEM's minimum size");
 __forceinline__ __aicore__ void CombineSplitRange(
@@ -399,7 +379,7 @@ __forceinline__ __aicore__ void CombineUdmaGet(
 #endif
 
 template <typename HiddenT>
-__aicore__ CombineGatherResult GatherToStagingPhase(
+__aicore__ void GatherToStagingPhase(
     LocalTensor<uint8_t> ub_base,
     __gm__ HiddenT* published_hidden,
     __gm__ uint8_t* sync_buffer,
@@ -419,11 +399,7 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
         CombineUbPtr(CombineMakeUbTensor<uint8_t>(
             ub_base, kCombineUdmaStagingOffset, kCombineUdmaStagingBytes)));
 
-    CombineGatherResult result{};
     CombineLocalAivBarrier();
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t hidden_submit_start_cycle = AscendC::GetSystemCycle();
-#endif
 
     uint32_t slot_shift = 0;
     const bool power_of_two =
@@ -451,7 +427,6 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
         ? CombineGetGroupRankIndex(rank, R)
         : 0U;
     const bool reader_active = R > 1U && core_idx < group_width;
-    uint64_t hidden_rows = 0;
     for (uint32_t group = 0; group < group_count && reader_active; ++group) {
         const uint32_t dest_rank = CombineGetGroupSourceRank(
             rank, R, group, group_rank_index);
@@ -549,7 +524,6 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
                     selected_route_count);
                 SetFlag<HardEvent::V_S>(EVENT_ID1);
                 WaitFlag<HardEvent::V_S>(EVENT_ID1);
-                hidden_rows += selected_route_count;
                 aclshmemx_submit_state_t submit_state{};
                 aclshmemx_defer_t defer_action(submit_state);
                 aclshmemx_submit_t submit_action(submit_state);
@@ -633,123 +607,8 @@ __aicore__ CombineGatherResult GatherToStagingPhase(
 
     // The grant/done protocol has quieted every remote queue. All AIVs must
     // finish submitting before other AIVs reuse the staging area for reduction.
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t submitted = AscendC::GetSystemCycle();
-#endif
-    CombineLocalAivBarrier();
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    result.hidden_submit_cycles = submitted - hidden_submit_start_cycle;
-    result.final_sync_cycles = AscendC::GetSystemCycle() - submitted;
-#endif
-    result.hidden_bytes =
-        hidden_rows * static_cast<uint64_t>(H) * sizeof(HiddenT);
-    return result;
-}
-
-#if MOONEP_UDMA_PROFILE_STATISTIC
-__aicore__ inline void MoonEPUdmaCombinePrintHiddenBandwidth(
-    GM_ADDR bandwidth_scratch,
-    const CombineGatherResult& gather_result,
-    uint64_t gather_cycles,
-    uint32_t rank,
-    uint32_t world_size,
-    uint32_t core_idx,
-    uint32_t core_num)
-{
-    if (bandwidth_scratch == nullptr) {
-        return;
-    }
-
-    AscendC::GlobalTensor<int64_t> statsGlobal;
-    statsGlobal.SetGlobalBuffer(
-        reinterpret_cast<__gm__ int64_t*>(bandwidth_scratch));
-    AscendC::GlobalTensor<int64_t> localStats =
-        statsGlobal[core_idx * kCombineBandwidthStatsStride];
-    localStats(kCombineStatHiddenBytes) =
-        static_cast<int64_t>(gather_result.hidden_bytes);
-    localStats(kCombineStatGatherCycles) =
-        static_cast<int64_t>(gather_cycles);
-    localStats(kCombineStatHiddenSubmitCycles) =
-        static_cast<int64_t>(gather_result.hidden_submit_cycles);
-    localStats(kCombineStatFinalSyncCycles) =
-        static_cast<int64_t>(gather_result.final_sync_cycles);
-    AscendC::PipeBarrier<PIPE_ALL>();
-    __asm__ __volatile__("");
-    AscendC::DataCacheCleanAndInvalid<
-        int64_t,
-        AscendC::CacheLine::SINGLE_CACHE_LINE,
-        AscendC::DcciDst::CACHELINE_OUT>(localStats[0]);
-    __asm__ __volatile__("");
-
-    CombineLocalAivBarrier();
-    if (core_idx == 0U) {
-        uint64_t rank_hidden_bytes = 0;
-        uint64_t max_gather_cycles = 0;
-        uint64_t max_phase_cycles[2] = {};
-        uint32_t max_phase_aiv[2] = {};
-        for (uint32_t aiv_idx = 0; aiv_idx < core_num; ++aiv_idx) {
-            AscendC::GlobalTensor<int64_t> coreStats =
-                statsGlobal[aiv_idx * kCombineBandwidthStatsStride];
-            __asm__ __volatile__("");
-            AscendC::DataCacheCleanAndInvalid<
-                int64_t,
-                AscendC::CacheLine::SINGLE_CACHE_LINE,
-                AscendC::DcciDst::CACHELINE_OUT>(coreStats[0]);
-            __asm__ __volatile__("");
-            const uint64_t core_hidden_bytes =
-                static_cast<uint64_t>(
-                    coreStats.GetValue(kCombineStatHiddenBytes));
-            const uint64_t core_gather_cycles =
-                static_cast<uint64_t>(
-                    coreStats.GetValue(kCombineStatGatherCycles));
-            rank_hidden_bytes += core_hidden_bytes;
-            if (core_gather_cycles > max_gather_cycles) {
-                max_gather_cycles = core_gather_cycles;
-            }
-            for (uint32_t phase_idx = 0; phase_idx < 2U; ++phase_idx) {
-                const uint64_t phase_cycles = static_cast<uint64_t>(
-                    coreStats.GetValue(
-                        phase_idx == 0 ? kCombineStatHiddenSubmitCycles : kCombineStatFinalSyncCycles));
-                if (phase_cycles > max_phase_cycles[phase_idx]) {
-                    max_phase_cycles[phase_idx] = phase_cycles;
-                    max_phase_aiv[phase_idx] = aiv_idx;
-                }
-            }
-        }
-
-        const float gather_time_us =
-            static_cast<float>(max_gather_cycles) /
-            kCombineCyclesPerMicrosecond;
-        const float hidden_bandwidth_gbps = gather_time_us > 0.0F
-            ? static_cast<float>(rank_hidden_bytes) /
-                gather_time_us / 1000.0F
-            : 0.0F;
-        AscendC::printf(
-            "[moonep_combine_udma_weighted][dispatch-group-2qp-v1] rank=%u/%u "
-            "GatherToStagingPhase hidden: "
-            "data_bytes=%lld, time_us=%f, bandwidth=%f GB/s\n",
-            rank,
-            world_size,
-            static_cast<long long>(rank_hidden_bytes),
-            gather_time_us,
-            hidden_bandwidth_gbps);
-
-        AscendC::printf(
-            "[moonep_combine_udma_weighted] rank=%u submit_and_quiet=%f us (aiv=%u), final_sync=%f us (aiv=%u)\n",
-            rank, static_cast<float>(max_phase_cycles[0]) / kCombineCyclesPerMicrosecond, max_phase_aiv[0],
-            static_cast<float>(max_phase_cycles[1]) / kCombineCyclesPerMicrosecond, max_phase_aiv[1]);
-        AscendC::printf(
-            "[moonep_combine_udma_weighted] rank=%u group_width=%u group_count=%u "
-            "slowest_group_aiv=%u\n",
-            rank,
-            CombineGetGroupWidth(world_size),
-            world_size / CombineGetGroupWidth(world_size),
-            max_phase_aiv[0]);
-    }
-    // Keep other AIVs from reusing the buffer while AIV0 reads the reduction.
     CombineLocalAivBarrier();
 }
-#endif
 
 // Queue selection operates on positive destinations. Decode the negative
 // dedup markers in workspace so each original top-k weight is still applied.
@@ -793,7 +652,7 @@ __aicore__ inline void NormalizeWeightedDestinations(
 
 __aicore__ inline void moonep_udma_combine_weighted_kernel(
     GM_ADDR hidden_gm, GM_ADDR weights_gm, GM_ADDR dst_gm, GM_ADDR output_gm,
-    GM_ADDR sync_buffer_gm, GM_ADDR workspace_gm, GM_ADDR bandwidth_scratch,
+    GM_ADDR sync_buffer_gm, GM_ADDR workspace_gm,
     GM_ADDR normalized_dst_gm, const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     uint64_t invocation_magic) {
     uint32_t S = tiling.S;
@@ -821,27 +680,9 @@ __aicore__ inline void moonep_udma_combine_weighted_kernel(
     // All ranks must publish their expert outputs before submitting remote reads.
     aclshmemx_sync_vec_all();
 
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    (void)GatherToStagingPhase<bf16_t>(
-        ub_base, published_hidden, reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
-        workspace_gm, dst_ptr, H, tiling.R, NvS, route_count, invocation_magic * 2U, rank, core_idx);
-    const uint64_t gather_start_cycle = AscendC::GetSystemCycle();
-#endif
-    const auto gather_result = GatherToStagingPhase<bf16_t>(
+    GatherToStagingPhase<bf16_t>(
         ub_base, published_hidden, reinterpret_cast<__gm__ uint8_t*>(sync_buffer_gm),
         workspace_gm, dst_ptr, H, tiling.R, NvS, route_count, invocation_magic * 2U + 1U, rank, core_idx);
-
-#if MOONEP_UDMA_PROFILE_STATISTIC
-    const uint64_t gather_end_cycle = AscendC::GetSystemCycle();
-    MoonEPUdmaCombinePrintHiddenBandwidth(
-        bandwidth_scratch,
-        gather_result,
-        gather_end_cycle - gather_start_cycle,
-        rank,
-        tiling.R,
-        core_idx,
-        kCombineAivNum);
-#endif
 
     uint32_t begin = 0;
     uint32_t end = 0;

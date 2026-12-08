@@ -64,14 +64,9 @@ if _has_cpp_extension():
 
     from vllm_ascend import vllm_ascend_C  # noqa: F401,E402
     from . import _C as _C  # noqa: F401,E402
-
-    ShmemInstance = torch.classes.AscendMoonEP.ShmemInstance
-    from .launchers import PrefetchWeight
 else:
     # Keep native exports discoverable when the extension is absent.
     _C = None
-    ShmemInstance = None
-    PrefetchWeight = None
 
 
 def _load_buffer_api():
@@ -105,11 +100,9 @@ def __getattr__(name):
 from .launchers import launch_prefetch
 
 __all__ = [
-    "ShmemInstance",
     "Buffer",
     "MoonEPCommPlan",
     "ShmemRuntime",
     "runtime_library_info",
-    "PrefetchWeight",
     "launch_prefetch",
 ]

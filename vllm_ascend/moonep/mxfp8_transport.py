@@ -45,7 +45,7 @@ class Mxfp8Transport:
         self.hidden = int(ctx["H"])
         self.capacity = int(ctx["S"])
         self.rows = int(ctx["NvS"])
-        _, wire_bytes, carrier_width = wire_geometry(self.hidden)
+        _, _, carrier_width = wire_geometry(self.hidden)
         device = ctx["hidden_buf"].device
         self.send_workspace = None
         if ctx["_dispatch_use_udma"]:
@@ -63,10 +63,8 @@ class Mxfp8Transport:
         self.scales = None
         self.separate_outputs = None
         self.weights = None
-        self.activation_logged = False
-        self.wire_bytes = wire_bytes
 
-    def dispatch(self, hidden, route_weights_sk, topk_experts_sk, tokens_per_expert, *, num_tokens=None, quantize=None, zero_copy=False):
+    def dispatch(self, hidden, route_weights_sk, topk_experts_sk, *, num_tokens=None, quantize=None, zero_copy=False):
         import torch_npu
         from .launchers import _env_use_udma, launch_fused_mxfp8_dispatch
         from .planning import run_dispatch_planning
@@ -90,18 +88,11 @@ class Mxfp8Transport:
             or tuple(topk_experts_sk.shape) != (self.capacity, int(ctx["K"]))
         ):
             raise ValueError("Invalid topk shape/dtype")
-        if (
-            tokens_per_expert.dtype != torch.int32
-            or not tokens_per_expert.is_contiguous()
-            or tokens_per_expert.device != hidden.device
-            or tokens_per_expert.numel() != int(ctx["E"])
-        ):
-            raise ValueError("Invalid planning compatibility vector")
 
         ctx["num_valid_tokens"] = valid_tokens
         self.wire_ctx["num_valid_tokens"] = valid_tokens
         plan, cu_seqlens = self.buffer._reused_plan_outputs(ctx)
-        run_dispatch_planning(ctx, topk_experts_sk.reshape(-1), tokens_per_expert, cu_seqlens, plan)
+        run_dispatch_planning(ctx, topk_experts_sk.reshape(-1), cu_seqlens, plan)
 
         if quantize is None:
             quantized_hidden, activation_scales = torch_npu.npu_dynamic_mx_quant(
@@ -139,15 +130,6 @@ class Mxfp8Transport:
             if self.weights is None:
                 self.weights = torch.empty(self.rows, dtype=torch.float32, device=hidden.device)
             self.weights.copy_(ctx["weights_buf_local"].view(torch.float32))
-        if not self.activation_logged:
-            backend = "udma" if ctx["_dispatch_use_udma"] else "mte"
-            print(
-                f"[moonep-activation-transport r{ctx['rank']}] mode=mxfp8 backend={backend} "
-                f"logical_h={self.hidden} carrier_h={self.wire_ctx['H']} row_bytes={self.wire_bytes} "
-                "scale_group=32 quant_once=1 fused_wire=1 recv_layout=planes",
-                flush=True,
-            )
-            self.activation_logged = True
 
         # Return fresh views so dispose_tensor() can only repoint the caller's tensors.
         return (

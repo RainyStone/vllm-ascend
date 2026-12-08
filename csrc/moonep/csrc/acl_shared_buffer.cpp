@@ -17,18 +17,10 @@ namespace ascend_moonep {
 
 namespace {
 
-// 记录本进程是通过哪条 shmem init 路径初始化的。五条入口（acl_shmem_init /
-// acl_shmem_init_uid / acl_shmem_init_with_buffers /
-// acl_shmem_init_with_buffers_ip_port）用同一个 aclshmemx_init_status() 幂等检查
-// 时无法区分路径，会掩盖"两条路径混用"的冲突（buffer-backed 堆 + legacy
-// UID/ip_port 堆，或两种 buffer bootstrap）。这里用路径枚举显式区分：
-//   同路径重复 init → 幂等返回 0；
-//   异路径 init       → 抛错（不允许混用）；
-//   已被外部模块初始化（本文件未记录路径）→ 抛错，避免二次 init 被静默吞掉。
+// Track which buffer-backed bootstrap initialized SHMEM. Repeating the
+// same bootstrap is idempotent; mixing bootstraps or runtimes is rejected.
 enum class InitPath : int {
     NONE = 0,
-    LEGACY_IPP,
-    LEGACY_UID,
     BUFFERED,      // buffer-backed，UID bootstrap（单机）
     BUFFERED_IPP   // buffer-backed，ip_port/DEFAULT bootstrap（多机）
 };
@@ -147,40 +139,6 @@ void ensure_acl_ready(int device_id) {
                 "; EP my_pe must not be used as a device id");
 }
 
-int acl_shmem_init(int my_pe, int n_pes, int64_t local_mem_size,
-                   const std::string& ip_port, int device_id) {
-    if (!acquire_init_path(InitPath::LEGACY_IPP)) {
-        return 0;  // 同路径幂等
-    }
-    TORCH_CHECK(n_pes > 0 && my_pe >= 0 && my_pe < n_pes,
-                "invalid shmem init args: my_pe=", my_pe, " n_pes=", n_pes);
-    TORCH_CHECK(!ip_port.empty(),
-                "ip_port must be provided for shmem default bootstrap");
-    TORCH_CHECK(ip_port.size() + 1 <= ACLSHMEM_MAX_IP_PORT_LEN,
-                "ip_port too long: ", ip_port);
-
-    ensure_acl_ready(device_id);
-
-    aclshmemx_init_attr_t attr;  // option_attr/comm_args 已有默认值
-    attr.my_pe = my_pe;
-    attr.n_pes = n_pes;
-    attr.local_mem_size = static_cast<uint64_t>(local_mem_size);
-    std::strncpy(attr.ip_port, ip_port.c_str(), ACLSHMEM_MAX_IP_PORT_LEN - 1);
-    attr.ip_port[ACLSHMEM_MAX_IP_PORT_LEN - 1] = '\0';
-    // 显式指定 op 引擎为 MTE，对标原 shmem Python 包 ipport 路径的
-    // option_attr.data_op_engine_type = OpEngineType.MTE；不依赖
-    // aclshmemx_init_attr_t 默认成员初始化器（默认值一旦被改会静默变化）。
-    attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_MTE;
-
-    const int rc = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr);
-    TORCH_CHECK(rc == 0,
-                "aclshmemx_init_attr failed with ", rc,
-                " (my_pe=", my_pe, ", n_pes=", n_pes,
-                ", local_mem_size=", local_mem_size, ", ip_port=", ip_port, ")");
-    g_init_path = InitPath::LEGACY_IPP;
-    return rc;
-}
-
 int acl_shmem_finalize() {
     if (aclshmemx_init_status() != ACLSHMEM_STATUS_IS_INITIALIZED) {
         return g_finalize_failure_rc;
@@ -203,37 +161,6 @@ std::string acl_shmem_get_unique_id() {
     const int rc = aclshmemx_get_uniqueid(&uid);
     TORCH_CHECK(rc == 0, "aclshmemx_get_uniqueid failed with ", rc);
     return std::string(reinterpret_cast<char*>(&uid), sizeof(uid));
-}
-
-// UID bootstrap 初始化：uid_bytes 是 rank0 生成、经 group 广播的同一个 UID。
-// 对称空间作用域由 Python 层的广播范围（group）决定，无需 ip_port。
-int acl_shmem_init_uid(int my_pe, int n_pes, int64_t local_mem_size,
-                       const std::string& uid_bytes, int device_id) {
-    if (!acquire_init_path(InitPath::LEGACY_UID)) {
-        return 0;  // 同路径幂等
-    }
-    TORCH_CHECK(n_pes > 0 && my_pe >= 0 && my_pe < n_pes,
-                "invalid shmem init args: my_pe=", my_pe, " n_pes=", n_pes);
-    TORCH_CHECK(uid_bytes.size() == sizeof(aclshmemx_uniqueid_t),
-                "uid_bytes size (", uid_bytes.size(),
-                ") != sizeof(aclshmemx_uniqueid_t) (",
-                sizeof(aclshmemx_uniqueid_t), ")");
-    ensure_acl_ready(device_id);
-
-    aclshmemx_uniqueid_t uid;
-    std::memcpy(&uid, uid_bytes.data(), sizeof(uid));
-    aclshmemx_init_attr_t attr;
-    const int rc = aclshmemx_set_attr_uniqueid_args(
-        my_pe, n_pes, static_cast<int64_t>(local_mem_size), &uid, &attr);
-    TORCH_CHECK(rc == 0, "aclshmemx_set_attr_uniqueid_args failed with ", rc);
-
-    const int init_rc = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
-    TORCH_CHECK(init_rc == 0,
-                "aclshmemx_init_attr(UNIQUEID) failed with ", init_rc,
-                " (my_pe=", my_pe, ", n_pes=", n_pes,
-                ", local_mem_size=", local_mem_size, ")");
-    g_init_path = InitPath::LEGACY_UID;
-    return init_rc;
 }
 
 std::tuple<at::Tensor, int64_t, int64_t> acl_dist_alloc(

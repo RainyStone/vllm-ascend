@@ -17,15 +17,13 @@ from vllm_ascend.ops.fused_moe import moonep_comm
         ({"planning_skips_source_dup": True}, False, False),
         ({"planning_skips_source_dup": True}, True, True),
         ({"planning_skips_source_dup": False}, False, True),
-        ({}, False, True),
     ],
-    ids=["no-dedup", "input-weighting", "dedup", "old-sdk"],
+    ids=["no-dedup", "input-weighting", "dedup"],
 )
-@pytest.mark.parametrize("planner_counts", [True, False], ids=["native-counts", "prefix-counts"])
-def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_on_input, send_weights, planner_counts):
+def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_on_input, send_weights):
     expected_counts = torch.tensor([3, 0, 4], dtype=torch.int64)
     cu = torch.tensor([0, 0, 3, 3, 7], dtype=torch.int32)
-    plan = SimpleNamespace(local_counts=expected_counts) if planner_counts else SimpleNamespace()
+    plan = SimpleNamespace(local_counts=expected_counts)
     rows = torch.zeros(8, 16, dtype=torch.bfloat16)
     scales = torch.zeros(8, 2, dtype=torch.uint8)
     dispatch = Mock(return_value=(rows, None, cu, plan))
@@ -36,13 +34,13 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
         dispatch=dispatch,
         dispatch_mxfp8=dispatch_mxfp8,
         combine_weighted=combine,
+        combine_output=None,
     )
     pads = {
         "hidden": torch.zeros(4, 16, dtype=torch.bfloat16),
         "topk": torch.zeros(4, 2, dtype=torch.int32),
         "combine_route": torch.zeros(4, 8, dtype=torch.float32),
     }
-    monkeypatch.setattr(moonep_comm, "_SCRATCH", {})
     monkeypatch.setattr(moonep_comm, "_EXTRA_CTX", SimpleNamespace(capturing=False))
     monkeypatch.setattr(moonep_comm, "_moonep_dispatch_transport", lambda *_: "mxfp8" if use_mxfp8 else "bf16")
     monkeypatch.setattr(moonep_comm, "get_moonep_tokens_capacity", lambda: 4)
@@ -67,7 +65,7 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
     selected, skipped = (dispatch_mxfp8, dispatch) if use_mxfp8 else (dispatch, dispatch_mxfp8)
     selected.assert_called_once()
     skipped.assert_not_called()
-    _, dispatched_weights, expert_ids, _ = selected.call_args.args
+    _, dispatched_weights, expert_ids = selected.call_args.args
     torch.testing.assert_close(expert_ids[:2], topk.to(torch.int32))
     if send_weights:
         torch.testing.assert_close(dispatched_weights[:2], original_weights)
@@ -76,12 +74,8 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
         assert "route" not in pads
 
     torch.testing.assert_close(out.group_list, expected_counts)
-    if planner_counts:
-        assert out.group_list is expected_counts
-        ep_group.assert_not_called()
-        assert "cu_pad" not in moonep_comm._SCRATCH[(4, 2, 16)]
-    else:
-        ep_group.assert_called_once()
+    assert out.group_list is expected_counts
+    ep_group.assert_not_called()
     assert out.group_list_type == 1
     assert out.combine_metadata.group_list is out.group_list
     if use_mxfp8:
@@ -91,6 +85,7 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
 
     assert dispatcher.token_combine(rows, out.combine_metadata).shape == inputs.hidden_states.shape
     assert combine.call_args.kwargs["row_counts"] is out.group_list
+    assert not combine.call_args.kwargs["clear_publish_tail"]
     # GMM2 can write the whole symmetric shard. Its Combine still synchronizes ranks,
     # but neither publishes the result nor consumes the device-side prefix counts.
     buffer.combine_output = rows
@@ -184,11 +179,10 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, z
     transport = Mxfp8Transport(buffer)
     hidden_states = torch.zeros(2, hidden, dtype=torch.bfloat16)
     topk = torch.zeros(capacity, top_k, dtype=torch.int32)
-    expert_counts = torch.zeros(ctx["E"], dtype=torch.int32)
     activation = torch.zeros(2, hidden, dtype=torch.float8_e4m3fn)
     scales = torch.zeros(2, hidden // 64, 2, dtype=torch.uint8)
     output, output_scales, *_ = transport.dispatch(
-        hidden_states, None, topk, expert_counts, quantize=lambda _: (activation, scales), zero_copy=zero_copy
+        hidden_states, None, topk, quantize=lambda _: (activation, scales), zero_copy=zero_copy
     )
     assert output.is_contiguous() and output_scales.is_contiguous()
     assert (output.data_ptr() == storage.data_ptr()) == zero_copy
@@ -208,10 +202,3 @@ def test_mxfp8_transport_requires_fused_dispatch(monkeypatch):
     monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: False)
     with pytest.raises(RuntimeError, match="fused Dispatch support"):
         Mxfp8Transport(SimpleNamespace())
-
-
-def test_mxfp8_dispatch_rejects_legacy_wire_library():
-    from vllm_ascend.moonep import Buffer
-
-    with pytest.raises(ValueError, match="Omit wire_library"):
-        Buffer.dispatch_mxfp8(SimpleNamespace(), None, wire_library="old.so")
