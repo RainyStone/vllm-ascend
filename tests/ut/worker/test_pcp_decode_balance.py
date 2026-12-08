@@ -38,14 +38,13 @@ def make_gather_batch_state(n=4, *, has_prefill=False):
     )
 
 
-def make_manager(world=2, *, rank=0, rows=64, tokens=256, factor=1.5):
+def make_manager(world=2, *, rank=0, rows=64, tokens=256):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager.pcp_world_size = world
     manager.pcp_rank = rank
     manager.dcp_world_size = 1
     manager.shard_decode_requests = True
     manager.decode_balance_policy = "load_balance"
-    manager.decode_balance_token_factor = factor
     manager.decode_balance_flatten_guard_tau = 0.10
     parallel_config = _MockParallelConfig(
         pipeline_parallel_size=1, prefill_context_parallel_size=world, decode_context_parallel_size=1
@@ -114,7 +113,7 @@ class TestDecodeBalance(TestCase):
         self.assertFalse(np.array_equal(manager._decode_partition_plan.owner_ranks, rr_owners))
 
     def test_mixed_query_capacity_counts_all_scheduled_tokens(self):
-        manager = make_manager(factor=2)
+        manager = make_manager()
         batch = prepare(manager, [2048, 2048, 1, 1], [1, 1, 64, 64])
         plan = manager._decode_partition_plan
         np.testing.assert_array_equal(np.bincount(plan.owner_ranks), [2, 2])
@@ -122,7 +121,7 @@ class TestDecodeBalance(TestCase):
             self.assertEqual(batch.num_scheduled_tokens[plan.owner_ranks == rank].sum(), 65)
         self.assertEqual(plan.max_num_tokens, 65)
 
-    def test_uniform_query_factor_reproduces_plain_context_layout(self):
+    def test_uniform_query_length_preserves_plain_decode_placement(self):
         # Multiplying every q by the same factor (the MTP verify step, q=k+1)
         # scales all costs equally, preserving the greedy order and guard ratio.
         contexts = [1000, 1, 1000, 1, 500, 500, 2, 3]
@@ -149,8 +148,7 @@ class TestDecodeBalance(TestCase):
         work = [0, 0]
         for c, q, owner in zip(contexts, plan.num_scheduled_tokens, plan.owner_ranks, strict=True):
             work[owner] += int(c) * int(q)
-        # The greedy flattens the true work: req3 (4000) to rank0, req1/req2
-        # (2000 each) split across ranks; rank0 also takes req0 to even rows.
+        # Rank 0 takes req3 and req0, while rank 1 takes req1 and req2.
         self.assertEqual(sorted(work), [4000, 4250])
         rr_work = [
             1 * 250 + 8 * 250,  # rr owners 0,2
@@ -160,8 +158,8 @@ class TestDecodeBalance(TestCase):
         # The kept layout is near-flat: max within the guard fraction of mean.
         self.assertLessEqual(max(work), 1.1 * sum(work) / 2)
 
-    def test_average_token_budget_allows_more_requests(self):
-        manager = make_manager(factor=1.5)
+    def test_round_robin_budget_allows_partial_decode_group(self):
+        manager = make_manager()
         batch = prepare(manager, [5, 4, 4])
         plan = manager._decode_partition_plan
         self.assertEqual(sorted(np.bincount(plan.owner_ranks)), [1, 2])
@@ -176,19 +174,22 @@ class TestDecodeBalance(TestCase):
             manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1, 1))
         self.assertIsNone(manager._decode_partition_plan)
 
-    def test_infeasible_budget_keeps_rr_and_dispatches_its_real_size(self):
-        manager = make_manager(factor=1.0)
-        batch = prepare(manager, [1000, 1, 2], [4, 1, 1])
-        self.assertEqual(manager._get_decode_token_budget(batch.num_scheduled_tokens), 3)
-        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0])
-        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 5)
+    def test_round_robin_budget_blocks_larger_mixed_decode_layout(self):
+        manager = make_manager()
+        # Greedy could lower peak work from 127 to 119 by assigning 14 tokens
+        # to one rank. The round-robin layout fits within 10 tokens per rank.
+        batch = prepare(manager, [10, 20, 19, 7], [7, 3, 3, 7])
+        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 0, 1])
+        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 10)
 
-    def test_budget_uses_average_not_rr_order(self):
-        manager = make_manager(world=4)
-        self.assertEqual(manager._get_decode_token_budget(np.array([1, 7, 2, 4])), 6)
-        self.assertEqual(manager._get_decode_token_budget(np.array([4, 2, 7, 1])), 6)
-        manager.decode_balance_token_factor = 1e308
-        self.assertEqual(manager._get_decode_token_budget(np.array([4, 2, 7, 1])), 14)
+    def test_round_robin_budget_allows_fixed_mtp_with_partial_group(self):
+        manager = make_manager(world=8)
+        # Nine requests of width four need eight tokens on one rank. Greedy
+        # pairs the two cheaper requests and fits the same dispatch shape.
+        batch = prepare(manager, [100] * 7 + [50, 50], [4] * 9)
+        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 1, 2, 3, 4, 5, 6, 7, 7])
+        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 8)
+        manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 2, 4))
 
     def test_physical_row_and_token_limits_constrain_candidates(self):
         for rows, tokens in ((2, 16), (16, 2)):
@@ -215,6 +216,23 @@ class TestDecodeBalance(TestCase):
             self.assertEqual(sum(q for _, _, q in chunks), 6)
         self.assertEqual((plan.max_num_tokens, plan.max_num_local_rows), (6, 4))
         manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None))
+
+    def test_round_robin_budget_counts_uneven_prefill_chunks(self):
+        # The nine-token prefill contributes five tokens to rank 0 and four to
+        # rank 1. The budget includes those chunks and the decode queries.
+        phases = [True, False, False, False, False]
+        cases = [
+            ([10, 20, 19, 7], [7, 3, 3, 7], [0, 1, 0, 1], 15),
+            ([100, 80, 80, 60], [4, 4, 4, 4], [0, 1, 1, 0], 13),
+        ]
+        for contexts, queries, owners, peak in cases:
+            with self.subTest(queries=queries):
+                manager = make_manager()
+                batch = prepare(manager, [99999, *contexts], [9, *queries], phases)
+                np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [-1, *owners])
+                self.assertEqual(
+                    manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), peak
+                )
 
     def test_empty_ranks_have_placeholder_rows(self):
         for num_tokens, expected_owner in ((1, 0), (0, -1)):
@@ -489,7 +507,6 @@ class TestBalanceConfig(TestCase):
     def test_defaults_and_valid_values(self):
         cfg = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
         self.assertEqual(cfg.pcp_decode_balance_policy, "round_robin")
-        self.assertEqual(cfg.pcp_decode_balance_token_factor, 1.5)
         self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.10)
         for tau in (0.0, 0.5):
             cfg = AscendConfig(
@@ -499,15 +516,10 @@ class TestBalanceConfig(TestCase):
             )
             self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, tau)
 
-    def test_invalid_policy_factor_and_tau(self):
+    def test_invalid_policy_and_tau(self):
         for value in ("context", "balanced", None):
             with self.assertRaisesRegex(ValueError, "pcp_decode_balance_policy"):
                 AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_policy=value)
-        for value in (0.9, -1, float("nan"), float("inf"), True, "1.5"):
-            with self.assertRaisesRegex(ValueError, "pcp_decode_balance_token_factor"):
-                AscendConfig(
-                    sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_token_factor=value
-                )
         for value in (-0.1, float("nan"), float("inf"), True, "0.1"):
             with self.assertRaisesRegex(ValueError, "pcp_decode_balance_flatten_guard_tau"):
                 AscendConfig(

@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
@@ -135,7 +134,6 @@ class AscendPCPManager(PCPManager):
 
     vllm_config: VllmConfig
     decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
-    decode_balance_token_factor: float = 1.5
     # Maximum fractional excess over the mean attention work per rank.
     decode_balance_flatten_guard_tau: float = 0.10
     _decode_partition_plan: PCPDecodePartitionPlan | None = None
@@ -417,18 +415,6 @@ class AscendPCPManager(PCPManager):
                 capacity = min(capacity, table.shape[0])
         return capacity
 
-    def _get_decode_token_budget(self, counts: np.ndarray) -> int:
-        """Candidate budget; round-robin fallback may exceed this soft limit."""
-        total_tokens = sum(map(int, counts))
-        # No rank can own more than the global total. Clamp the factor before
-        # multiplication so even a very large finite config cannot overflow.
-        factor = min(self.decode_balance_token_factor, self.pcp_world_size)
-        budget = math.ceil(total_tokens * (factor / self.pcp_world_size))
-        buffers = getattr(self, "_input_buffers", None)
-        if buffers is not None:
-            budget = min(budget, buffers.max_num_tokens)
-        return budget
-
     def _validate_decode_plan_capacity(
         self, padded_num_tokens: int | None = None, padded_num_reqs: int | None = None
     ) -> None:
@@ -505,19 +491,16 @@ class AscendPCPManager(PCPManager):
                         prefill_tokens[rank] += query_len
                         prefill_rows[rank] += 1
 
-        request_capacity = self._get_local_request_capacity(len(counts))
-        token_capacity = self._get_decode_token_budget(counts)
-        # Fixed prefill chunks can already exceed the average-based budget on
-        # a rank that receives no decodes. Check them before placing requests.
-        if any(tokens > token_capacity for tokens in prefill_tokens):
-            return round_robin
+        round_robin_tokens = prefill_tokens.copy()
         attention_work: dict[int, int] = {}
         baseline_attention_work = [0] * self.pcp_world_size
         # Each of q scheduled queries scans c context positions in the indexer.
         # Use Python integers to avoid overflow when multiplying q and c.
         for req_idx in decode_indices.tolist():
-            attention_work[req_idx] = int(counts[req_idx]) * int(computed[req_idx])
+            query_len = int(counts[req_idx])
             owner = int(round_robin[req_idx])
+            round_robin_tokens[owner] += query_len
+            attention_work[req_idx] = query_len * int(computed[req_idx])
             baseline_attention_work[owner] += attention_work[req_idx]
 
         baseline_peak = max(baseline_attention_work)
@@ -529,6 +512,16 @@ class AscendPCPManager(PCPManager):
         peak_lower_bound = max(max(attention_work.values()), mean_ceiling)
         if peak_lower_bound >= baseline_peak or peak_lower_bound > guard_limit:
             return round_robin
+
+        # Keep the dispatch token count at or below the round-robin peak.
+        request_capacity = self._get_local_request_capacity(len(counts))
+        token_capacity = max(round_robin_tokens)
+        buffers = getattr(self, "_input_buffers", None)
+        if buffers is not None:
+            token_capacity = min(token_capacity, buffers.max_num_tokens)
+            # A fixed prefill chunk can exceed the buffer before adding decodes.
+            if any(tokens > token_capacity for tokens in prefill_tokens):
+                return round_robin
 
         rank_query_tokens = [0] * self.pcp_world_size
         rank_decode_reqs = [0] * self.pcp_world_size

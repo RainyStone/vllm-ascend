@@ -56,7 +56,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pcp_decode_balance_policy`         | str | `"round_robin"` | MRV2 sharded PCP decode placement: `round_robin` or `load_balance`. See [PCP decode load balancing](#pcp-decode-load-balancing). |
-| `pcp_decode_balance_token_factor`   | float | `1.5` | Finite number at least `1.0`. Limits candidate rank-local tokens relative to the global per-rank average; used only by `load_balance`. |
 | `pcp_decode_balance_flatten_guard_tau` | float | `0.10` | Finite number at least `0.0`. `load_balance` keeps a layout only when its maximum per-rank proxy work is within this fraction of the fleet mean; raise it to accept less-flattened layouts. |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
@@ -230,12 +229,11 @@ Enable the optional placement policy with:
 
 ```json
 {
-  "pcp_decode_balance_policy": "load_balance",
-  "pcp_decode_balance_token_factor": 1.5
+  "pcp_decode_balance_policy": "load_balance"
 }
 ```
 
-Merge these keys into `--additional-config`. The default `round_robin` retains
+Merge this key into `--additional-config`. The default `round_robin` retains
 the existing placement. This policy applies only when MRV2's shared decode-sharding
 policy enables sharding: PCP greater than one, DCP equal to one, and a supported
 model. It does not override replicated decode for KPool models. The historical
@@ -251,21 +249,20 @@ smallest estimated work. Prefill chunks reserve capacity without contributing
 to this estimate.
 
 Each candidate rank must fit its local request buffers and block-table rows.
-Its total scheduled tokens, including prefill chunks, must not exceed the smaller
-of the local token buffer capacity and
-`ceil(factor * total_scheduled_tokens / PCP_size)`. Each decode request stays on
-one rank. The planner accepts a candidate only if it fits and its peak per-rank
-work is below the round-robin peak and at most
+Its token budget is the smaller of the local token buffer capacity and the
+largest rank-local token count in the round-robin layout. Both layouts count
+prefill chunks toward the total. Each decode request stays on one rank.
+The planner accepts a candidate only if it fits and its peak per-rank work is
+below the round-robin peak and at most
 `(1 + pcp_decode_balance_flatten_guard_tau) * mean_per_rank_work`. The mean is
-the same for every placement. The round-robin fallback may exceed the
-average-based budget. Physical buffer and graph limits still apply.
+the same for every placement. Physical buffer and graph limits apply to both
+layouts. Remove `pcp_decode_balance_token_factor` from older launch commands.
 
 The per-step plan supplies the maximum rank-local token count to graph/DP
 dispatch and the request ownership to partitioning. For uniform decode,
 dispatch derives the rank-local request count from the token count and query
-length. Uneven ownership may select a larger captured graph or the upstream
-non-FULL execution path. Input preparation checks that the selected descriptor
-has enough capacity for the plan.
+length. Input preparation checks that the selected descriptor has enough
+capacity for the plan.
 
 Scheduler counts can be optimistic during asynchronous speculative decoding.
 They are used only for placement cost: the existing execution-length corrections,
