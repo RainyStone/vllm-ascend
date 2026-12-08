@@ -25,8 +25,6 @@ target_include_directories(vllm_ascend_C PRIVATE
 pybind11_add_module(vllm_moonep_C NO_EXTRAS
   "${MOONEP_ROOT}/csrc/acl_shared_buffer.cpp"
   "${MOONEP_ROOT}/csrc/pybind.cpp"
-  "${MOONEP_ROOT}/csrc/shmem_instance.cpp"
-  "${MOONEP_ROOT}/csrc/torch_classes.cpp"
 )
 add_dependencies(vllm_ascend_C vllm_moonep_C)
 set_target_properties(vllm_moonep_C PROPERTIES OUTPUT_NAME _C INSTALL_RPATH "$ORIGIN/lib:$ORIGIN/../_cann_ops_custom/vendors/custom_transformer/op_api/lib")

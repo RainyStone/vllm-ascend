@@ -31,7 +31,7 @@ from .ops import (
     PlanningOp,
     PrefetchOp,
 )
-from .launchers import planning_capabilities, planning_workspace_sizes
+from .launchers import planning_workspace_sizes
 from .shmem_runtime import ShmemRuntime
 
 logger = logging.getLogger(__name__)
@@ -154,7 +154,6 @@ def _create_context(
     num_ep_ranks: int,
     *,
     num_sms: int | None,
-    token_padding: int,
     B: int | None,
     group: "dist.ProcessGroup | None",
     rank: int | None,
@@ -195,8 +194,6 @@ def _create_context(
 
     epn = E // R
     assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
-    assert isinstance(token_padding, int) and token_padding > 0, \
-        f"token_padding must be a positive int, got {token_padding}"
     if B is None:
         B = epn
     assert isinstance(B, int) and B > 0, f"B must be a positive int, got {B}"
@@ -220,7 +217,7 @@ def _create_context(
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(
         S, K, E, NvS, R, planning_num_sms
     )
-    writes_local_counts, skips_source_dup = planning_capabilities()
+    skips_source_dup = torch.ops._C_ascend.moonep_planning_skips_source_dup()
     # ================================================================
     # Allocate communication chunks as CANN VMM physical chunks (collective).
     # 仅 buffer-backed 路径：shmem 未初始化时构造 Buffer，通信 chunk 是 CANN VMM
@@ -289,7 +286,6 @@ def _create_context(
         'N': N, 'NvS': NvS,
         'num_sms': num_sms,
         'planning_num_sms': planning_num_sms,
-        'planning_writes_local_counts': writes_local_counts,
         'planning_skips_source_dup': skips_source_dup,
         'device': device,
         '_udma_supported': udma_supported,
@@ -410,21 +406,16 @@ class Buffer:
         E: int,
         num_ep_ranks: int,
         num_sms: int | None = None,
-        token_padding: int = 128,
+        *,
         B: int | None = None,
         group: "dist.ProcessGroup | None" = None,
         comm_stream_priority: int = -1,
-        enable_pdl: bool = True,
         explicitly_destroy: bool = False,
         rank: int | None = None,
         **kwargs,
     ):
         """Allocate and hold all communication buffers.
 
-        Args: same as ``moonep.api.Buffer``. ``token_padding`` is accepted for
-        moonep API compatibility but ignored on Ascend (no token-padding in the
-        NvS layout). ``enable_pdl`` is reserved on Ascend (CUDA programmatic
-        dependent launch has no equivalent) and kept only for API compatibility.
         ``rank`` may be supplied by bootstrap paths that do not create a
         torch.distributed process group.
         """
@@ -452,18 +443,13 @@ class Buffer:
             f"comm_stream_priority must be an int, got "
             f"{type(comm_stream_priority).__name__}"
         )
-        assert isinstance(enable_pdl, bool), (
-            f"enable_pdl must be a bool, got {type(enable_pdl).__name__}"
-        )
         self.explicitly_destroy = explicitly_destroy
         self.comm_stream_priority = comm_stream_priority
-        self.enable_pdl = enable_pdl
         self._comm_stream: torch_npu.npu.Stream | None = None
         self._destroyed = False
         self._ctx = _create_context(
             S, H, K, E, num_ep_ranks,
             num_sms=num_sms,
-            token_padding=token_padding,
             B=B,
             group=group,
             rank=rank,
@@ -641,8 +627,8 @@ class Buffer:
             record_barrier_round(ctx)
 
         if planning_args is not None:
-            topk_flat, tokens_per_expert, cu_seqlens = planning_args
-            run_dispatch_planning(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan)
+            topk_flat, cu_seqlens = planning_args
+            run_dispatch_planning(ctx, topk_flat, cu_seqlens, plan)
 
         ctx['kernels']['dispatch'].compute(
             ctx,
@@ -724,35 +710,34 @@ class Buffer:
             cache["plan_outputs"] = pair
         return pair
 
-    def dispatch_mxfp8(self, hidden_sh, route_weights_sk=None, topk_experts_sk=None,
-                      tokens_per_expert=None, *, num_tokens=None, quantize=None,
-                      wire_library=None, wire_storage=None, zero_copy=False):
+    def dispatch_mxfp8(
+        self, hidden_sh, route_weights_sk, topk_experts_sk, *,
+        num_tokens=None, quantize=None, wire_storage=None, zero_copy=False,
+    ):
         """Dispatch FP8 activations and group scales to separate contiguous receive planes.
 
         By default outputs survive combine publication and are reused on the next dispatch.
         With zero_copy=True they alias the symmetric window until combine or its next use.
         """
-        if wire_library is not None:
-            raise ValueError("Omit wire_library to use the installed fused MoonEP MXFP8 Dispatch")
-
         from .mxfp8_transport import Mxfp8Transport
 
         transport = getattr(self, "_mxfp8_transport", None)
         if transport is None:
             transport = Mxfp8Transport(self, wire_storage=wire_storage)
             self._mxfp8_transport = transport
-        return transport.dispatch(hidden_sh, route_weights_sk, topk_experts_sk,
-                                  tokens_per_expert, num_tokens=num_tokens, quantize=quantize, zero_copy=zero_copy)
+        return transport.dispatch(
+            hidden_sh, route_weights_sk, topk_experts_sk,
+            num_tokens=num_tokens, quantize=quantize, zero_copy=zero_copy,
+        )
 
     def dispatch(
         self,
         hidden_sh: torch.Tensor,
         route_weights_sk: torch.Tensor | None = None,
         topk_experts_sk: torch.Tensor | None = None,
-        tokens_per_expert: torch.Tensor | None = None,
+        *,
         plan: MoonEPCommPlan | None = None,
         async_finish: bool = False,
-        *,
         inter_rank_sync: bool = True,
         zero_copy: bool = False,
         reuse_outputs: bool = False,
@@ -781,16 +766,14 @@ class Buffer:
         ctx['num_valid_tokens'] = int(num_tokens) if num_tokens else 0
 
         if plan is None:
-            assert topk_experts_sk is not None and tokens_per_expert is not None
+            assert topk_experts_sk is not None
             topk_flat = topk_experts_sk.reshape(-1)
             assert topk_flat.dtype == torch.int32 and topk_flat.numel() == int(ctx['N'])
-            assert tokens_per_expert.dtype == torch.int32
-            assert tokens_per_expert.numel() == int(ctx['E']) and tokens_per_expert.is_contiguous()
             if reuse_outputs:
                 plan, cu_seqlens = self._reused_plan_outputs(ctx)
             else:
                 plan, cu_seqlens = allocate_planning_outputs(ctx)
-            planning_args = (topk_flat, tokens_per_expert, cu_seqlens)
+            planning_args = (topk_flat, cu_seqlens)
         else:
             cu_seqlens = None
             planning_args = None
@@ -836,26 +819,6 @@ class Buffer:
             return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done
         return hidden_nvsh, route_weights_nvs, cu_seqlens, plan
 
-    def prefetch_weight(
-        self,
-        plan: MoonEPCommPlan | None = None,
-        async_finish: bool = False,
-        *,
-        full_gate_weight: torch.Tensor | None = None,
-        full_up_weight: torch.Tensor | None = None,
-        full_down_weight: torch.Tensor | None = None,
-    ):
-        """Prefetch the remote expert weights selected by ``plan`` into the
-        local prefetch slots (dispatch fwd, weight side)."""
-        weight_prefetch_args = (full_gate_weight, full_up_weight, full_down_weight)
-        assert all(w is not None for w in weight_prefetch_args), \
-            "prefetch_weight tensors must be provided together"
-        return self.prefetch_projections(
-            plan=plan,
-            projections=weight_prefetch_args,
-            async_finish=async_finish,
-        )
-
     def prefetch_projections(
         self,
         plan: MoonEPCommPlan | None,
@@ -868,8 +831,6 @@ class Buffer:
         ``_moonep_owner_source_va`` and ``_moonep_slot_source_va`` attached.
         ``M`` and ``N`` are derived per projection, so FC1 ``[hidden, ffn]``
         and FC2 ``[ffn, hidden]`` may be supplied in the same call.
-        This is the minimal framework-facing API; ``prefetch_weight`` remains
-        the three-projection compatibility wrapper.
 
         Source home weights must be published before this call and remain
         unchanged until the returned event/current-stream work completes.
@@ -896,9 +857,6 @@ class Buffer:
         if async_finish:
             return torch_npu.npu.current_stream().record_event()
         return None
-
-
-    supports_prefix_publish = True
 
     def combine_weighted(
         self, plan, hidden_nvsh, source_topk_weights_sk, *,
@@ -967,7 +925,6 @@ class _CapacityView(Buffer):
         self._owner = owner
         self._comm_stream = owner._comm_stream
         self.comm_stream_priority = owner.comm_stream_priority
-        self.enable_pdl = owner.enable_pdl
         self.explicitly_destroy = owner.explicitly_destroy
         self._shmem_ready = False
         self._destroyed = False

@@ -28,14 +28,9 @@ def _num_valid_tokens(ctx) -> int:
 
 
 class PlanningOp(KernelOp):
-    """Build the same communication plan independently on every rank.
+    """Compute expert loads from Top-K expert IDs and build the routing plan."""
 
-    ``tokens_per_expert`` is retained for MoonEP API compatibility. The kernel
-    computes local expert counts from ``topk_flat`` and all-gathers them before
-    balancing, so the compatibility tensor is validated but not consumed.
-    """
-
-    def compute(self, ctx, topk_flat, tokens_per_expert, cu_seqlens, plan):
+    def compute(self, ctx, topk_flat, cu_seqlens, plan):
         rank = int(ctx["rank"])
         R = int(ctx["R"])
         S = int(ctx["S"])
@@ -48,7 +43,6 @@ class PlanningOp(KernelOp):
             "PlanningOp",
             tensors=(
                 ("topk_flat(topk_idx)", topk_flat, [N], torch.int32),
-                ("tokens_per_expert", tokens_per_expert, [E], torch.int32),
                 ("cu_seqlens", cu_seqlens, [E + B], torch.int32),
                 ("plan.dst", plan.dst, [N], torch.int32),
                 ("plan.experts_to_copy", plan.experts_to_copy, [R, B], torch.int32),
@@ -167,5 +161,4 @@ class PrefetchOp(KernelOp):
             weight_home,
             weight_slots,
             experts_to_copy,
-            self.num_sms,
         )

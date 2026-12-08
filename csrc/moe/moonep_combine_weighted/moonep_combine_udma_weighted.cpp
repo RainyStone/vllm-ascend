@@ -20,7 +20,6 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     torch::Tensor dup_loffs,
     torch::Tensor dup_counts,
     torch::Tensor output_sh,
-    void* bandwidth_scratch,
     const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     void* local_workspace,
     int64_t local_workspace_bytes,
@@ -29,8 +28,6 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     void* normalized_dst,
     int64_t normalized_dst_bytes) {
     TORCH_CHECK(local_workspace != nullptr, "local_workspace must not be null");
-    TORCH_CHECK(bandwidth_scratch != nullptr,
-                "bandwidth_scratch must not be null");
 
     auto buf_hidden_nvsh = ByteView(hidden_nvsh);
     auto buf_dst = ByteView(dst);
@@ -41,7 +38,6 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     auto buf_output_sh = ByteView(output_sh);
     auto buf_sync_buffer = ByteView(sync_buffer);
     auto buf_local_workspace = ByteView(local_workspace, local_workspace_bytes);
-    auto buf_bandwidth_scratch = ByteView(bandwidth_scratch, ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes);
     auto buf_normalized_dst = ByteView(normalized_dst, normalized_dst_bytes);
     const std::array<int64_t, 7> config = {
         tiling.rank, tiling.R, tiling.S, tiling.H, tiling.K,
@@ -51,7 +47,7 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
         buf_hidden_nvsh, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
         buf_dup_counts, launch_config, buf_output_sh, buf_sync_buffer,
-        buf_local_workspace, buf_bandwidth_scratch, buf_normalized_dst);
+        buf_local_workspace, buf_normalized_dst);
 }
 
 void CheckSameDevice(
@@ -96,22 +92,10 @@ UdmaCombineWorkspaceLayout GetUdmaCombineWorkspaceLayout(
         hidden_bytes <=
             std::numeric_limits<uint64_t>::max() - routing_bytes,
         "MoonEP UDMA combine gathered hidden workspace size overflows uint64_t");
-    const uint64_t alignment =
-        ascend_moonep::kMoonEPUdmaCombineBandwidthScratchAlign;
-    TORCH_CHECK(
-        hidden_bytes + routing_bytes <=
-            std::numeric_limits<uint64_t>::max() - (alignment - 1),
-        "MoonEP UDMA combine workspace alignment overflows uint64_t");
-    const uint64_t bandwidth_offset =
-        (hidden_bytes + routing_bytes + alignment - 1) & ~(alignment - 1);
-    TORCH_CHECK(
-        bandwidth_offset <= std::numeric_limits<uint64_t>::max() -
-            ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes,
-        "MoonEP UDMA combine bandwidth scratch size overflows uint64_t");
-    const uint64_t bytes = bandwidth_offset + kMoonEPUdmaCombineBandwidthScratchBytes;
+    const uint64_t bytes = hidden_bytes + routing_bytes;
     TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                 "MoonEP UDMA combine workspace size overflows int64_t");
-    return {hidden_bytes, routing_bytes, bandwidth_offset, bytes};
+    return {hidden_bytes, routing_bytes, bytes};
 }
 
 void MoonEPUdmaCombineWeighted(
@@ -210,12 +194,10 @@ void MoonEPUdmaCombineWeighted(
     tiling.num_valid_tokens = static_cast<uint32_t>(num_valid_tokens);
 
     auto* workspace_ptr = static_cast<uint8_t*>(local_workspace.data_ptr());
-    void* bandwidth_scratch = workspace_ptr + workspace.bandwidth_offset;
-
     void* normalized_dst = workspace_ptr + workspace.hidden_bytes;
     LaunchMoonEPUdmaWeightedCombineKernel(
         hidden_nvsh, sync_buffer, dst, dup_groups, dup_loffs, dup_counts, output_sh,
-        bandwidth_scratch, tiling, local_workspace.data_ptr(), static_cast<int64_t>(workspace.bandwidth_offset),
+        tiling, workspace_ptr, static_cast<int64_t>(workspace.hidden_bytes),
         NextCombineSyncEpoch(), source_topk_weights_sk, normalized_dst, static_cast<int64_t>(workspace.routing_bytes));
 }
 

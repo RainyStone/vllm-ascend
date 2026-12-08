@@ -384,7 +384,6 @@ class _MoonEPRuntime:
                 K,
                 E,
                 R,
-                token_padding=1,
                 B=resolve_slot_count(E // R),
                 group=group,
                 explicitly_destroy=True,
@@ -512,20 +511,6 @@ def ensure_runtime_initialized() -> None:
         return
     if get_ep_group().world_size <= 1:
         return
-    # [env-audit] 一次性诊断：worker 进程运行时实际看到的 MoonEP 开关集合
-    # （/proc/environ 只反映 exec 时刻，运行时可能有重注入，故在初始化点直接打印）。
-    import os as _os_audit
-
-    logger.info(
-        "[moonep-env-audit] %s",
-        " ".join(
-            f"{k}={_os_audit.environ.get(k, '<unset>')}"
-            for k in (
-                "MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED",
-                "MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE",
-            )
-        ),
-    )
     _MOONEP_RUNTIME._ensure_initialized()
 
 
@@ -541,37 +526,6 @@ def _geometry(E: int, K: int, H: int) -> dict:
         geo = {"caps": caps, "s_max": caps[-1]}
         _GEO_CACHE[(E, K, H)] = geo
     return geo
-
-
-# Reuse the planning compatibility input and any legacy count scratch.
-_SCRATCH: dict = {}
-
-
-def _scratch_for(E: int, K: int, H: int, device) -> dict:
-    key = (E, K, H)
-    sc = _SCRATCH.get(key)
-    if sc is None:
-        # Planning derives the real expert loads from Top-K expert IDs.
-        sc = {"tpe_compat": torch.zeros(E, dtype=torch.int32, device=device)}
-        _SCRATCH[key] = sc
-    return sc
-
-
-def _local_counts_from_cu(cu: torch.Tensor, sc: dict, E: int) -> torch.Tensor:
-    """Recover Home then Slot counts when the SDK only returns prefixes."""
-    ep_group = get_ep_group()
-    epn = E // ep_group.world_size
-    start = ep_group.rank_in_group * epn
-    n_cu = cu.numel()
-    if "cu_pad" not in sc:
-        sc["cu_pad"] = torch.zeros(n_cu + 1, dtype=torch.int64, device=cu.device)
-        sc["counts"] = torch.empty(n_cu, dtype=torch.int64, device=cu.device)
-    cu_pad = sc["cu_pad"]
-    counts = sc["counts"]
-    # The fixed zero at index 0 also handles the first expert's count.
-    cu_pad[1:].copy_(cu)
-    torch.sub(cu_pad[1:], cu_pad[:-1], out=counts)
-    return torch.cat((counts[start : start + epn], counts[E:]))
 
 
 def _select_buffer_for_step(E: int, K: int, H: int, tokens: int):
@@ -672,9 +626,8 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         hidden_c = pads["hidden"][:capacity]
         topk_c = pads["topk"][:capacity]
         dispatch_route_weights = None
-        # Older SDKs lack the capability flag and require dispatch weights.
         send_dispatch_weights = (
-            not buffer._require_ctx().get("planning_skips_source_dup", False)
+            not buffer._require_ctx()["planning_skips_source_dup"]
             or token_dispatch_input.routing.apply_router_weight_on_input
         )
         if send_dispatch_weights:
@@ -691,18 +644,13 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         # Weighted combine reads the original FP32 Top-K weights on the source rank.
         source_topk_weights_sk = pads["combine_route"][:capacity]
         source_topk_weights_sk[:T, :K].copy_(topk_weights)
-        # SDK validates this compatibility tensor; Planning rebuilds real load
-        # from topk_c, independently of these unused histogram values.
-        sc = _scratch_for(E, K, H, topk_c.device)
-        tpe = sc["tpe_compat"]
 
         dispatch_scale = None
         if use_mxfp8:
-            h_nvs, dispatch_scale, _, cu, plan = buffer.dispatch_mxfp8(
+            h_nvs, dispatch_scale, _, _, plan = buffer.dispatch_mxfp8(
                 hidden_states,
                 dispatch_route_weights,
                 topk_c,
-                tpe,
                 num_tokens=T,
                 wire_storage=hidden_c,
                 zero_copy=True,
@@ -712,11 +660,10 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             # kernel already wrote, so the MLP reads it in place and the
             # library's full-shard copy-out (402 MB/layer) disappears.  The
             # GMM2 may reuse the shard after GMM1 finishes reading on this stream.
-            h_nvs, _, cu, plan = buffer.dispatch(
+            h_nvs, _, _, plan = buffer.dispatch(
                 hidden_c,
                 dispatch_route_weights,
                 topk_c,
-                tpe,
                 zero_copy=True,
                 inter_rank_sync=True,
                 num_tokens=T,
@@ -735,9 +682,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             )
             self._logged_transports.add(log_key)
 
-        local_counts = getattr(plan, "local_counts", None)
-        if local_counts is None:
-            local_counts = _local_counts_from_cu(cu, sc, E)
+        local_counts = plan.local_counts
         # group_list bounds GMM work within the full dispatch shard. Give the MLP
         # a separate view because dispose_tensor() can repoint its Tensor object.
         dispatched_view = h_nvs[:]
@@ -767,7 +712,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             raise ValueError("MoonEP Slot combine requires source-rank route weights")
         buffer = combine_metadata.buffer
         row_counts = combine_metadata.group_list
-        destination = getattr(buffer, "combine_output", None)
+        destination = buffer.combine_output
         if (
             destination is not None
             and hidden_states.shape == destination.shape
@@ -777,9 +722,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         else:
             if row_counts is None:
                 raise ValueError("Fused publish requires counts for a masked tail")
-            publish_options = {"fused_publish": True, "row_counts": row_counts}
-            if getattr(buffer, "supports_prefix_publish", False):
-                publish_options["clear_publish_tail"] = False
+            publish_options = {"fused_publish": True, "row_counts": row_counts, "clear_publish_tail": False}
         out, _, _ = buffer.combine_weighted(
             plan=combine_metadata.plan,
             hidden_nvsh=hidden_states,

@@ -12,11 +12,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     using py::arg;
 
-    // shmem 初始化/终结（CUDA 版没有，新增）。
-    m.def("acl_shmem_init", &ascend_moonep::acl_shmem_init,
-          arg("my_pe"), arg("n_pes"), arg("local_mem_size"), arg("ip_port"),
-          arg("device_id") = -1,
-          "Initialize ACLSHMEM with default bootstrap (ip_port discovery)");
     m.def("acl_shmem_finalize", &ascend_moonep::acl_shmem_finalize,
           "Finalize ACLSHMEM");
 
@@ -25,10 +20,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("acl_shmem_get_unique_id",
           []() { return py::bytes(ascend_moonep::acl_shmem_get_unique_id()); },
           "Generate a UID on rank 0 (raw bytes for dist broadcast)");
-    m.def("acl_shmem_init_uid", &ascend_moonep::acl_shmem_init_uid,
-          arg("my_pe"), arg("n_pes"), arg("local_mem_size"), arg("uid_bytes"),
-          arg("device_id") = -1,
-          "Initialize ACLSHMEM with UID bootstrap (follows the dist group)");
 
     // 对称分配 / 连续视图。
     m.def("acl_dist_alloc", &ascend_moonep::acl_dist_alloc,
@@ -38,9 +29,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           arg("chunk_shape"), arg("dtype"), arg("local_ptr"),
           arg("local_rank"), arg("world_size"),
           "Build a contiguous cross-rank view over symmetric chunks");
-
-    // Dispatch / Combine / Planning are registered in
-    // csrc/torch_classes.cpp as torch.classes.AscendMoonEP.*.
 
     // host 侧：把本地对称地址换算成 pe 上的对称地址（等价 create_sym_peer_addr）。
     m.def("acl_shmem_ptr", &ascend_moonep::acl_shmem_ptr,

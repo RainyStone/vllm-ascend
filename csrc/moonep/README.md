@@ -29,7 +29,6 @@ MXFP8 fused Dispatch writes activation rows and group32 scale rows to separate
 contiguous planes of the symmetric receive window. Inference passes views of
 both planes to GMM. UDMA sends dense activations from its registered workspace
 and overlaps the MTE transfer of the scales.
-Omit the legacy `wire_library` argument when calling `Buffer.dispatch_mxfp8()`.
 
 Both MXFP8 Dispatch variants accept source-side deduplication with
 `MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=1`. Start all expert-parallel ranks

@@ -9,18 +9,10 @@
 
 namespace ascend_moonep {
 
-// 初始化/终结（DEFAULT bootstrap，所有 rank 传相同 ip_port，不依赖 MPI）。
-// 幂等：已初始化则直接返回 0。
-int acl_shmem_init(int my_pe, int n_pes, int64_t local_mem_size,
-                   const std::string& ip_port, int device_id);
 int acl_shmem_finalize();
 
-// UID bootstrap：rank0 生成 UID（返回原始字节），其余 rank 从广播收到后调
-// acl_shmem_init_uid。UID 由调用方在 Python 层用 dist 在 group 内广播，
-// 天然限定对称空间作用域（无需手动分配 ip_port）。
+// Generate bootstrap bytes on rank 0 for broadcast to the SHMEM group.
 std::string acl_shmem_get_unique_id();
-int acl_shmem_init_uid(int my_pe, int n_pes, int64_t local_mem_size,
-                       const std::string& uid_bytes, int device_id);
 
 // 对称分配本地 chunk。返回 (keepalive_tensor, -1, -1)：
 //   keepalive：本地 chunk 的 tensor（data_ptr = chunk 地址），销毁时自动 aclshmem_free；

@@ -4,8 +4,6 @@ import os
 
 import torch
 
-from ._common import record_barrier_round
-
 
 def _env_use_udma(name: str) -> bool:
     key = f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'
@@ -37,11 +35,6 @@ def planning_workspace_sizes(
         )
     )
     return local_elements, symmetric_bytes
-
-
-def planning_capabilities() -> tuple[bool, bool]:
-    """Return native local-count support and the effective source-dedup policy."""
-    return True, torch.ops._C_ascend.moonep_planning_skips_source_dup()
 
 
 def launch_planning_op(
@@ -148,34 +141,10 @@ def launch_fused_mxfp8_dispatch(
     )
 
 
-def launch_planning(ctx: dict, topk_flat, tokens_per_expert, cu_seqlens, plan) -> None:
-    """Populate the caller's routing plan and expert prefix sums."""
-    ctx["kernels"]["planning"].compute(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan)
-
-
-def launch_dispatch(
-    ctx: dict,
-    hidden_sh,
-    route_weights_sk,
-    plan,
-    *,
-    build_dedup_map: bool = True,
-    pdl_trigger: bool = False,
-) -> None:
-    """Scatter with the supplied plan. The optional flags are API compatibility arguments."""
-    ctx["kernels"]["dispatch"].compute(ctx, hidden_sh, route_weights_sk, plan)
-
-
-def launch_inter_rank_sync(ctx: dict) -> None:
-    """Record the stage boundary for callers using the standalone launchers."""
-    record_barrier_round(ctx)
-
-
 def launch_prefetch(
     remote_expert: torch.Tensor,
     prefetch_buffers: torch.Tensor,
     experts_to_copy: torch.Tensor,
-    num_sms: int,
 ) -> torch.Tensor:
     """Prefetch selected expert weights into the provided Slot tensor."""
     assert remote_expert.dtype == torch.bfloat16
@@ -188,23 +157,7 @@ def launch_prefetch(
     assert remote_expert.device == experts_to_copy.device
     assert prefetch_buffers.shape[0] == experts_to_copy.numel()
     assert remote_expert.shape[1:] == prefetch_buffers.shape[1:]
-    assert isinstance(num_sms, int) and num_sms > 0
 
     return torch.ops._C_ascend.moonep_prefetch(
         remote_expert, prefetch_buffers, experts_to_copy, _env_use_udma("prefetch")
     )
-
-
-class PrefetchWeight:
-    """Compatibility wrapper for callers of the original Python package API."""
-
-    def __init__(self, local_mem_size: int):
-        pass
-
-    def compute(self, remote_expert, prefetch_buffers, experts_to_copy, num_experts, num_sms, instance_id, use_udma):
-        if num_experts != remote_expert.size(0):
-            raise RuntimeError("num_experts must equal remote_expert.shape[0]")
-        return torch.ops._C_ascend.moonep_prefetch(remote_expert, prefetch_buffers, experts_to_copy, use_udma)
-
-    def destroy(self):
-        pass
