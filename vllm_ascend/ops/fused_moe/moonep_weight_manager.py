@@ -318,7 +318,7 @@ class _SharedSlots:
                 slots = {}
                 for spec in layout.specs:
                     rows, cols = spec.carrier
-                    slot, _, _ = create_vmm_physical([layout.B, rows, cols], torch.bfloat16, dev)
+                    slot = create_vmm_physical([layout.B, rows, cols], torch.bfloat16, dev)
                     slot.zero_()
                     slots[spec.name] = slot
                 # One contiguous cache allocation per payload, sized to the
@@ -327,9 +327,7 @@ class _SharedSlots:
                 if _CACHED_EXPERT_COUNT > 0:
                     for spec in layout.specs:
                         rows, cols = spec.carrier
-                        c, _, _ = create_vmm_physical(
-                            [cache_layers, _CACHED_EXPERT_COUNT, rows, cols], torch.bfloat16, dev
-                        )
+                        c = create_vmm_physical([cache_layers, _CACHED_EXPERT_COUNT, rows, cols], torch.bfloat16, dev)
                         c.zero_()
                         cache[spec.name] = c
                 # full [E+B] projections need home chunks; built per layer, so
@@ -353,7 +351,7 @@ class _LayerWeightState:
         cache_layer_count: int,
     ):
         from vllm_ascend.moonep.buffer_c import (
-            attach_local_source_vas,
+            attach_local_source_addresses,
             create_full_projection_tensor,
             create_vmm_physical,
         )
@@ -379,11 +377,11 @@ class _LayerWeightState:
         for spec in self._specs:
             rows, cols = spec.carrier
             # per-layer home chunk (mirror of the local vllm weight rows)
-            home, _, _ = create_vmm_physical([epn, rows, cols], torch.bfloat16, dev)
+            home = create_vmm_physical([epn, rows, cols], torch.bfloat16, dev)
             home.zero_()
             slot = shared["slots"][spec.name]
             full = create_full_projection_tensor(home, slot, E, B, rank, dev)
-            attach_local_source_vas(full, home.data_ptr(), slot.data_ptr())
+            attach_local_source_addresses(full, home.data_ptr(), slot.data_ptr())
             self.slots[spec.name] = slot
             self.homes[spec.name] = home
             self.fulls[spec.name] = full
@@ -566,7 +564,6 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
     from vllm_ascend.moonep.buffer_c import (
         VmmProjection,
-        acl_vmm_access_device_id,
         acl_vmm_granularity,
         acl_vmm_map,
         acl_vmm_release,
@@ -598,8 +595,7 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
         for alloc, off in ((home_alloc, 0), (slot_alloc, slot_off)):
             va = base + off
             acl_vmm_map(va, int(alloc.size), alloc.mem_handle, 0)
-            # Access permissions use the physical device ID. Other VMM calls use the logical ID.
-            acl_vmm_set_access(va, int(alloc.size), acl_vmm_access_device_id(int(dev)))
+            acl_vmm_set_access(va, int(alloc.size), int(dev))
             segments.append((va, int(alloc.size), alloc.mem_handle))
     except Exception:
         for va, _, _ in segments:
@@ -778,8 +774,7 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
 
     def _after(plan):
         ctx = buffer._require_ctx()
-        # Check before any stream/event submission. Never silently run an old
-        # UDMA runtime on shared QP0 when overlap is requested.
+        # Overlapped UDMA prefetch must use a dedicated queue.
         if (
             _PREFETCH_OVERLAP != "none"
             and ctx.get("_prefetch_use_udma", False)

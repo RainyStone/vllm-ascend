@@ -64,6 +64,8 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
     out = dispatcher.token_dispatch(inputs)
     selected, skipped = (dispatch_mxfp8, dispatch) if use_mxfp8 else (dispatch, dispatch_mxfp8)
     selected.assert_called_once()
+    assert selected.call_args.kwargs["num_tokens"] == inputs.hidden_states.shape[0]
+    assert selected.call_args.kwargs["zero_copy"]
     skipped.assert_not_called()
     _, dispatched_weights, expert_ids = selected.call_args.args
     torch.testing.assert_close(expert_ids[:2], topk.to(torch.int32))
@@ -91,7 +93,7 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
     buffer.combine_output = rows
     assert dispatcher.token_combine(rows, out.combine_metadata).shape == inputs.hidden_states.shape
     assert combine.call_args.kwargs["zero_copy"]
-    assert combine.call_args.kwargs["inter_rank_sync"]
+    assert combine.call_args.kwargs["num_tokens"] == inputs.hidden_states.shape[0]
     assert "fused_publish" not in combine.call_args.kwargs
     assert "row_counts" not in combine.call_args.kwargs
     source_weights = combine.call_args.kwargs["source_topk_weights_sk"]
@@ -143,9 +145,9 @@ def test_moonep_selects_same_capacity_across_ranks(
 
 
 @pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
-@pytest.mark.parametrize("skip_dedup", [False, True], ids=["dedup", "no-dedup"])
+@pytest.mark.parametrize("send_weights", [False, True], ids=["no-weights", "with-weights"])
 @pytest.mark.parametrize("zero_copy", [False, True])
-def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, zero_copy):
+def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, send_weights, zero_copy):
     from vllm_ascend.moonep import launchers, planning
     from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
 
@@ -157,12 +159,15 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, z
         "K": top_k,
         "E": 4,
         "NvS": capacity * top_k,
-        "planning_skips_source_dup": skip_dedup,
         "_dispatch_use_udma": use_udma,
         "hidden_buf": storage,
         "hidden_buf_local": storage,
         "rank": 0,
     }
+    route_weights = None
+    if send_weights:
+        route_weights = torch.full((capacity, top_k), 0.5)
+        ctx["weights_buf_local"] = torch.arange(capacity * top_k, dtype=torch.float32)
     plan = object()
     prefix = torch.tensor([0, 2, 4], dtype=torch.int32)
     buffer = SimpleNamespace(
@@ -181,8 +186,8 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, z
     topk = torch.zeros(capacity, top_k, dtype=torch.int32)
     activation = torch.zeros(2, hidden, dtype=torch.float8_e4m3fn)
     scales = torch.zeros(2, hidden // 64, 2, dtype=torch.uint8)
-    output, output_scales, *_ = transport.dispatch(
-        hidden_states, None, topk, quantize=lambda _: (activation, scales), zero_copy=zero_copy
+    output, output_scales, received_weights, *_ = transport.dispatch(
+        hidden_states, route_weights, topk, quantize=lambda _: (activation, scales), zero_copy=zero_copy
     )
     assert output.is_contiguous() and output_scales.is_contiguous()
     assert (output.data_ptr() == storage.data_ptr()) == zero_copy
@@ -192,7 +197,12 @@ def test_mxfp8_transport_fuses_source_dedup(monkeypatch, use_udma, skip_dedup, z
     args = launch_fused.call_args.args
     assert (args[6] is not None) == use_udma
     assert torch.equal(args[5], prefix[-1:])
+    assert args[7] is route_weights
     assert args[-1] is plan
+    if send_weights:
+        torch.testing.assert_close(received_weights, ctx["weights_buf_local"])
+    else:
+        assert received_weights is None
 
 
 def test_mxfp8_transport_requires_fused_dispatch(monkeypatch):

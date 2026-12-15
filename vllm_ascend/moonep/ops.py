@@ -23,7 +23,7 @@ def _validate_tensor_inputs(op_name, tensors):
 
 
 def _num_valid_tokens(ctx) -> int:
-    """Real (pre-pad) token count for this call; 0 = legacy full-capacity."""
+    """A zero token bound selects the entire capacity tier."""
     return int(ctx.get("num_valid_tokens", 0) or 0)
 
 
@@ -84,10 +84,7 @@ class DispatchOp(KernelOp):
     """Scatter activations and optional route weights using the tables produced by planning."""
 
     def compute(self, ctx, hidden_sh, route_weights_sk, plan):
-        weights_buf = (
-            ctx["weights_buf"].view(torch.float32)
-            if route_weights_sk is not None else None
-        )
+        weights_buf = ctx["weights_buf"].view(torch.float32) if route_weights_sk is not None else None
         launch_dispatch_op(
             hidden_sh,
             route_weights_sk,
@@ -130,8 +127,21 @@ class CombineOp(KernelOp):
                 self._workspace_tokens = ctx["S"]
             scratch = self._local_workspace
         torch.ops._C_ascend.moonep_combine_weighted(
-            hidden, source_topk_weights_sk, plan.dst, plan.dup_groups, plan.dup_loffs, plan.dup_counts,
-            output_sh, ctx["S"], _num_valid_tokens(ctx), h, k, ranks, ctx["rank"], sync, scratch,
+            hidden,
+            source_topk_weights_sk,
+            plan.dst,
+            plan.dup_groups,
+            plan.dup_loffs,
+            plan.dup_counts,
+            output_sh,
+            ctx["S"],
+            _num_valid_tokens(ctx),
+            h,
+            k,
+            ranks,
+            ctx["rank"],
+            sync,
+            scratch,
         )
 
     def destroy(self):

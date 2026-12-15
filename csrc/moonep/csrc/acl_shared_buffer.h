@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ATen/ATen.h>
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -14,33 +13,7 @@ int acl_shmem_finalize();
 // Generate bootstrap bytes on rank 0 for broadcast to the SHMEM group.
 std::string acl_shmem_get_unique_id();
 
-// 对称分配本地 chunk。返回 (keepalive_tensor, -1, -1)：
-//   keepalive：本地 chunk 的 tensor（data_ptr = chunk 地址），销毁时自动 aclshmem_free；
-//   fd / owned_handle：shmem 无跨进程 fd 与 mem handle，固定占位 -1。
-std::tuple<at::Tensor, int64_t, int64_t> acl_dist_alloc(
-    const std::vector<int64_t>& shape, at::ScalarType dtype);
-
-// 构造跨 rank 的连续视图。local_ptr 是本地 chunk 地址（keepalive.data_ptr()），
-// local_rank 须与 shmem my_pe 一致。返回 shape = [world_size] + chunk_shape 的
-// tensor，stride[0] = shmem_rank_stride() / elem_size，即 rank s 的 chunk 首地址
-// = data_ptr + s * shmem_rank_stride()。视图不拥有内存。
-at::Tensor acl_dist_map(const std::vector<int64_t>& chunk_shape,
-                        at::ScalarType dtype, int64_t local_ptr,
-                        int64_t local_rank, int64_t world_size);
-
-// host 侧：把本地对称地址换算成 pe 上的对称地址（等价 shmem 的 aclshmem_ptr）。
-int64_t acl_shmem_ptr(int64_t local_ptr, int pe);
-
-// host 侧 RMA（包装 shmem 的 on_stream 变体，流异步）：
-//   put: dst_local 是本地对称地址（shmem 按 pe 翻译到对端），src 是本地设备地址
-//   get: src_local 是本地对称地址（按 pe 翻译），dst 是本地设备地址
-//   stream: aclrtStream 句柄（整数形式），传 0 用默认流。
-void acl_shmem_putmem(int64_t dst_local, int64_t src, int64_t nbytes, int pe,
-                      int64_t stream);
-void acl_shmem_getmem(int64_t dst, int64_t src_local, int64_t nbytes, int pe,
-                      int64_t stream);
-
-// shmem barrier：全局等所有 rank，并保证 pending RMA 完成（on_stream 后必调）。
+// Wait for all SHMEM ranks and outstanding remote memory operations.
 void acl_shmem_barrier_all();
 
 // ================================================================
@@ -55,23 +28,19 @@ void acl_vmm_release(int64_t va);
 void acl_vmm_map(int64_t va, int64_t size, int64_t handle, int64_t offset);
 void acl_vmm_unmap(int64_t va);
 void acl_vmm_set_access(int64_t va, int64_t size, int64_t device_id);
-int64_t acl_vmm_export_shareable(int64_t handle);
-int64_t acl_vmm_import_shareable(int64_t shareable, int64_t device_id);
 // 导出 Fabric V2 shareable handle（Ascend950：由 caller 提供，shmem 不再 export）。
 // 返回 64 字节 aclrtMemFabricHandle 的原始字节。
 std::string acl_vmm_export_fabric(int64_t handle);
 // 高层事务：malloc→reserve→map→set_access→export（任一步失败回滚 unmap→release→free）。
-// 返回 (source_va, mem_handle, 0, size, fabric_bytes)。第三个字段保留用于接口兼容。
+// 返回 (source_va, mem_handle, 0, size, fabric_bytes)。第三个字段为原生扩展的保留位。
 // fabric_bytes 是供 SHMEM 初始化使用的 64 字节 Fabric V2 句柄。
 std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source(
     int64_t size, int64_t device_id);
 void acl_vmm_free_source(int64_t va, int64_t handle);
 
 // ================================================================
-// shmem buffer-heap（PR-653：aclshmemx_init_attr_with_buffers）
+// shmem buffer-heap（aclshmemx_init_attr_with_buffers）
 // ================================================================
-// mem_type: 0=HOST_SIDE, 1=DEVICE_SIDE（默认 DEVICE_SIDE）。
-int64_t acl_shmem_get_heap_base(int64_t mem_type);
 // 把已注册进 buffer-backed 对称空间的本地 VA 翻译成本地对称地址；0 = 未注册。
 int64_t acl_shmem_get_buffer_ptr(int64_t local_va);
 // descriptors = [(addr, size, mem_handle, fabric_bytes), ...]，对齐新
@@ -98,5 +67,4 @@ int acl_shmem_init_with_buffers_ip_port(
 std::vector<int64_t> acl_shmem_plan_udma_qp_layout(
     bool enable_udma, uint32_t qp_count, bool prefetch_overlap);
 std::vector<int64_t> acl_shmem_udma_qp_layout();
-void acl_shmem_barrier_all_on_stream(int64_t stream);
 }

@@ -8,6 +8,8 @@ import ctypes
 import os
 from pathlib import Path
 
+from .launchers import launch_prefetch
+
 _PKG_DIR = Path(__file__).resolve().parent
 
 
@@ -63,6 +65,7 @@ if _has_cpp_extension():
     import torch_npu  # noqa: F401,E402
 
     from vllm_ascend import vllm_ascend_C  # noqa: F401,E402
+
     from . import _C as _C  # noqa: F401,E402
 else:
     # Keep native exports discoverable when the extension is absent.
@@ -71,21 +74,18 @@ else:
 
 def _load_buffer_api():
     """Load Buffer and SHMEM lifecycle helpers on first access."""
-    from .shmem_runtime import ShmemRuntime, runtime_library_info
-    from .planning import MoonEPCommPlan
     from .api import Buffer
+    from .planning import MoonEPCommPlan
+    from .shmem_runtime import ShmemRuntime
 
     return {
         "Buffer": Buffer,
         "MoonEPCommPlan": MoonEPCommPlan,
         "ShmemRuntime": ShmemRuntime,
-        "runtime_library_info": runtime_library_info,
     }
 
 
-_BUFFER_API_NAMES = frozenset({
-    "Buffer", "MoonEPCommPlan", "ShmemRuntime", "runtime_library_info"
-})
+_BUFFER_API_NAMES = frozenset({"Buffer", "MoonEPCommPlan", "ShmemRuntime"})
 _BUF_API_CACHE = None
 
 
@@ -97,12 +97,10 @@ def __getattr__(name):
         return _BUF_API_CACHE[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-from .launchers import launch_prefetch
 
 __all__ = [
     "Buffer",
     "MoonEPCommPlan",
     "ShmemRuntime",
-    "runtime_library_info",
     "launch_prefetch",
 ]

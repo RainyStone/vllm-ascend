@@ -19,6 +19,36 @@ def native_ops():
     return torch.ops._C_ascend
 
 
+def test_vmm_registration_and_release(native_ops, monkeypatch):
+    from vllm_ascend.moonep import buffer_c
+
+    monkeypatch.setattr(buffer_c, "_VMM_REGISTRY", [])
+    monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
+    monkeypatch.setattr(buffer_c, "acl_vmm_granularity", lambda device: 4096)
+    fabric = bytes(range(64))
+    allocate = Mock(return_value=(8192, 123, 0, 4096, fabric))
+    release = Mock()
+    monkeypatch.setattr(buffer_c, "acl_vmm_alloc_source", allocate)
+    monkeypatch.setattr(buffer_c, "acl_vmm_free_source", release)
+    view = torch.empty(3, 4, dtype=torch.bfloat16)
+    monkeypatch.setattr(buffer_c, "create_sym_tensor_from_ptr", Mock(return_value=view))
+
+    tensor = buffer_c.create_vmm_physical([3, 4], torch.bfloat16, 1)
+    assert tensor is view
+    allocate.assert_called_once_with(4096, 1)
+    assert buffer_c.symmetric_descriptors() == ((8192, 4096, 123, fabric),)
+
+    monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", True)
+    with pytest.raises(RuntimeError, match="before a successful collective shmem finalize"):
+        tensor._vmm_allocation.destroy()
+    release.assert_not_called()
+    monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
+    tensor._vmm_allocation.destroy()
+    tensor._vmm_allocation.destroy()
+    release.assert_called_once_with(8192, 123)
+    assert buffer_c.symmetric_descriptors() == ()
+
+
 def test_public_extension_registers_moonep_without_shmem(native_ops):
     # Test import order in a fresh interpreter. The parent has already loaded MoonEP.
     script = textwrap.dedent("""
@@ -60,8 +90,19 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
 @pytest.mark.parametrize(
     ("name", "written"),
     [
-        ("moonep_planning", {"dst", "cu_seqlens", "experts_to_copy", "dup_groups", "dup_loffs",
-                             "dup_counts", "local_workspace", "local_counts"}),
+        (
+            "moonep_planning",
+            {
+                "dst",
+                "cu_seqlens",
+                "experts_to_copy",
+                "dup_groups",
+                "dup_loffs",
+                "dup_counts",
+                "local_workspace",
+                "local_counts",
+            },
+        ),
         ("moonep_dispatch", {"hidden_buf", "weights_buf", "sync"}),
         ("moonep_dispatch.mxfp8", {"output", "output_scales", "packed_input", "hidden_buf", "weights_buf", "sync"}),
         ("moonep_prefetch", {"slots"}),
@@ -101,19 +142,23 @@ def test_launchers_use_registered_schemas(native_ops, monkeypatch, udma):
     hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
     sync = torch.zeros(8, dtype=torch.uint8)
     plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
-    ctx = dict(hidden_buf=hidden, dispatch_sync_buffer=sync, S=1, K=1, R=1, rank=0,
-               num_valid_tokens=1, _dispatch_use_udma=udma)
+    ctx = dict(
+        hidden_buf=hidden, dispatch_sync_buffer=sync, S=1, K=1, R=1, rank=0, num_valid_tokens=1, _dispatch_use_udma=udma
+    )
     home = hidden.reshape(1, 1, 1)
     slots = torch.empty_like(home)
     with CaptureMoonEPOps() as capture:
-        launchers.launch_planning_op(ids, ids, ids, ids, ids, ids, ids, ids, 128, 64,
-                                     1, 1, 1, 1, 1, 1, 8, 0, 1, local_counts=None)
+        launchers.launch_planning_op(
+            ids, ids, ids, ids, ids, ids, ids, ids, 128, 64, 1, 1, 1, 1, 1, 1, 8, 0, 1, local_counts=None
+        )
         launchers.launch_dispatch_op(hidden, None, ids, ids, ids, ids, hidden, None, sync, 1, 1, 1, 1, 1, 0)
         launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, hidden if udma else None, None, plan)
         assert launchers.launch_prefetch(home, slots, ids) is slots
     assert [call[0] for call in capture.calls] == [
-        native_ops.moonep_planning.default, native_ops.moonep_dispatch.default,
-        native_ops.moonep_dispatch.mxfp8, native_ops.moonep_prefetch.default,
+        native_ops.moonep_planning.default,
+        native_ops.moonep_dispatch.default,
+        native_ops.moonep_dispatch.mxfp8,
+        native_ops.moonep_prefetch.default,
     ]
     assert all(args[-1] is udma for _, args in capture.calls[1:])
 

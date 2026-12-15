@@ -242,9 +242,9 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
-@pytest.mark.parametrize("enable_fused_mc2", [0, 1])
+@pytest.mark.parametrize("enable_fused_mc2", [0, 2, 3])
 def test_select_moe_comm_method_with_moonep_skips_native_selection(monkeypatch, enable_fused_mc2):
-    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3)
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -259,7 +259,7 @@ def test_select_moe_comm_method_with_moonep_skips_native_selection(monkeypatch, 
 
 @pytest.mark.parametrize("capacity", [None, 128])
 def test_select_moe_comm_method_with_moonep_requires_capacity(monkeypatch, capacity):
-    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3)
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_moonep=True))
     monkeypatch.setattr(afc, "get_moonep_tokens_capacity", lambda: capacity)
 

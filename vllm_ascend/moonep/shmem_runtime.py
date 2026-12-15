@@ -11,26 +11,18 @@ import os
 import torch
 import torch.distributed as dist
 
-from ._common import (
-    ACLSHMEM_DATA_OP_MTE,
-    ACLSHMEM_DATA_OP_UDMA,
-    SHMEM_LARGE_PAGE,
-    compute_shmem_mem_size,
-)
+from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id
+from ._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 from .buffer_c import (
     shmem_finalize,
-    shmem_init_with_ip_port,
     shmem_init_with_buffer,
+    shmem_init_with_ip_port,
     symmetric_descriptors,
 )
-from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id
-from .runtime_audit import audit_loaded_shmem_library
 
 
 def _env_udma_enabled() -> bool:
-    return os.environ.get("ASCEND_MOONEP_USE_UDMA", "0").strip().lower() in (
-        "1", "true", "yes", "on"
-    )
+    return os.environ.get("ASCEND_MOONEP_USE_UDMA", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def default_shmem_ip_port(master_addr: str, master_port: int) -> str:
@@ -67,41 +59,6 @@ class ShmemRuntime:
 
     _initialized = False
     _poisoned = False
-    _runtime_library_record = None
-
-    @staticmethod
-    def compute_mem_size(
-        S: int,
-        H: int,
-        K: int,
-        E: int,
-        H_prime: int,
-        num_ep_ranks: int,
-        **kwargs,
-    ) -> int:
-        """Per-PE symmetric heap bytes needed for a given MoonEP config.
-
-        Convenience over ``_common.compute_shmem_mem_size``: pass the model
-        config (S seqlen, K topk count, E expert count, H / H' hidden sizes,
-        num_ep_ranks) and get the 2 MiB-aligned ``mem_size`` to feed to
-        ``ShmemRuntime.init``. The calculation covers the Buffer's symmetric
-        chunks, the RMA op workspaces and the prefetch
-        weight slots; extra framework-side symmetric tensors can be added via
-        ``owner_weight_bytes`` / the ``*_slots`` counts.
-        """
-        return compute_shmem_mem_size(S, H, K, E, H_prime, num_ep_ranks, **kwargs)
-
-    @classmethod
-    def init(cls, group=None, mem_size: int = None, uid=None) -> None:
-        """[已移除] 遗留的 UID+``local_mem_size`` 对称堆初始化。
-
-        当前只支持 buffer-backed 初始化：先构造 Buffer / ``create_vmm_physical``
-        登记 descriptor，再调 ``ShmemRuntime.init_with_buffer``。遗留路径与本进程
-        的 buffer-backed 堆互斥，保留符号但显式报错，避免误用被 C 侧幂等检查静默吞掉。
-        """
-        raise RuntimeError(
-            "ShmemRuntime.init(local_mem_size) 已移除：仅支持 buffer-backed "
-            "ShmemRuntime.init_with_buffer（PR-653）")
 
     @classmethod
     def _check_init_preconditions(
@@ -109,9 +66,7 @@ class ShmemRuntime:
     ) -> tuple[bool, bool]:
         """Return the effective UDMA setting and whether initialization is complete."""
         if cls._poisoned:
-            raise RuntimeError(
-                "shmem runtime is poisoned by a prior finalize failure; "
-                "reinitialization is forbidden")
+            raise RuntimeError("shmem runtime is poisoned by a prior finalize failure; reinitialization is forbidden")
         if enable_udma is None:
             enable_udma = _env_udma_enabled()
         if prefetch_overlap:
@@ -124,14 +79,18 @@ class ShmemRuntime:
         return enable_udma, already_initialized
 
     @classmethod
-    def init_with_buffer(cls, group=None, descriptors=None, uid_bytes=None,
-                         tail_bytes: int = 0, ip_port: str | None = None,
-                         enable_udma: bool | None = None, qp_count: int = 0,
-                         prefetch_overlap: bool = False) -> None:
-        """Initialize the buffer-backed shmem symmetric heap (PR-653, collective).
-
-        Uses caller-mapped CANN VMM buffers instead of ``local_mem_size``. Two
-        bootstraps:
+    def init_with_buffer(
+        cls,
+        group=None,
+        descriptors=None,
+        uid_bytes=None,
+        tail_bytes: int = 0,
+        ip_port: str | None = None,
+        enable_udma: bool | None = None,
+        qp_count: int = 0,
+        prefetch_overlap: bool = False,
+    ) -> None:
+        """Collectively initialize SHMEM from registered VMM buffers.
 
           - ``ip_port is None``（默认）：UID bootstrap（单机）。rank0 生成 UID 并
             在 ``group`` 内广播；全体 rank 用同一 UID 调
@@ -152,10 +111,15 @@ class ShmemRuntime:
         if enable_udma and not qp_count:
             qp_count = 2
         if ip_port is not None:
-            cls.init_with_ip_port(group=group, descriptors=descriptors,
-                                  tail_bytes=tail_bytes, ip_port=ip_port,
-                                  enable_udma=enable_udma, qp_count=qp_count,
-                                  prefetch_overlap=prefetch_overlap)
+            cls.init_with_ip_port(
+                group=group,
+                descriptors=descriptors,
+                tail_bytes=tail_bytes,
+                ip_port=ip_port,
+                enable_udma=enable_udma,
+                qp_count=qp_count,
+                prefetch_overlap=prefetch_overlap,
+            )
             return
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
@@ -183,29 +147,38 @@ class ShmemRuntime:
                 else torch.empty(length, dtype=torch.uint8, device=device)
             )
             if int(uid_tensor.numel()) != length:
-                raise RuntimeError(
-                    "aclshmem UID length changed while preparing subgroup broadcast"
-                )
+                raise RuntimeError("aclshmem UID length changed while preparing subgroup broadcast")
             dist.broadcast(uid_tensor, src=uid_root, group=group)
             uid_bytes = bytes(uid_tensor.cpu().tolist())
         if descriptors is None:
             descriptors = symmetric_descriptors()
         shmem_init_with_buffer(
-            descriptors, int(rank), int(world_size), uid_bytes,
+            descriptors,
+            int(rank),
+            int(world_size),
+            uid_bytes,
             tail_bytes=int(tail_bytes),
-            data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma
-                                 else ACLSHMEM_DATA_OP_MTE),
+            data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
-            enable_udma=enable_udma, qp_count=qp_count,
-            prefetch_overlap=prefetch_overlap)
+            enable_udma=enable_udma,
+            qp_count=qp_count,
+            prefetch_overlap=prefetch_overlap,
+        )
         cls._initialized = True
 
     @classmethod
-    def init_with_ip_port(cls, group=None, ip_port=None, descriptors=None,
-                          tail_bytes: int = 0, rank: int | None = None,
-                          world_size: int | None = None,
-                          enable_udma: bool | None = None, qp_count: int = 0,
-                          prefetch_overlap: bool = False) -> None:
+    def init_with_ip_port(
+        cls,
+        group=None,
+        ip_port=None,
+        descriptors=None,
+        tail_bytes: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        enable_udma: bool | None = None,
+        qp_count: int = 0,
+        prefetch_overlap: bool = False,
+    ) -> None:
         """Initialize the buffer-backed shmem heap via ip_port/DEFAULT bootstrap
         （多机，collective）。
 
@@ -232,7 +205,8 @@ class ShmemRuntime:
                 "ShmemRuntime.init_with_ip_port requires ip_port "
                 "('tcp://<rank0_ip>:<port>' or 'tcp6://[ipv6]:<port>'); pass it "
                 "explicitly, or set MASTER_ADDR/MASTER_PORT for a multi-node "
-                "torchrun launch")
+                "torchrun launch"
+            )
         if rank is None and world_size is None:
             rank = dist.get_rank(group=group)
             world_size = dist.get_world_size(group=group)
@@ -244,21 +218,23 @@ class ShmemRuntime:
             if not isinstance(rank, int) or not isinstance(world_size, int):
                 raise TypeError("rank and world_size must be integers")
             if world_size <= 0 or rank < 0 or rank >= world_size:
-                raise ValueError(
-                    f"invalid rank/world_size: rank={rank}, world_size={world_size}"
-                )
+                raise ValueError(f"invalid rank/world_size: rank={rank}, world_size={world_size}")
         if descriptors is None:
             descriptors = symmetric_descriptors()
         if enable_udma and not qp_count:
             qp_count = 2
         shmem_init_with_ip_port(
-            int(rank), int(world_size), ip_port, descriptors,
+            int(rank),
+            int(world_size),
+            ip_port,
+            descriptors,
             tail_bytes=int(tail_bytes),
-            data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma
-                                 else ACLSHMEM_DATA_OP_MTE),
+            data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
-            enable_udma=enable_udma, qp_count=qp_count,
-            prefetch_overlap=prefetch_overlap)
+            enable_udma=enable_udma,
+            qp_count=qp_count,
+            prefetch_overlap=prefetch_overlap,
+        )
         cls._initialized = True
 
     @staticmethod
@@ -268,13 +244,13 @@ class ShmemRuntime:
 
         planner = getattr(_C, "acl_shmem_plan_udma_qp_layout", None)
         if planner is None:
-            raise RuntimeError(
-                "UDMA prefetch overlap ABI unavailable; rebuild the SDK and kernels")
+            raise RuntimeError("UDMA prefetch overlap ABI unavailable; rebuild the SDK and kernels")
         return tuple(planner(True, qp_count, True))
 
     @classmethod
     def require_udma_prefetch_overlap(
-        cls, qp_count: int | None = None,
+        cls,
+        qp_count: int | None = None,
     ) -> tuple[int, int, int]:
         """Reject an old/shared-QP runtime before issuing work on a side stream."""
         from . import _C
@@ -286,12 +262,12 @@ class ShmemRuntime:
         if layout not in ((3, 2, 2), (6, 4, 3)):
             raise RuntimeError(
                 f"UDMA prefetch overlap requires dedicated queues; got {layout}. "
-                "Restart with prefetch_overlap=True; do not reuse QP0.")
+                "Restart with prefetch_overlap=True; do not reuse QP0."
+            )
         if qp_count is not None:
             expected = cls.validate_udma_prefetch_overlap(qp_count)
             if layout != expected:
-                raise RuntimeError(
-                    f"UDMA QP layout mismatch: initialized={layout}, requested={expected}")
+                raise RuntimeError(f"UDMA QP layout mismatch: initialized={layout}, requested={expected}")
         return layout
 
     @classmethod
@@ -308,8 +284,8 @@ class ShmemRuntime:
             if rc != 0:
                 cls._poisoned = True
                 raise RuntimeError(
-                    f"aclshmem_finalize failed with {rc}; runtime state and "
-                    "caller-owned VMM backing remain live")
+                    f"aclshmem_finalize failed with {rc}; runtime state and caller-owned VMM backing remain live"
+                )
             cls._initialized = False
             cls._poisoned = False
             return rc
@@ -318,13 +294,6 @@ class ShmemRuntime:
     @classmethod
     def is_initialized(cls) -> bool:
         return cls._initialized
-
-    @classmethod
-    def runtime_library_info(cls) -> dict[str, object] | None:
-        """Return a copy of the last successful pre-init runtime identity audit."""
-        if cls._runtime_library_record is None:
-            return None
-        return dict(cls._runtime_library_record)
 
     @staticmethod
     def rank() -> int:
@@ -338,8 +307,3 @@ class ShmemRuntime:
     def barrier(group=None) -> None:
         """Wait for all SHMEM ranks, independent of the optional process group."""
         acl_shmem_barrier_all()
-
-
-def runtime_library_info() -> dict[str, object] | None:
-    """Return the cached ``libshmem.so`` realpath/dev/inode/SHA256 evidence."""
-    return ShmemRuntime.runtime_library_info()

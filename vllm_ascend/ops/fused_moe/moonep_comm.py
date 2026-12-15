@@ -271,8 +271,9 @@ def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: 
         bootstrap,
     )
     if bootstrap == "ipport":
-        from vllm_ascend.moonep.buffer_c import symmetric_descriptors
         from vllm.config import get_current_vllm_config
+
+        from vllm_ascend.moonep.buffer_c import symmetric_descriptors
 
         port = envs.MOONEP_SHMEM_BOOTSTRAP_PORT
         parallel = get_current_vllm_config().parallel_config
@@ -288,8 +289,7 @@ def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: 
                 loopback = bootstrap_ip.lower() == "localhost"
             if loopback:
                 raise RuntimeError(
-                    "Multi-node MoonEP requires --data-parallel-address "
-                    "to be reachable from every node, not loopback"
+                    "Multi-node MoonEP requires --data-parallel-address to be reachable from every node, not loopback"
                 )
         shmem_runtime.init_with_ip_port(
             group=group,
@@ -337,7 +337,6 @@ class _MoonEPRuntime:
     def _initialize_locked(self):
         # Initialize the native MoonEP package only when the runtime is selected.
         from vllm_ascend.moonep import Buffer, ShmemRuntime
-
         from vllm_ascend.ops.fused_moe.moonep_weight_manager import _build_slot_states, resolve_slot_count
 
         if ShmemRuntime.is_initialized():
@@ -488,22 +487,10 @@ _MOONEP_RUNTIME = _MoonEPRuntime()
 
 
 def ensure_runtime_initialized() -> None:
-    """MindSpeed-style wiring-time init for the MoonEP runtime.
+    """Initialize the registered layers after weight loading and before the first forward.
 
-    Mirrors MindSpeed-MM (init_moonep_layer_states): as soon as the model graph
-    exists (end of worker load_model — every AscendFusedMoE layer is then
-    registered), construct all symmetric Buffers and run the single collective
-    ShmemRuntime.init_with_buffer, *before any forward*. Doing it lazily inside
-    the first forward worked for the MTE path but the UDMA path stalls in the
-    engine; early collective init on an otherwise-quiet device state is the
-    MindSpeed pattern that keeps the UDMA/URMA kernels healthy.
-
-    一并把 AICPU custom 调度器预热提前到这里（collective init 之前）：
-    ``_initialize_locked`` 里若先建了跨设备映射，A5 attention metadata 这类
-    AICPU custom 算子就再也起不来了，整个 DP wave 会挂死——见
-    ``_warmup_aicpu_custom_scheduler``。
-
-    Idempotent; no-op when MoonEP is not enabled or EP world size <= 1.
+    Warm up the AICPU scheduler before establishing cross-device mappings.
+    All EP ranks must enter SHMEM initialization with the same buffer layout.
     """
     from vllm_ascend.ascend_config import get_ascend_config
 
@@ -562,8 +549,7 @@ def _moonep_dispatch_transport(quant, hidden_states) -> str:
     if mxfp.act_quant_type not in (None, torch.float8_e4m3fn):
         raise NotImplementedError("W4A8MXFP dispatch requires E4M3 activations")
 
-    # These dependencies stay lazy: native Off and BF16-only models do not
-    # need to load the SDK wire module or MXFP dtype compatibility helpers.
+    # BF16 dispatch does not need the MXFP8 layout helpers.
     FLOAT8_E8M0FNU_DTYPE = getattr(torch, "float8_e8m0fnu", None)
     from vllm_ascend.moonep.mxfp8_transport import wire_geometry
 
@@ -665,7 +651,6 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
                 dispatch_route_weights,
                 topk_c,
                 zero_copy=True,
-                inter_rank_sync=True,
                 num_tokens=T,
                 reuse_outputs=True,
             )
@@ -728,7 +713,6 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
             hidden_nvsh=hidden_states,
             source_topk_weights_sk=combine_metadata.source_topk_weights_sk,
             num_tokens=T,
-            inter_rank_sync=True,
             **publish_options,
         )
         return out[:T].view(combine_metadata.hidden_shape)
@@ -757,7 +741,7 @@ class MoonEPCommImpl(MoECommMethod):
 
         layer = fused_experts_input.layer
         if layer is None or quant_method is None:
-            raise RuntimeError("MoonEP v0.30 requires the routed-expert layer and quant method")
+            raise RuntimeError("MoonEP requires the routed-expert layer and quant method")
         if fused_experts_input.lora_context is not None:
             raise NotImplementedError("MoonEP Slot does not support MoE LoRA")
         lookup_slot_state = _MOONEP_RUNTIME.lookup_slot_state

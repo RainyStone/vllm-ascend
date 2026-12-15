@@ -1,6 +1,5 @@
 #include "acl_shared_buffer.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <tuple>
@@ -8,7 +7,6 @@
 #include <vector>
 
 #include <torch/extension.h>
-#include <torch_npu/csrc/aten/common/from_blob.h>
 
 #include "acl/acl.h"
 #include "shmem.h"
@@ -58,10 +56,8 @@ bool acquire_init_path(InitPath requested) {
     }
     if (g_init_path == InitPath::NONE) {
         TORCH_CHECK(false,
-            "shmem is already initialized before any ascend_moonep._C init "
-            "(e.g. by MindSpeed libmoonep_symmetric_allocator or the shmem "
-            "Python package); two shmem init paths must not mix — collect all "
-            "descriptors into a single init_with_buffer instead");
+            "SHMEM was initialized outside MoonEP. Initialize all registered "
+            "buffers together through ShmemRuntime.");
     }
     TORCH_CHECK(g_init_path == requested,
         "shmem already initialized via a different path (requested path ",
@@ -69,52 +65,6 @@ bool acquire_init_path(InitPath requested) {
         static_cast<int>(g_init_path),
         "); two shmem init paths must not mix");
     return false;  // 同路径幂等
-}
-
-int64_t elem_size(at::ScalarType dtype) {
-    return static_cast<int64_t>(c10::elementSize(dtype));
-}
-
-// 对称堆的 rank 间距 ALIGNED = ALIGN_UP(heap_size, 1GB)。
-// 用 aclshmem_ptr 推算：本 rank 堆基址与相邻 PE 堆基址的差的绝对值。
-// 注意：对最后一个 rank，(pe+1)%npes 会绕回前面的 rank（地址更小），差为负，
-// 取绝对值后仍是 ALIGNED。
-int64_t shmem_rank_stride() {
-    const int npes = aclshmem_n_pes();
-    const int pe = aclshmem_my_pe();
-    if (npes <= 1) {
-        return static_cast<int64_t>(1) << 30;  // 单 rank 无远程，回退 1GB
-    }
-    void* hb = aclshmemx_get_heap_base();
-    TORCH_CHECK(hb != nullptr, "shmem not initialized or heap base is null");
-    void* hb_next = aclshmem_ptr(hb, (pe + 1) % npes);
-    TORCH_CHECK(hb_next != nullptr, "aclshmem_ptr(heap_base, next_pe) failed");
-    const int64_t stride = std::llabs(
-        static_cast<int64_t>(reinterpret_cast<uintptr_t>(hb_next) -
-                             reinterpret_cast<uintptr_t>(hb)));
-    TORCH_CHECK(stride > 0, "invalid shmem rank stride: ", stride);
-    return stride;
-}
-
-// 计算跨 rank 视图的 sizes / strides：
-//   sizes[0]   = world_size
-//   strides[0] = stride_elem（rank 间步长，单位元素）
-//   sizes[i+1] = chunk_shape[i]，strides[i+1] = chunk 内层连续 stride
-void build_view_meta(const std::vector<int64_t>& chunk_shape,
-                     int64_t world_size, int64_t stride_elem,
-                     std::vector<int64_t>& sizes,
-                     std::vector<int64_t>& strides) {
-    const size_t ndim = chunk_shape.size();
-    sizes.resize(ndim + 1);
-    strides.resize(ndim + 1);
-    sizes[0] = world_size;
-    strides[0] = stride_elem;
-    int64_t acc = 1;
-    for (size_t i = ndim; i-- > 0;) {
-        sizes[i + 1] = chunk_shape[i];
-        strides[i + 1] = acc;
-        acc *= chunk_shape[i];
-    }
 }
 
 }  // namespace
@@ -161,88 +111,6 @@ std::string acl_shmem_get_unique_id() {
     const int rc = aclshmemx_get_uniqueid(&uid);
     TORCH_CHECK(rc == 0, "aclshmemx_get_uniqueid failed with ", rc);
     return std::string(reinterpret_cast<char*>(&uid), sizeof(uid));
-}
-
-std::tuple<at::Tensor, int64_t, int64_t> acl_dist_alloc(
-    const std::vector<int64_t>& shape, at::ScalarType dtype) {
-    TORCH_CHECK(!shape.empty(), "shape must be non-empty");
-    int64_t numel = 1;
-    for (int64_t d : shape) {
-        TORCH_CHECK(d > 0, "shape dims must be positive, got ", d);
-        numel *= d;
-    }
-    const int64_t nbytes = numel * elem_size(dtype);
-
-    void* ptr = aclshmem_malloc(static_cast<size_t>(nbytes));
-    TORCH_CHECK(ptr != nullptr,
-                "aclshmem_malloc(", nbytes, " bytes) failed; check shmem "
-                "local_mem_size covers the symmetric allocations");
-
-    // RAII：tensor 销毁时自动 aclshmem_free（对标 CUDA 版 make_vmm_tensor）。
-    auto deleter = [](void* p) {
-        if (p != nullptr) {
-            aclshmem_free(p);
-        }
-    };
-    at::Tensor keepalive = at_npu::native::from_blob(
-        ptr, shape, deleter, at::TensorOptions().dtype(dtype));
-    // shmem 无跨进程 fd 和 mem handle，占位 -1。
-    return {std::move(keepalive), -1, -1};
-}
-
-at::Tensor acl_dist_map(const std::vector<int64_t>& chunk_shape,
-                        at::ScalarType dtype, int64_t local_ptr,
-                        int64_t local_rank, int64_t world_size) {
-    TORCH_CHECK(world_size > 0 && local_rank >= 0 && local_rank < world_size,
-                "invalid rank args: local_rank=", local_rank,
-                " world_size=", world_size);
-    TORCH_CHECK(local_rank == aclshmem_my_pe(),
-                "local_rank (", local_rank, ") != shmem my_pe (",
-                aclshmem_my_pe(), "); shmem init must use the same rank ids");
-
-    const int64_t stride_bytes = shmem_rank_stride();
-    const int64_t elem = elem_size(dtype);
-    TORCH_CHECK(stride_bytes % elem == 0,
-                "shmem rank stride (", stride_bytes,
-                ") not divisible by element size (", elem, ")");
-
-    // 视图首地址 = rank0 的 chunk 地址。对称堆连续，rank s 的 chunk =
-    // ptr0 + s * stride_bytes。
-    const int64_t ptr0 = local_ptr - local_rank * stride_bytes;
-
-    std::vector<int64_t> sizes, strides;
-    build_view_meta(chunk_shape, world_size, stride_bytes / elem, sizes,
-                    strides);
-
-    // 视图不拥有内存（纯引用），deleter 为 no-op；物理内存由各 rank 的
-    // keepalive 持有，调用方通过 `view._keepalive = keepalive` 绑定生命周期。
-    at::Tensor view = at_npu::native::from_blob(
-        reinterpret_cast<void*>(ptr0), sizes, strides, [](void*) {},
-        at::TensorOptions().dtype(dtype));
-    return view;
-}
-
-int64_t acl_shmem_ptr(int64_t local_ptr, int pe) {
-    void* remote = aclshmem_ptr(reinterpret_cast<void*>(local_ptr), pe);
-    TORCH_CHECK(remote != nullptr,
-                "aclshmem_ptr(", local_ptr, ", pe=", pe, ") failed");
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(remote));
-}
-
-void acl_shmem_putmem(int64_t dst_local, int64_t src, int64_t nbytes, int pe,
-                      int64_t stream) {
-    aclshmemx_putmem_on_stream(
-        reinterpret_cast<void*>(dst_local), reinterpret_cast<void*>(src),
-        static_cast<size_t>(nbytes), pe,
-        reinterpret_cast<aclrtStream>(static_cast<uintptr_t>(stream)));
-}
-
-void acl_shmem_getmem(int64_t dst, int64_t src_local, int64_t nbytes, int pe,
-                      int64_t stream) {
-    aclshmemx_getmem_on_stream(
-        reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src_local),
-        static_cast<size_t>(nbytes), pe,
-        reinterpret_cast<aclrtStream>(static_cast<uintptr_t>(stream)));
 }
 
 void acl_shmem_barrier_all() {
@@ -340,27 +208,6 @@ void acl_vmm_set_access(int64_t va, int64_t size, int64_t device_id) {
                 ") failed with ", rc);
 }
 
-int64_t acl_vmm_export_shareable(int64_t handle) {
-    uint64_t shareable = 0;
-    const aclError rc = aclrtMemExportToShareableHandle(
-        reinterpret_cast<aclrtDrvMemHandle>(handle),
-        ACL_MEM_HANDLE_TYPE_NONE,
-        ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION, &shareable);
-    TORCH_CHECK(rc == ACL_SUCCESS,
-                "aclrtMemExportToShareableHandle failed with ", rc);
-    return static_cast<int64_t>(shareable);
-}
-
-int64_t acl_vmm_import_shareable(int64_t shareable, int64_t device_id) {
-    aclrtDrvMemHandle handle = nullptr;
-    const aclError rc = aclrtMemImportFromShareableHandle(
-        static_cast<uint64_t>(shareable), static_cast<int32_t>(device_id),
-        &handle);
-    TORCH_CHECK(rc == ACL_SUCCESS && handle != nullptr,
-                "aclrtMemImportFromShareableHandle failed with ", rc);
-    return reinterpret_cast<int64_t>(handle);
-}
-
 std::string acl_vmm_export_fabric(int64_t handle) {
     aclrtMemFabricHandle fabric{};
     const aclError rc = aclrtMemExportToShareableHandleV2(
@@ -404,7 +251,7 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source
 }
 
 void acl_vmm_free_source(int64_t va, int64_t handle) {
-    // 顺序参照 MindSpeed AscendPhysicalAllocation.destroy：unmap→release→free。
+    // Release the mapping before the physical allocation.
     // 错误隔离：三步各自 try，失败继续后续，全部完成后若任一失败再抛。否则
     // unmap 一步抛错会跳过 release/free → 泄漏预留 VA 与物理句柄。
     std::string error;
@@ -435,17 +282,8 @@ void acl_vmm_free_source(int64_t va, int64_t handle) {
 }
 
 // ================================================================
-// shmem buffer-heap（PR-653）
+// shmem buffer-heap
 // ================================================================
-
-int64_t acl_shmem_get_heap_base(int64_t mem_type) {
-    const aclshmem_mem_type_t t =
-        (mem_type == 0) ? HOST_SIDE : DEVICE_SIDE;
-    void* hb = aclshmemx_get_heap_base(t);
-    TORCH_CHECK(hb != nullptr,
-                "aclshmemx_get_heap_base(mem_type=", mem_type, ") failed");
-    return reinterpret_cast<int64_t>(hb);
-}
 
 int64_t acl_shmem_get_buffer_ptr(int64_t local_va) {
     void* sym = aclshmemx_get_buffer_ptr(reinterpret_cast<void*>(local_va));
@@ -634,9 +472,4 @@ std::vector<int64_t> acl_shmem_udma_qp_layout() {
             g_udma_qp_layout.prefetch_qp};
 }
 
-void acl_shmem_barrier_all_on_stream(int64_t stream) {
-    aclshmemx_barrier_all_on_stream(
-        reinterpret_cast<aclrtStream>(static_cast<uintptr_t>(stream)));
-}
-
-}
+}  // namespace ascend_moonep

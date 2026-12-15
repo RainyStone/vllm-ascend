@@ -5,15 +5,12 @@ import os
 import warnings
 import weakref
 from collections.abc import Sequence
+from contextlib import suppress
 
 import torch
-import torch_npu  # noqa: F401
 import torch.distributed as dist
+import torch_npu
 
-from ._common import (
-    BARRIER_SLOTS,
-    record_barrier_round,
-)
 from .buffer_c import (
     _OWNER_SOURCE_VA_ATTR,
     _SLOT_SOURCE_VA_ATTR,
@@ -23,33 +20,35 @@ from .buffer_c import (
     map_to_sym_ptr,
 )
 from .combine_publish import publish_expert_rows
-from .planning import MoonEPCommPlan, allocate_planning_outputs, run_dispatch_planning
-
+from .launchers import planning_workspace_sizes
 from .ops import (
     CombineOp,
     DispatchOp,
     PlanningOp,
     PrefetchOp,
 )
-from .launchers import planning_workspace_sizes
+from .planning import MoonEPCommPlan, allocate_planning_outputs, run_dispatch_planning
 from .shmem_runtime import ShmemRuntime
 
 logger = logging.getLogger(__name__)
 
 _COMBINE_SYNC_BYTES_PER_RANK = 16 * 2 * 512
 
+
 def _is_ascend950(device: int, props) -> bool:
-    names = [os.environ.get("SOC_VERSION", ""), os.environ.get("ASCEND_SOC_VERSION", ""),
-             getattr(props, "name", ""), getattr(props, "soc_name", "")]
+    names = [
+        os.environ.get("SOC_VERSION", ""),
+        os.environ.get("ASCEND_SOC_VERSION", ""),
+        getattr(props, "name", ""),
+        getattr(props, "soc_name", ""),
+    ]
     get_device_name = getattr(torch.npu, "get_device_name", None)
     if get_device_name is not None:
         try:
             names.append(get_device_name(device))
         except TypeError:
-            try:
+            with suppress(Exception):
                 names.append(get_device_name())
-            except Exception:
-                pass
         except Exception:
             pass
     return any("ascend950" in "".join(c for c in str(name).lower() if c.isalnum()) for name in names)
@@ -84,9 +83,7 @@ def _planning_num_sms(default: int, routes: int) -> int:
     else:
         value = max(8, min(default, 32))
     if not 8 <= value <= 56:
-        raise ValueError(
-            f"planning block dim must be in [8, 56], got {value} "
-            "(the planning kernel validates core_num)")
+        raise ValueError(f"planning block dim must be in [8, 56], got {value} (the planning kernel validates core_num)")
     return value
 
 
@@ -108,24 +105,33 @@ def _log_context_buffer_size(ctx: dict) -> None:
             return f"{nbytes / (1 << 10):.2f} KiB"
         return f"{nbytes} B"
 
-    if int(ctx['rank']) != 0:
+    if int(ctx["rank"]) != 0:
         return
 
-    hidden_chunk_bytes = tensor_nbytes(ctx['hidden_buf'])
-    meta_vars_bytes = sum(tensor_nbytes(ctx[name]) for name in (
-        'weights_buf',
-        'barrier_buf',
-        'combine_sync_buffer',
-        'dispatch_sync_buffer',
-    ))
-    local_temp_bytes = tensor_nbytes(ctx['planning_workspace'])
-    op_workspace_bytes = sum(op._ws_bytes for op in ctx['kernels'].values())
+    hidden_chunk_bytes = tensor_nbytes(ctx["hidden_buf"])
+    meta_vars_bytes = sum(
+        tensor_nbytes(ctx[name])
+        for name in (
+            "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
+        )
+    )
+    local_temp_bytes = tensor_nbytes(ctx["planning_workspace"])
+    op_workspace_bytes = sum(op._ws_bytes for op in ctx["kernels"].values())
     combine_udma_local_workspace_bytes = 0
-    if ctx['_combine_use_udma']:
+    if ctx["_combine_use_udma"]:
         combine_udma_local_workspace_bytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(
-            ctx['S'], ctx['H'], ctx['K'], ctx['R']
+            ctx["S"], ctx["H"], ctx["K"], ctx["R"]
         )
 
+    total_bytes = (
+        hidden_chunk_bytes
+        + meta_vars_bytes
+        + local_temp_bytes
+        + op_workspace_bytes
+        + combine_udma_local_workspace_bytes
+    )
     log_lines = [
         "MoonEP-Ascend comm buffer sizes (per rank):",
         "  config                 : "
@@ -138,10 +144,8 @@ def _log_context_buffer_size(ctx: dict) -> None:
         f"  meta_vars              : {format_nbytes(meta_vars_bytes)}",
         f"  local_temp             : {format_nbytes(local_temp_bytes)}",
         f"  op_symmetric_workspace : {format_nbytes(op_workspace_bytes)}",
-        f"  combine_udma_ws (lazy) : "
-        f"{format_nbytes(combine_udma_local_workspace_bytes)}",
-        f"  total_shmem+local      : "
-        f"{format_nbytes(hidden_chunk_bytes + meta_vars_bytes + local_temp_bytes + op_workspace_bytes + combine_udma_local_workspace_bytes)}",
+        f"  combine_udma_ws (lazy) : {format_nbytes(combine_udma_local_workspace_bytes)}",
+        f"  total_shmem+local      : {format_nbytes(total_bytes)}",
     ]
     logger.info("\n".join(log_lines))
 
@@ -158,7 +162,6 @@ def _create_context(
     group: "dist.ProcessGroup | None",
     rank: int | None,
     use_udma: bool,
-    udma_flags: dict[str, bool],
 ) -> dict:
     """Pre-allocate all shmem symmetric chunks and local temp buffers.
 
@@ -171,21 +174,17 @@ def _create_context(
     """
     if num_sms is None:
         num_sms = 32
-    assert isinstance(num_sms, int) and num_sms > 0, \
-        f"num_sms must be a positive int, got {num_sms}"
+    assert isinstance(num_sms, int) and num_sms > 0, f"num_sms must be a positive int, got {num_sms}"
     R = num_ep_ranks
     uses_process_group = rank is None
     if uses_process_group:
         rank = dist.get_rank(group=group)
-        assert R == dist.get_world_size(group=group), (
-            f"num_ep_ranks ({R}) must equal group world size "
-            f"({dist.get_world_size(group=group)})"
+        assert dist.get_world_size(group=group) == R, (
+            f"num_ep_ranks ({R}) must equal group world size ({dist.get_world_size(group=group)})"
         )
     else:
         assert group is None, "group must be None when rank is provided explicitly"
-        assert isinstance(rank, int) and 0 <= rank < R, (
-            f"rank must be an int in [0, {R}), got {rank}"
-        )
+        assert isinstance(rank, int) and 0 <= rank < R, f"rank must be an int in [0, {R}), got {rank}"
     N = S * K
     device = torch.npu.current_device()
     dev = f"npu:{device}"
@@ -198,25 +197,16 @@ def _create_context(
         B = epn
     assert isinstance(B, int) and B > 0, f"B must be a positive int, got {B}"
 
-    # Ascend: no token-padding / expert-alignment padding and no 2 MiB-aligned
-    # padding. shmem cross-rank transfer needs no padding to a fixed length, and
-    # individual symmetric allocations need no 2 MiB alignment (only the per-PE
-    # heap ``mem_size`` must be 2 MiB-aligned). The logical NvS is exactly the
-    # route count S*K, and the hidden chunk is allocated at that exact shape.
+    # Each routed token occupies one row. VMM rounds only the physical allocation.
     NvS = S * K
 
     # Planning int32 range guard (there is no cross-rank contiguous VA).
     int32_max = 2**31 - 1
-    assert 0 < N < int32_max, (
-        "planning requires 0 < S*K < int32_max: "
-        f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
-    )
+    assert 0 < N < int32_max, f"planning requires 0 < S*K < int32_max: S={S}, K={K}, S*K={N}, int32_max={int32_max}"
     # The planning workspace layout is derived from the planning block dim, so
     # this must resolve before the sizing call and be reused by PlanningOp.
     planning_num_sms = _planning_num_sms(num_sms, N)
-    planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(
-        S, K, E, NvS, R, planning_num_sms
-    )
+    planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(S, K, E, NvS, R, planning_num_sms)
     skips_source_dup = torch.ops._C_ascend.moonep_planning_skips_source_dup()
     # ================================================================
     # Allocate communication chunks as CANN VMM physical chunks (collective).
@@ -225,113 +215,93 @@ def _create_context(
     # ShmemRuntime.init_with_buffer，Buffer._ensure_shmem_views 再把 chunk 翻译成
     # 内核要的对称地址（不是 source VA）。
     # ================================================================
-    hidden_buf, _, _ = create_vmm_physical([NvS, H], torch.bfloat16, device)
+    hidden_buf = create_vmm_physical([NvS, H], torch.bfloat16, device)
     # Cross-rank (symmetric) dispatch metadata.
-    weights_buf, _, _ = create_vmm_physical([NvS], torch.int32, device)
-    barrier_buf, _, _ = create_vmm_physical(
-        [BARRIER_SLOTS], torch.int32, device)
+    weights_buf = create_vmm_physical([NvS], torch.int32, device)
     vmm_chunks = {
-        'hidden_buf': hidden_buf._vmm_allocation,
-        'weights_buf': weights_buf._vmm_allocation,
-        'barrier_buf': barrier_buf._vmm_allocation,
+        "hidden_buf": hidden_buf._vmm_allocation,
+        "weights_buf": weights_buf._vmm_allocation,
     }
 
     # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
     # from dispatch prevents the two protocols from sharing flag generations or
     # becoming coupled through their unrelated layouts.
-    combine_sync_buffer, _, _ = create_vmm_physical(
-        [R * _COMBINE_SYNC_BYTES_PER_RANK], torch.uint8, device)
+    combine_sync_buffer = create_vmm_physical([R * _COMBINE_SYNC_BYTES_PER_RANK], torch.uint8, device)
     combine_sync_buffer.zero_()
-    vmm_chunks['combine_sync_buffer'] = combine_sync_buffer._vmm_allocation
+    vmm_chunks["combine_sync_buffer"] = combine_sync_buffer._vmm_allocation
 
     # Dispatch sync_buffer：Token 控制区后追加 16 个 Token AIV 的四轮本地同步区。
-    dispatch_sync_buffer, _, _ = create_vmm_physical(
-        [R * 16 * 6 * 512 + 16 * 4 * 512], torch.uint8, device)
+    dispatch_sync_buffer = create_vmm_physical([R * 16 * 6 * 512 + 16 * 4 * 512], torch.uint8, device)
     dispatch_sync_buffer.zero_()
-    vmm_chunks['dispatch_sync_buffer'] = dispatch_sync_buffer._vmm_allocation
-    # Zero this rank's barrier words (writes through to the VMM source VA).
-    barrier_buf.zero_()
+    vmm_chunks["dispatch_sync_buffer"] = dispatch_sync_buffer._vmm_allocation
 
-    planning_workspace = torch.empty(
-        planning_local_elems, dtype=torch.int32, device=dev
-    )
+    planning_workspace = torch.empty(planning_local_elems, dtype=torch.int32, device=dev)
 
     # ================================================================
-    # Kernel ops (ascend_deepep-style: created at Buffer init)
+    # Allocate all kernel workspaces before SHMEM initialization.
     # ================================================================
     ws = _op_ws_bytes_from_env()
     kernels = {
-        'planning': PlanningOp(ws_bytes=planning_symmetric_bytes,
-                               num_sms=planning_num_sms),
-        'dispatch': DispatchOp(ws_bytes=ws, num_sms=num_sms),
-        'combine': CombineOp(ws_bytes=ws, num_sms=num_sms),
-        'prefetch': PrefetchOp(ws_bytes=0, num_sms=num_sms),
+        "planning": PlanningOp(ws_bytes=planning_symmetric_bytes, num_sms=planning_num_sms),
+        "dispatch": DispatchOp(ws_bytes=ws, num_sms=num_sms),
+        "combine": CombineOp(ws_bytes=ws, num_sms=num_sms),
+        "prefetch": PrefetchOp(ws_bytes=0, num_sms=num_sms),
     }
-    ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
-                      'prefetch': True}
-    requested_udma = {name: bool(use_udma) for name in ctx_udma_flags}
-    requested_udma.update(udma_flags)
-    effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
-                      for name in ctx_udma_flags}
-    os.environ['ASCEND_MOONEP_USE_UDMA'] = '1' if any(effective_udma.values()) else '0'
+    transfer_udma = use_udma and udma_supported
+    effective_udma = {
+        "planning": False,
+        "dispatch": transfer_udma,
+        "combine": transfer_udma,
+        "prefetch": transfer_udma,
+    }
+    os.environ["ASCEND_MOONEP_USE_UDMA"] = "1" if transfer_udma else "0"
     for name, enabled in effective_udma.items():
-        os.environ[f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'] = '1' if enabled else '0'
+        os.environ[f"ASCEND_MOONEP_{name.upper()}_USE_UDMA"] = "1" if enabled else "0"
 
     ctx = {
-        'rank': rank,
-        'group': group,
-        '_uses_process_group': uses_process_group,
-        'R': R, 'E': E, 'S': S, 'K': K, 'H': H,
-        'B': B,
-        'N': N, 'NvS': NvS,
-        'num_sms': num_sms,
-        'planning_num_sms': planning_num_sms,
-        'planning_skips_source_dup': skips_source_dup,
-        'device': device,
-        '_udma_supported': udma_supported,
-        '_udma_ctx_flags': ctx_udma_flags,
-        '_udma_user_flags': requested_udma,
-        '_planning_use_udma': effective_udma['planning'],
-        '_dispatch_use_udma': effective_udma['dispatch'],
-        '_combine_use_udma': effective_udma['combine'],
-        '_prefetch_use_udma': effective_udma['prefetch'],
+        "rank": rank,
+        "group": group,
+        "_uses_process_group": uses_process_group,
+        "R": R,
+        "E": E,
+        "S": S,
+        "K": K,
+        "H": H,
+        "B": B,
+        "N": N,
+        "NvS": NvS,
+        "num_sms": num_sms,
+        "planning_num_sms": planning_num_sms,
+        "planning_skips_source_dup": skips_source_dup,
+        "device": device,
+        "_planning_use_udma": effective_udma["planning"],
+        "_dispatch_use_udma": effective_udma["dispatch"],
+        "_combine_use_udma": effective_udma["combine"],
+        "_prefetch_use_udma": effective_udma["prefetch"],
         # shmem symmetric chunks (tensors; tensor.data_ptr() is the symmetric
         # base for peer addressing / device RMA — no separate Buffer handles).
-        'hidden_buf': hidden_buf,
-        'weights_buf': weights_buf,
-        'barrier_buf': barrier_buf,
-        'combine_sync_buffer': combine_sync_buffer,
-        'dispatch_sync_buffer': dispatch_sync_buffer,
-        'shmem_chunks': [
-            hidden_buf,
-            weights_buf,
-            barrier_buf,
-            combine_sync_buffer,
-            dispatch_sync_buffer,
-        ],
-        # CANN VMM 分配（source_va + mem_handle + shareable_va）：框架收集进
-        # buffer-backed shmem init（ShmemRuntime.init_with_buffer）、Buffer
-        # destroy 走 VMM 逆操作。
-        'vmm_chunks': vmm_chunks,
+        "hidden_buf": hidden_buf,
+        "weights_buf": weights_buf,
+        "combine_sync_buffer": combine_sync_buffer,
+        "dispatch_sync_buffer": dispatch_sync_buffer,
+        # Keep the registered allocations alive until SHMEM finalizes.
+        "vmm_chunks": vmm_chunks,
         # One local allocation; C++ slices every 32-byte-aligned subregion.
-        'planning_workspace': planning_workspace,
+        "planning_workspace": planning_workspace,
         # Local views (rebuilt over translated shmem addresses once
         # _ensure_shmem_views runs after init_with_buffer).
-        'hidden_buf_local': hidden_buf[:NvS],
-        'weights_buf_local': weights_buf[:NvS],
-        # Kernel ops + barrier state
-        'kernels': kernels,
-        '_barrier_round': 0,
+        "hidden_buf_local": hidden_buf[:NvS],
+        "weights_buf_local": weights_buf[:NvS],
+        "kernels": kernels,
         # buffer-backed 路径：等 init_with_buffer 后由 _ensure_shmem_views 翻译。
-        '_shmem_views_ready': False,
+        "_shmem_views_ready": False,
         # 注册进 buffer-backed init 的 VA 区间总字节（各 VMM chunk / op workspace 按
         # 2MiB 粒度对齐后的实际分配大小）—— 供框架预算 descriptor 大小。
-        'shmem_footprint_bytes': (
+        "shmem_footprint_bytes": (
             sum(a.size for a in vmm_chunks.values())
             + sum(
                 int(op._ws_tensor._vmm_allocation.size)
-                if op._ws_tensor is not None
-                and getattr(op._ws_tensor, '_vmm_allocation', None) is not None
+                if op._ws_tensor is not None and getattr(op._ws_tensor, "_vmm_allocation", None) is not None
                 else 0
                 for op in kernels.values()
             )
@@ -342,7 +312,15 @@ def _create_context(
 
 
 def _validate_weighted_combine_inputs(
-    ctx, plan, hidden_nvsh, source_topk_weights_sk, *, num_tokens, fused_publish, zero_copy, row_counts,
+    ctx,
+    plan,
+    hidden_nvsh,
+    source_topk_weights_sk,
+    *,
+    num_tokens,
+    fused_publish,
+    zero_copy,
+    row_counts,
 ) -> tuple[int, int, int]:
     """Validate the input layout and return capacity, hidden size, and valid token count."""
     capacity = int(ctx["S"])
@@ -353,7 +331,7 @@ def _validate_weighted_combine_inputs(
         raise ValueError("weighted combine requires explicit real tokens in [1,S]")
     if not isinstance(plan, MoonEPCommPlan):
         raise TypeError("plan must be a MoonEPCommPlan")
-    if (plan.N, plan.R, plan.K) != (capacity * top_k, int(ctx["R"]), top_k):
+    if (capacity * top_k, int(ctx["R"]), top_k) != (plan.N, plan.R, plan.K):
         raise ValueError("weighted plan geometry does not match Buffer")
     weight_stride = ((top_k + 7) // 8) * 8
     if (
@@ -369,7 +347,7 @@ def _validate_weighted_combine_inputs(
         if hidden_nvsh.shape[0] > capacity * top_k:
             raise ValueError("Fused publish source exceeds Buffer capacity")
     elif tuple(hidden_nvsh.shape) != (capacity * top_k, hidden_size):
-        raise ValueError("Legacy weighted combine requires [S*K,H]")
+        raise ValueError("Weighted combine without fused publication requires [S*K,H]")
     elif row_counts is not None:
         raise ValueError("row_counts requires fused_publish=True")
     if (
@@ -384,18 +362,11 @@ def _validate_weighted_combine_inputs(
 
 
 class Buffer:
-    """Ascend MoonEP communication buffer owner (仅 buffer-backed 路径).
+    """Own VMM buffers and kernel workspaces for the active NPU stream.
 
-    A Buffer owns the communication chunks, local scratch tensors, the kernel
-    op objects (created at init), and the async communication stream.
-
-    仅 buffer-backed（见 analysis doc §4）：通信 chunk 是 CANN VMM（source VA +
-    shareable VA），构造时登记进全局 descriptor 注册表；调用方构造完所有 Buffer
-    后做一次 ``ShmemRuntime.init_with_buffer``，Buffer 在首次
-    dispatch/combine/prefetch 时经 ``_ensure_shmem_views`` 把 chunk
-    翻译成内核要的对称地址。
-    Call ``destroy()`` before tearing down the process group; the shmem runtime
-    finalize 归框架/调用方（Buffer 不再自行 finalize）。
+    Construct all buffers before collective SHMEM initialization. The first
+    operation resolves their symmetric addresses. Finalize SHMEM before
+    destroying the buffers and tearing down the process group.
     """
 
     def __init__(
@@ -409,10 +380,9 @@ class Buffer:
         *,
         B: int | None = None,
         group: "dist.ProcessGroup | None" = None,
-        comm_stream_priority: int = -1,
         explicitly_destroy: bool = False,
         rank: int | None = None,
-        **kwargs,
+        use_udma: bool = False,
     ):
         """Allocate and hold all communication buffers.
 
@@ -423,47 +393,27 @@ class Buffer:
         # 全局 descriptor 注册表，等框架/测试调 ShmemRuntime.init_with_buffer。
         # 真正需要 shmem 地址的调用点（dispatch/combine/prefetch）
         # 经 _ensure_shmem_views 校验并翻译。
-        allowed_udma = {'planning', 'dispatch', 'combine', 'prefetch'}
-        use_udma = kwargs.pop('use_udma', False)
         if not isinstance(use_udma, bool):
-            raise TypeError('use_udma must be a bool')
-        udma_flags = {}
-        for name in allowed_udma:
-            for key in (f'{name}_use_udma', f'use_udma_{name}'):
-                if key in kwargs:
-                    value = kwargs.pop(key)
-                    if not isinstance(value, bool):
-                        raise TypeError(f'{key} must be a bool')
-                    udma_flags[name] = value
-                    break
-        if kwargs:
-            raise TypeError(f'unexpected Buffer kwargs: {sorted(kwargs)}')
-        self._shmem_ready = False
-        assert isinstance(comm_stream_priority, int), (
-            f"comm_stream_priority must be an int, got "
-            f"{type(comm_stream_priority).__name__}"
-        )
+            raise TypeError("use_udma must be a bool")
         self.explicitly_destroy = explicitly_destroy
-        self.comm_stream_priority = comm_stream_priority
-        self._comm_stream: torch_npu.npu.Stream | None = None
         self._destroyed = False
         self._ctx = _create_context(
-            S, H, K, E, num_ep_ranks,
+            S,
+            H,
+            K,
+            E,
+            num_ep_ranks,
             num_sms=num_sms,
             B=B,
             group=group,
             rank=rank,
             use_udma=use_udma,
-            udma_flags=udma_flags,
-        )
-        self._comm_stream = torch_npu.npu.Stream(
-            device=int(self._ctx['device']),
-            priority=self.comm_stream_priority,
         )
 
     @classmethod
-    def create_capacity_pool(cls, capacities: Sequence[int], H: int, K: int, E: int,
-                             num_ep_ranks: int, **kwargs) -> dict[int, "Buffer"]:
+    def create_capacity_pool(
+        cls, capacities: Sequence[int], H: int, K: int, E: int, num_ep_ranks: int, **kwargs
+    ) -> dict[int, "Buffer"]:
         """Create capacity-specific Buffers backed by one symmetric allocation set.
 
         All ranks must select the same capacity and finish consuming one dispatch
@@ -483,16 +433,10 @@ class Buffer:
 
     @property
     def symmetric_footprint(self) -> int:
-        """Registered symmetric VA bytes this Buffer consumes.
-
-        Buffer 通信 chunk + RMA op workspace 的 CANN VMM 字节总数（即注册进
-        buffer-backed shmem init 的 descriptor 大小）。框架侧的 full weight
-        本地物理段在其外；框架按 §6 收集
-        ``buffer_c.symmetric_descriptors()`` 统一做 init_with_buffer。
-        """
+        """Bytes registered for the communication buffers and kernel workspaces."""
         ctx = self._ctx
         assert ctx is not None, "Buffer is destroyed"
-        return int(ctx['shmem_footprint_bytes'])
+        return int(ctx["shmem_footprint_bytes"])
 
     @property
     def combine_output(self) -> torch.Tensor:
@@ -516,30 +460,28 @@ class Buffer:
         Idempotent; raises if shmem is not yet buffer-backedly initialized.
         """
         ctx = self._require_ctx()
-        if ctx.get('_shmem_views_ready'):
+        if ctx.get("_shmem_views_ready"):
             return
         if not ShmemRuntime.is_initialized():
             raise RuntimeError(
                 "MoonEP-Ascend Buffer requires the buffer-backed shmem heap "
                 "(ShmemRuntime.init_with_buffer) before dispatch/combine/"
                 "prefetch; construct all Buffers first, then call "
-                "ShmemRuntime.init_with_buffer")
+                "ShmemRuntime.init_with_buffer"
+            )
         for name in (
-            'hidden_buf',
-            'weights_buf',
-            'barrier_buf',
-            'combine_sync_buffer',
-            'dispatch_sync_buffer',
+            "hidden_buf",
+            "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
         ):
-            allocation = ctx['vmm_chunks'][name]
+            allocation = ctx["vmm_chunks"][name]
             sym = map_to_sym_ptr(allocation.source_va, name)
             src = ctx[name]
-            ctx[name] = create_sym_tensor_from_ptr(
-                sym, src.shape, src.dtype, src.device)
-        ctx['hidden_buf_local'] = ctx['hidden_buf'][:ctx['NvS']]
-        ctx['weights_buf_local'] = ctx['weights_buf'][:ctx['NvS']]
-        ctx['_shmem_views_ready'] = True
-        self._shmem_ready = True
+            ctx[name] = create_sym_tensor_from_ptr(sym, src.shape, src.dtype, src.device)
+        ctx["hidden_buf_local"] = ctx["hidden_buf"][: ctx["NvS"]]
+        ctx["weights_buf_local"] = ctx["weights_buf"][: ctx["NvS"]]
+        ctx["_shmem_views_ready"] = True
 
     def destroy(self) -> None:
         """Synchronize and release all shmem symmetric resources.
@@ -557,11 +499,9 @@ class Buffer:
             self._destroyed = True
             return
 
-        if self._comm_stream is not None:
-            self._comm_stream.synchronize()
         torch_npu.npu.synchronize()
-        group = ctx.get('group')
-        uses_process_group = bool(ctx.get('_uses_process_group', True))
+        group = ctx.get("group")
+        uses_process_group = bool(ctx.get("_uses_process_group", True))
         if uses_process_group and dist.is_initialized():
             dist.barrier(group=group)
 
@@ -572,16 +512,15 @@ class Buffer:
         # VMM communication chunks (unmap -> release -> free_physical), then a
         # trailing barrier so no rank frees memory another rank is still using.
         # shmem 总体 init/finalize 归框架/调用方（不再自行 shmem_finalize）。
-        for op in ctx['kernels'].values():
+        for op in ctx["kernels"].values():
             op.destroy()
         for name in (
-            'hidden_buf',
-            'weights_buf',
-            'barrier_buf',
-            'combine_sync_buffer',
-            'dispatch_sync_buffer',
+            "hidden_buf",
+            "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
         ):
-            allocation = ctx['vmm_chunks'].get(name)
+            allocation = ctx["vmm_chunks"].get(name)
             if allocation is not None:
                 allocation.destroy()
         if uses_process_group:
@@ -590,7 +529,6 @@ class Buffer:
         # The VMM owners above have released their storage. Discard the remaining aliases.
         ctx.clear()
         self._ctx = None
-        self._comm_stream = None
         self._destroyed = True
 
     def __del__(self):
@@ -600,6 +538,7 @@ class Buffer:
             warnings.warn(
                 "MoonEP-Ascend Buffer was not destroyed explicitly; resources may leak.",
                 ResourceWarning,
+                stacklevel=2,
             )
             return
         try:
@@ -608,6 +547,7 @@ class Buffer:
             warnings.warn(
                 f"MoonEP-Ascend Buffer destructor failed to destroy resources: {exc!r}",
                 ResourceWarning,
+                stacklevel=2,
             )
 
     def _run_dispatch_on_current_stream(
@@ -620,29 +560,22 @@ class Buffer:
         hidden_nvsh: torch.Tensor,
         route_weights_nvs: torch.Tensor | None,
         *,
-        inter_rank_sync: bool,
         zero_copy: bool,
     ) -> None:
-        if inter_rank_sync:
-            record_barrier_round(ctx)
-
         if planning_args is not None:
             topk_flat, cu_seqlens = planning_args
             run_dispatch_planning(ctx, topk_flat, cu_seqlens, plan)
 
-        ctx['kernels']['dispatch'].compute(
+        ctx["kernels"]["dispatch"].compute(
             ctx,
             hidden_sh,
             route_weights_sk,
             plan,
         )
         if not zero_copy:
-            # master-style boundary copies (same stream, plain device copies).
-            hidden_nvsh.copy_(ctx['hidden_buf_local'])
+            hidden_nvsh.copy_(ctx["hidden_buf_local"])
             if route_weights_nvs is not None:
-                route_weights_nvs.copy_(
-                    ctx['weights_buf_local'].view(torch.float32)
-                )
+                route_weights_nvs.copy_(ctx["weights_buf_local"].view(torch.float32))
 
     def _run_prefetch_weight_on_current_stream(
         self,
@@ -654,9 +587,9 @@ class Buffer:
         self._ensure_shmem_views()
         # The kernel uses global E to find the owner of an expert. The Home
         # pointer, however, starts at this rank's first physical expert row.
-        E = int(ctx['E'])
-        experts_to_fetch = experts_to_copy[int(ctx['rank'])]
-        B = int(ctx['B'])
+        E = int(ctx["E"])
+        experts_to_fetch = experts_to_copy[int(ctx["rank"])]
+        B = int(ctx["B"])
         for full_weight in weight_prefetch_args:
             H = int(full_weight.shape[1])
             Hp = int(full_weight.shape[2])
@@ -666,16 +599,17 @@ class Buffer:
                 raise RuntimeError(
                     "full_weight is missing _moonep_owner_source_va / "
                     "_moonep_slot_source_va: the framework must attach this "
-                    "rank's local home/slot chunk source VAs (buffer_c."
-                    "attach_local_source_vas) so the Buffer can translate them "
-                    "via get_buffer_ptr")
+                    "rank's local Home and Slot source addresses (buffer_c."
+                    "attach_local_source_addresses) so the Buffer can translate them "
+                    "via get_buffer_ptr"
+                )
             weight_home = create_sym_tensor_from_source(
-                home_source_va, [E, H, Hp], torch.bfloat16, full_weight.device,
-                'weight_home', allow_logical_extent=True)
+                home_source_va, [E, H, Hp], torch.bfloat16, full_weight.device, "weight_home", allow_logical_extent=True
+            )
             weight_slots = create_sym_tensor_from_source(
-                slot_source_va, [B, H, Hp], torch.bfloat16, full_weight.device,
-                'weight_slots')
-            ctx['kernels']['prefetch'].compute(
+                slot_source_va, [B, H, Hp], torch.bfloat16, full_weight.device, "weight_slots"
+            )
+            ctx["kernels"]["prefetch"].compute(
                 ctx,
                 weight_home,
                 weight_slots,
@@ -683,7 +617,6 @@ class Buffer:
             )
 
     # ------------------------------------------------------------------
-    # Public API (identical signatures to moonep.api.Buffer)
     # ------------------------------------------------------------------
     # -- optional per-call output reuse (dispatch(reuse_outputs=True)) --------
     def _reused_cache(self) -> dict:
@@ -692,13 +625,15 @@ class Buffer:
             cache = self._output_cache = {}
         return cache
 
-    def _reused_output(self, key, like_tensor=None, *, shape=None,
-                       dtype=None, device=None):
+    def _reused_output(self, key, like_tensor=None, *, shape=None, dtype=None, device=None):
         cache = self._reused_cache()
         tensor = cache.get(key)
         if tensor is None:
-            tensor = (torch.empty_like(like_tensor) if like_tensor is not None
-                      else torch.empty(shape, dtype=dtype, device=device))
+            tensor = (
+                torch.empty_like(like_tensor)
+                if like_tensor is not None
+                else torch.empty(shape, dtype=dtype, device=device)
+            )
             cache[key] = tensor
         return tensor
 
@@ -711,8 +646,15 @@ class Buffer:
         return pair
 
     def dispatch_mxfp8(
-        self, hidden_sh, route_weights_sk, topk_experts_sk, *,
-        num_tokens=None, quantize=None, wire_storage=None, zero_copy=False,
+        self,
+        hidden_sh,
+        route_weights_sk,
+        topk_experts_sk,
+        *,
+        num_tokens=None,
+        quantize=None,
+        wire_storage=None,
+        zero_copy=False,
     ):
         """Dispatch FP8 activations and group scales to separate contiguous receive planes.
 
@@ -726,8 +668,12 @@ class Buffer:
             transport = Mxfp8Transport(self, wire_storage=wire_storage)
             self._mxfp8_transport = transport
         return transport.dispatch(
-            hidden_sh, route_weights_sk, topk_experts_sk,
-            num_tokens=num_tokens, quantize=quantize, zero_copy=zero_copy,
+            hidden_sh,
+            route_weights_sk,
+            topk_experts_sk,
+            num_tokens=num_tokens,
+            quantize=quantize,
+            zero_copy=zero_copy,
         )
 
     def dispatch(
@@ -738,7 +684,6 @@ class Buffer:
         *,
         plan: MoonEPCommPlan | None = None,
         async_finish: bool = False,
-        inter_rank_sync: bool = True,
         zero_copy: bool = False,
         reuse_outputs: bool = False,
         num_tokens: int | None = None,
@@ -746,7 +691,7 @@ class Buffer:
         """dispatch fwd: run planning (unless reusing a plan) and scatter tokens
         to their expert-grouped positions on remote ranks.
 
-        Same contract as ``moonep.api.Buffer.dispatch``; ``zero_copy`` returns
+        ``zero_copy`` returns
         views of the local symmetric shard (which remote ranks have written
         into via the peer address).
 
@@ -761,14 +706,13 @@ class Buffer:
         """
         ctx = self._require_ctx()
         self._ensure_shmem_views()
-        # Real (pre-pad) token bound for this call. None/0 keeps the legacy
-        # full-capacity behavior (every padded row is planned and scattered).
-        ctx['num_valid_tokens'] = int(num_tokens) if num_tokens else 0
+        # A zero bound selects all rows in the current capacity tier.
+        ctx["num_valid_tokens"] = int(num_tokens) if num_tokens else 0
 
         if plan is None:
             assert topk_experts_sk is not None
             topk_flat = topk_experts_sk.reshape(-1)
-            assert topk_flat.dtype == torch.int32 and topk_flat.numel() == int(ctx['N'])
+            assert topk_flat.dtype == torch.int32 and topk_flat.numel() == int(ctx["N"])
             if reuse_outputs:
                 plan, cu_seqlens = self._reused_plan_outputs(ctx)
             else:
@@ -780,26 +724,27 @@ class Buffer:
             assert isinstance(plan, MoonEPCommPlan)
 
         if zero_copy:
-            hidden_nvsh = ctx['hidden_buf_local']
-            route_weights_nvs = (
-                ctx['weights_buf_local'].view(torch.float32)
-                if route_weights_sk is not None else None
-            )
+            hidden_nvsh = ctx["hidden_buf_local"]
+            route_weights_nvs = ctx["weights_buf_local"].view(torch.float32) if route_weights_sk is not None else None
         elif reuse_outputs:
-            hidden_nvsh = self._reused_output('hidden_nvsh', ctx['hidden_buf_local'])
+            hidden_nvsh = self._reused_output("hidden_nvsh", ctx["hidden_buf_local"])
             route_weights_nvs = (
                 self._reused_output(
-                    'route_weights_nvs',
-                    None, shape=(int(ctx['NvS']),), dtype=torch.float32,
-                    device=ctx['weights_buf'].device,
+                    "route_weights_nvs",
+                    None,
+                    shape=(int(ctx["NvS"]),),
+                    dtype=torch.float32,
+                    device=ctx["weights_buf"].device,
                 )
-                if route_weights_sk is not None else None
+                if route_weights_sk is not None
+                else None
             )
         else:
-            hidden_nvsh = torch.empty_like(ctx['hidden_buf_local'])
+            hidden_nvsh = torch.empty_like(ctx["hidden_buf_local"])
             route_weights_nvs = (
-                torch.empty(ctx['NvS'], dtype=torch.float32, device=ctx['weights_buf'].device)
-                if route_weights_sk is not None else None
+                torch.empty(ctx["NvS"], dtype=torch.float32, device=ctx["weights_buf"].device)
+                if route_weights_sk is not None
+                else None
             )
 
         # Both modes submit on the current stream. The optional event marks completion.
@@ -811,7 +756,6 @@ class Buffer:
             plan,
             hidden_nvsh,
             route_weights_nvs,
-            inter_rank_sync=inter_rank_sync,
             zero_copy=zero_copy,
         )
         if async_finish:
@@ -838,15 +782,15 @@ class Buffer:
         slot reuse require explicit event dependencies from the caller.
         """
         ctx = self._require_ctx()
-        assert isinstance(plan, MoonEPCommPlan), \
-            "Buffer.prefetch_projections: plan is required"
-        assert isinstance(projections, Sequence) and len(projections) > 0, \
+        assert isinstance(plan, MoonEPCommPlan), "Buffer.prefetch_projections: plan is required"
+        assert isinstance(projections, Sequence) and len(projections) > 0, (
             "prefetch_projections requires a non-empty projection sequence"
+        )
         projections = tuple(projections)
         for projection in projections:
             assert projection.dtype == torch.bfloat16 and projection.is_contiguous()
             assert projection.ndim == 3
-            assert int(projection.shape[0]) == int(ctx['E']) + int(ctx['B'])
+            assert int(projection.shape[0]) == int(ctx["E"]) + int(ctx["B"])
             assert all(int(dimension) > 0 for dimension in projection.shape[1:])
 
         self._run_prefetch_weight_on_current_stream(
@@ -859,9 +803,16 @@ class Buffer:
         return None
 
     def combine_weighted(
-        self, plan, hidden_nvsh, source_topk_weights_sk, *,
-        num_tokens, inter_rank_sync=True, zero_copy=False,
-        fused_publish=False, row_counts=None, clear_publish_tail=True,
+        self,
+        plan,
+        hidden_nvsh,
+        source_topk_weights_sk,
+        *,
+        num_tokens,
+        zero_copy=False,
+        fused_publish=False,
+        row_counts=None,
+        clear_publish_tail=True,
     ):
         """FP32 multiply/accumulate, one final BF16 cast (MTE/UDMA).
         source weights are local to the original token rank; no weight RMA.
@@ -876,13 +827,21 @@ class Buffer:
         ctx = self._require_ctx()
         self._ensure_shmem_views()
         capacity, hidden_size, valid_tokens = _validate_weighted_combine_inputs(
-            ctx, plan, hidden_nvsh, source_topk_weights_sk,
-            num_tokens=num_tokens, fused_publish=fused_publish, zero_copy=zero_copy, row_counts=row_counts,
+            ctx,
+            plan,
+            hidden_nvsh,
+            source_topk_weights_sk,
+            num_tokens=num_tokens,
+            fused_publish=fused_publish,
+            zero_copy=zero_copy,
+            row_counts=row_counts,
         )
         ctx["num_valid_tokens"] = valid_tokens
         if fused_publish:
             publish_expert_rows(
-                hidden_nvsh, ctx["hidden_buf_local"], row_counts,
+                hidden_nvsh,
+                ctx["hidden_buf_local"],
+                row_counts,
                 clear_tail=clear_publish_tail,
             )
         elif zero_copy:
@@ -890,8 +849,6 @@ class Buffer:
                 raise ValueError("zero_copy hidden input must alias the symmetric local shard")
         else:
             ctx["hidden_buf_local"].copy_(hidden_nvsh)
-        if inter_rank_sync:
-            record_barrier_round(ctx)
         output = torch.empty(capacity, hidden_size, dtype=torch.bfloat16, device=hidden_nvsh.device)
         ctx["kernels"]["combine"].compute_weighted(ctx, output, plan, source_topk_weights_sk)
         return output, None, None
@@ -907,8 +864,10 @@ class _CapacityView(Buffer):
         local_elems, symmetric_bytes = planning_workspace_sizes(
             capacity, physical["K"], physical["E"], rows, physical["R"], blocks
         )
-        if (local_elems > physical["planning_workspace"].numel()
-                or symmetric_bytes > physical["kernels"]["planning"]._ws_bytes):
+        if (
+            local_elems > physical["planning_workspace"].numel()
+            or symmetric_bytes > physical["kernels"]["planning"]._ws_bytes
+        ):
             raise ValueError("planning workspace exceeds the maximum tier allocation")
 
         # This context is copied at pool construction, before any dispatch.
@@ -916,17 +875,21 @@ class _CapacityView(Buffer):
         # Each view keeps its own output cache and per-call hooks.
         hidden = physical["hidden_buf"][:rows]
         weights = physical["weights_buf"][:rows]
-        self._ctx = dict(physical, S=capacity, N=rows, NvS=rows,
-                         planning_num_sms=blocks,
-                         planning_workspace=physical["planning_workspace"][:local_elems],
-                         hidden_buf=hidden, hidden_buf_local=hidden,
-                         weights_buf=weights, weights_buf_local=weights,
-                         shmem_footprint_bytes=0)
+        self._ctx = dict(
+            physical,
+            S=capacity,
+            N=rows,
+            NvS=rows,
+            planning_num_sms=blocks,
+            planning_workspace=physical["planning_workspace"][:local_elems],
+            hidden_buf=hidden,
+            hidden_buf_local=hidden,
+            weights_buf=weights,
+            weights_buf_local=weights,
+            shmem_footprint_bytes=0,
+        )
         self._owner = owner
-        self._comm_stream = owner._comm_stream
-        self.comm_stream_priority = owner.comm_stream_priority
         self.explicitly_destroy = owner.explicitly_destroy
-        self._shmem_ready = False
         self._destroyed = False
         owner._capacity_views.add(self)
 
@@ -935,6 +898,5 @@ class _CapacityView(Buffer):
             return
         self._destroyed = True
         self._ctx = None
-        self._comm_stream = None
         self._owner._capacity_views.discard(self)
         self._owner = None

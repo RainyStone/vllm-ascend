@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A5 expert-range GEMM1 kernels; no device work is done at module import."""
+
 from __future__ import annotations
 
 import torch
@@ -14,7 +15,6 @@ class HomeGmmRange:
 
     def __init__(self):
         self.cores = torch.ops._C_ascend.moonep_home_gmm_core_count()
-        self.activation_logged = False
 
     @staticmethod
     def _check_inputs(x, weight, counts, out, begin, end):
@@ -55,17 +55,17 @@ class HomeGmmRange:
         # silently accept a materialized transpose with a different byte order.
         expected_shape = (groups, k // 64, n, 2)
         expected_stride = (n * (k // 32), 2, k // 32, 1)
-        if (tuple(weight_scale.shape) != expected_shape
-                or tuple(weight_scale.stride()) != expected_stride
-                or weight_scale.element_size() != 1):
+        if (
+            tuple(weight_scale.shape) != expected_shape
+            or tuple(weight_scale.stride()) != expected_stride
+            or weight_scale.element_size() != 1
+        ):
             raise ValueError("Expected DSV4 raw N-major MX weight scales")
         if not x_scale.is_contiguous() or x_scale.element_size() != 1:
             raise ValueError("Expected contiguous byte-sized token MX scales")
         if begin != end:
             config = (k, n, groups, begin, end, self.cores)
-            torch.ops._C_ascend.moonep_home_gmm(
-                x, weight, weight_scale, x_scale, counts, config, False, False, out
-            )
+            torch.ops._C_ascend.moonep_home_gmm(x, weight, weight_scale, x_scale, counts, config, False, False, out)
 
     def bf16(self, x, weight, counts, out, begin, end):
         import torch_npu
@@ -85,6 +85,4 @@ class HomeGmmRange:
             raise ValueError("BF16 range requires a dense matrix or its transposed view")
         if begin != end:
             config = (k, n, counts.numel(), begin, end, self.cores)
-            torch.ops._C_ascend.moonep_home_gmm(
-                x, weight, None, None, counts, config, transposed, fmt == 29, out
-            )
+            torch.ops._C_ascend.moonep_home_gmm(x, weight, None, None, counts, config, transposed, fmt == 29, out)
