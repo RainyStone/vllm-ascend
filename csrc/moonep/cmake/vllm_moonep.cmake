@@ -46,5 +46,11 @@ target_link_libraries(vllm_moonep_C PRIVATE
   "${MOONEP_SHMEM_DIR}/lib/libshmem.so")
 set(MOONEP_INSTALL_DIR "${VLLM_ASCEND_INSTALL_PATH}/moonep")
 install(TARGETS vllm_moonep_C DESTINATION "${MOONEP_INSTALL_DIR}" COMPONENT moonep)
-install(DIRECTORY "${MOONEP_SHMEM_DIR}/lib/" DESTINATION "${MOONEP_INSTALL_DIR}/lib" COMPONENT moonep
-  FILES_MATCHING PATTERN "*.so" PATTERN "*.so.*")
+# Package only the SHMEM runtime and bootstrap plugins loaded by vllm_ascend.moonep.
+install(FILES
+  "${MOONEP_SHMEM_DIR}/lib/libshmem.so"
+  "${MOONEP_SHMEM_DIR}/lib/libshmem_utils.so"
+  "${MOONEP_SHMEM_DIR}/lib/aclshmem_bootstrap_config_store.so"
+  DESTINATION "${MOONEP_INSTALL_DIR}/lib" COMPONENT moonep)
+install(FILES "${MOONEP_SHMEM_DIR}/lib/aclshmem_bootstrap_uid.so"
+  DESTINATION "${MOONEP_INSTALL_DIR}/lib" COMPONENT moonep OPTIONAL)
