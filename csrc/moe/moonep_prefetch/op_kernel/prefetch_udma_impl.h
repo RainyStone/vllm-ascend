@@ -183,7 +183,7 @@ prefetch_weight_kernel_udma(
                     owner, qp, EVENT_ID0);
                 aclshmemx_udma_qp_quiet(owner, qp);
             } else {
-                // Legacy serial path; never used by the overlap-enabled runtime.
+                // Serial prefetch can share the default queue with Dispatch.
                 aclshmemx_udma_get_nbi(
                     prefetch_ptr + destination, remote_expert_ptr + source,
                     wqe_scratch, static_cast<uint32_t>(current_elements),

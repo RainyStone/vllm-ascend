@@ -16,7 +16,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Finalize ACLSHMEM");
 
     // Rank 0 generates a UID for the buffer-backed bootstrap.
-    // 必须返回 py::bytes：UID 是二进制，std::string→str 会按 UTF-8 解码失败。
+    // A UID is arbitrary binary data. Converting std::string to str would decode it as UTF-8.
     m.def("acl_shmem_get_unique_id",
           []() { return py::bytes(ascend_moonep::acl_shmem_get_unique_id()); },
           "Generate a UID on rank 0 (raw bytes for dist broadcast)");
@@ -24,7 +24,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("acl_shmem_barrier_all", &ascend_moonep::acl_shmem_barrier_all,
           "Global shmem barrier (waits for all ranks + pending RMA)");
 
-    // ---- CANN VMM（aclrt* 物理分配 + shareable VA）----
     m.def("acl_vmm_granularity", &ascend_moonep::acl_vmm_granularity,
           arg("device_id"), "VMM minimum allocation granularity (bytes)");
     m.def("acl_vmm_reserve", &ascend_moonep::acl_vmm_reserve,
@@ -39,8 +38,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("acl_vmm_set_access", &ascend_moonep::acl_vmm_set_access,
           arg("va"), arg("size"), arg("device_id"),
           "Set read/write access on a mapped VA range");
-    // 高层事务：malloc→reserve→map→set_access→export。返回
-    // (source_va, mem_handle, reserved, size, fabric_bytes)。
     m.def("acl_vmm_alloc_source",
           [](int64_t size, int64_t device_id) {
               auto [va, handle, reserved, sz, fabric] =

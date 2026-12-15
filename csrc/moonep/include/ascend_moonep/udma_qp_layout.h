@@ -9,8 +9,8 @@ namespace ascend_moonep {
 // are independent: allocating a prefetch queue must not add a dispatch writer.
 struct UdmaQpLayout {
     uint32_t qp_count = 0;
-    uint32_t dispatch_qp_count = 0;  // 0 preserves legacy device-side selection.
-    int32_t prefetch_qp = -1;       // -1 preserves serial/default-QP prefetch.
+    uint32_t dispatch_qp_count = 0;  // Zero lets the device select the fan-out.
+    int32_t prefetch_qp = -1;       // Serial prefetch uses the default queue.
 };
 
 inline UdmaQpLayout MakeUdmaQpLayout(

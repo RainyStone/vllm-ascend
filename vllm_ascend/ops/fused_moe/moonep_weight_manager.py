@@ -15,7 +15,7 @@
 """Publish local expert weights to Home and manage remote expert prefetch.
 
 For each weight or scale tensor, a Home chunk stores the local expert rows.
-Layers with the same geometry share a Slot pool for remote rows. The SDK
+Layers with the same geometry share a Slot pool for remote rows. MoonEP
 prefetches through a projection indexed by global expert and Slot IDs.
 Grouped MLP instead reads a zero-copy alias with local Home rows followed
 by Slot rows.
@@ -47,9 +47,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 if TYPE_CHECKING:
     from vllm_ascend.moonep.planning import MoonEPCommPlan
 
-# Prefetch kernel 的 UB 约束。
-# ``elements_per_row`` 就是载体的 Hp，且要求 ub_bytes / sizeof(bfloat16) / Hp >= 1
-# （UB 内部暂存区 < 188 KiB），所以 Hp 最多 32768 个 2 字节元素 = 64 KiB 字节。
+# Limit each BF16 carrier row to 64 KiB so it fits in the prefetch UB tile.
 _MAX_CARRIER_ROW_ELEMS = 32768
 
 # Optional per-layer cache reuses remote weights across steps. Snapshot the
@@ -57,19 +55,12 @@ _MAX_CARRIER_ROW_ELEMS = 32768
 _CACHED_EXPERT_COUNT = envs.MOONEP_CACHED_REDUNDANT_EXPERT_COUNT
 
 
-# ---------------------------------------------------------------------------
-# Payload layout: bf16 byte carriers + runtime-read weight metadata
-# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class _PayloadSpec:
-    """One weight payload's mirror/prefetch/alias geometry.
+    """Describe a weight or scale using the loaded tensor's layout.
 
-    Everything layout-ish is read off ``ref`` at runtime (shape, stride, dtype,
-    element_size, npu_format) and never hardcoded: on-card measurement shows the
-    NZ w13/w2 payloads come back as ``dtype=uint8`` with
-    ``get_npu_format() == 50`` (the ``29`` passed to ``npu_format_cast`` is an
-    input, not the result), and the two e8m0 scales are 4-D non-contiguous ND
-    views (format 2).
+    The final NZ format may differ from the format requested during casting.
+    Retain the actual format and strides when aliasing the mirrored storage.
     """
 
     name: str
@@ -82,15 +73,10 @@ class _PayloadSpec:
 
 
 def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
-    """View the first ``nbytes`` bytes of ``t``'s payload as flat uint8.
+    """View dense expert blocks as bytes, including NZ weights and strided scales.
 
-    Starts at ``data_ptr()``, so a weight that is a slice of a larger storage
-    (``full[rank*epn:(rank+1)*epn]`` in the harnesses) mirrors its own rows and
-    not the head of the table. Non-contiguous NZ / 4-D scale views cannot be
-    reshaped and ``copy_`` between two NZ tensors is not a path we rely on, so
-    mirrors move raw bytes; ``_make_spec`` has already established that every
-    expert owns one dense ``row_bytes`` block, which makes the payload a dense
-    range starting at ``data_ptr()``.
+    _make_spec verifies the dense byte range. Start at the tensor's data pointer
+    to respect the storage offset of a rank-local slice.
     """
     from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
 
@@ -100,10 +86,8 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
 def _carrier_shape(row_bytes: int, natural: tuple[int, int] | None = None) -> tuple[int, int]:
     """Factor the per-expert byte count into a bf16 carrier (R, C), R*C*2 == row_bytes.
 
-    Any factorization is equivalent for the prefetch chain (it copies flat bytes),
-    but bf16 weights keep their own natural row split so the unquantized path
-    stays byte-for-byte what it was before. Quantized payloads have no bf16 row
-    split to reuse, so they take the widest C within the kernel's UB bound.
+    Keep the original BF16 row layout when it fits. For packed weights and
+    scales, use the widest divisor that fits the prefetch tile.
     """
     elems = row_bytes // 2
     if elems <= 0 or elems * 2 != row_bytes:
@@ -290,14 +274,10 @@ def _build_slot_states(entries, rank: int, dev: int) -> list:
     return states
 
 
-# ---------------------------------------------------------------------------
-# Per-(E, H, F, payload geometry) shared slot pool + per-layer home mirrors
-# ---------------------------------------------------------------------------
 class _SharedSlots:
-    """B prefetch slot chunks per payload, shared across layers of one shape.
-
-    Safe: one layer's dispatch->prefetch->GEMM->combine fully contains its slot
-    use, and MoE layers run serially on the stream."""
+    """Share slots across layers of the same shape. Each layer finishes using
+    its slots before the next layer reuses them.
+    """
 
     _lock = threading.Lock()
     _pools: dict[tuple, dict] = {}
@@ -314,7 +294,7 @@ class _SharedSlots:
             if pool is None:
                 from vllm_ascend.moonep.buffer_c import create_vmm_physical
 
-                # 每个 payload 单独一块槽：四个 payload 的逐专家字节数互不相同。
+                # Weights and scales can have different byte counts per expert.
                 slots = {}
                 for spec in layout.specs:
                     rows, cols = spec.carrier
@@ -645,14 +625,8 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     return tensor
 
 
-# ---------------------------------------------------------------------------
-# Same-layer prefetch uses the real plan after planning and before dispatch.
-# SDK prefetch never inserts cross-rank barriers. Event dependencies below
-# order side-stream transfers, consumers, and slot reuse.
-# none: serial prefetch on the main stream, followed by unified GEMM.
-# dispatch (default): side-stream prefetch overlaps dispatch; join before GEMM.
-# dispatch|home_gemm1: run Home GEMM1 before joining, then run Slot GEMM1.
-# Snapshot the validated setting at module load, not in the per-layer hot path.
+# Stream events order prefetch, consumption and slot reuse without a peer barrier.
+# Join before GEMM1 in dispatch mode, or after Home GEMM1 in dispatch|home_gemm1 mode.
 _PREFETCH_OVERLAP = envs.MOONEP_PREFETCH_SIDE_STREAM_OVERLAP
 
 _PF: dict = {"stream": None, "done": False, "cur_key": None}
@@ -673,16 +647,8 @@ def select_prefetch_layer(layer) -> None:
     _PF["cur_key"] = id(layer.w13_weight)
 
 
-def _pf_prefetch(buffer, state, plan):
-    buffer.prefetch_projections(plan=plan, projections=state.prefetch_views())
-
-
 def maybe_install_pf_stream(decoder_layers: Iterable[torch.nn.Module]) -> None:
-    """Register decoder pre-hooks that record the current layer's weight identity.
-
-    The SDK's after-planning callback uses this identity to retrieve the
-    layer's weight state before issuing the prefetch.
-    """
+    """Record the current layer for the prefetch callback that runs after Planning."""
     if _PREFETCH_OVERLAP == "none" or _PF["done"]:
         return
     from vllm.distributed.parallel_state import get_ep_group
@@ -704,7 +670,7 @@ def maybe_install_pf_stream(decoder_layers: Iterable[torch.nn.Module]) -> None:
                 experts = getattr(experts, "routed_experts", experts)
                 if experts is not None:
                     _PF["cur_key"] = id(experts.w13_weight)
-            except Exception:  # noqa: BLE001 - 探测逻辑绝不能打断推理
+            except Exception:  # noqa: BLE001 - Layer discovery must not interrupt inference.
                 pass
             return None
 
@@ -763,13 +729,10 @@ def udma_prefetch_overlap_requested(use_udma: bool, slot_mode: bool) -> bool:
 
 
 def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState | None]):
-    """装在库的 `after_planning_hook` 上的回调：在 side stream 上发 prefetch。
+    """Issue prefetch after Planning produces the expert list and before Dispatch.
 
-    为什么必须挂在这里：prefetch 要读 planning 产出的 `experts_to_copy`，又希望
-    和随后的 dispatch 并行。如果在 `buffer.dispatch()` 返回之后（`run_slot_forward`
-    里）才 record_event，那事件已经把 dispatch 也圈进去了，side stream 会一直等
-    dispatch 完成 —— 没有重叠。只有在本钩子这个时间点，主 stream 上排在最前面的
-    才是 planning。
+    Recording the event later would make the side stream wait for Dispatch,
+    preventing the two transfers from overlapping.
     """
 
     def _after(plan):
@@ -789,7 +752,6 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
             import torch_npu
 
             main = torch_npu.npu.current_stream()
-            ctx = buffer._require_ctx()
             if ctx.get("slot_prefetch_ready") is not None:
                 raise RuntimeError("Unconsumed Slot prefetch from the preceding layer")
             # Cache lookup must precede the side-stream GET. Doing it after
@@ -801,7 +763,7 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
             side.wait_event(main.record_event())
             with torch_npu.npu.stream(side):
                 if not skip_prefetch:
-                    _pf_prefetch(buffer, state, plan_use)
+                    buffer.prefetch_projections(plan=plan_use, projections=state.prefetch_views())
             # Keep the prepared decision and completion event together on this
             # Buffer so the forward path can reuse both.
             ctx["slot_prefetch_ready"] = _SlotPrefetchReady(
@@ -820,9 +782,6 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
     return _after
 
 
-# ---------------------------------------------------------------------------
-# Runtime forward: dispatch -> prefetch -> grouped GEMM on [epn+B] aliases
-# ---------------------------------------------------------------------------
 def run_slot_forward(
     *,
     state: _LayerWeightState,

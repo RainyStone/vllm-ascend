@@ -55,25 +55,10 @@ def _is_ascend950(device: int, props) -> bool:
 
 
 def _planning_num_sms(default: int, routes: int) -> int:
-    """Block count for the planning kernel alone.
+    """Use fewer blocks for small plans to limit synchronization overhead.
 
-    Planning is almost pure fixed cost: one cross-rank ``barrier_all_vec`` plus
-    14 grid-wide ``SyncAll<true>``, and a grid sync gets dearer with every extra
-    block. Measured on 4 ranks, all 4 arriving together (isolated bench, NPU
-    events, host latency excluded):
-
-        routes (S*K)     128    512   2048   8192  32768  65536
-        8 blocks        48.7   52.6   54.3   61.1  111.5  188.3  us
-        32 blocks       58.3   60.5   61.6   63.7   71.7   85.8  us
-        56 blocks       67.1   72.5   72.4   74.4      -      -  us
-
-    So the narrow grid wins everywhere the engine actually runs decode
-    (64 tokens/rank -> 512 routes) and small prefill, by ~8 us/call, and loses
-    once the route count is large enough for the per-route stages to matter.
-    Dispatch / combine / prefetch deliberately keep the full ``num_sms``: they
-    are bandwidth-bound (prefetch measured 96% MTE2-busy) and want every block.
-
-    ``MOONEP_PLANNING_NUM_SMS`` overrides the choice outright.
+    Larger route counts benefit from parallel scans. MOONEP_PLANNING_NUM_SMS
+    overrides this choice without changing the other operators.
     """
     raw = os.environ.get("MOONEP_PLANNING_NUM_SMS")
     if raw:
@@ -85,11 +70,6 @@ def _planning_num_sms(default: int, routes: int) -> int:
     if not 8 <= value <= 56:
         raise ValueError(f"planning block dim must be in [8, 56], got {value} (the planning kernel validates core_num)")
     return value
-
-
-def _op_ws_bytes_from_env() -> int:
-    """Dispatch and combine use their sync buffers. Reserve extra workspace only on explicit request."""
-    return int(os.environ.get("MOONEP_ASCEND_OP_WS_BYTES") or 0)
 
 
 def _log_context_buffer_size(ctx: dict) -> None:
@@ -118,7 +98,7 @@ def _log_context_buffer_size(ctx: dict) -> None:
         )
     )
     local_temp_bytes = tensor_nbytes(ctx["planning_workspace"])
-    op_workspace_bytes = sum(op._ws_bytes for op in ctx["kernels"].values())
+    op_workspace_bytes = ctx["kernels"]["planning"].workspace_bytes
     combine_udma_local_workspace_bytes = 0
     if ctx["_combine_use_udma"]:
         combine_udma_local_workspace_bytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(
@@ -163,14 +143,10 @@ def _create_context(
     rank: int | None,
     use_udma: bool,
 ) -> dict:
-    """Pre-allocate all shmem symmetric chunks and local temp buffers.
+    """Allocate the registered buffers and the local Planning workspace.
 
-    Ascend applies no token/expert padding and no per-allocation 2 MiB padding:
-    ``NvS`` is exactly ``S*K``. Planning owns one exact-size symmetric workspace
-    for device communication and the context owns one contiguous local int32
-    workspace whose aligned subregions are derived by the C++ launcher.
-    There is no cross-rank contiguous VA: remote chunk access goes through the
-    peer symmetric address (host put/get, or device aclshmem_ptr in kernels).
+    Each logical receive window has S*K rows. Only the physical allocation
+    is rounded to VMM granularity. Remote access uses symmetric addresses.
     """
     if num_sms is None:
         num_sms = 32
@@ -198,7 +174,7 @@ def _create_context(
     assert isinstance(B, int) and B > 0, f"B must be a positive int, got {B}"
 
     # Each routed token occupies one row. VMM rounds only the physical allocation.
-    NvS = S * K
+    NvS = N
 
     # Planning int32 range guard (there is no cross-rank contiguous VA).
     int32_max = 2**31 - 1
@@ -208,13 +184,8 @@ def _create_context(
     planning_num_sms = _planning_num_sms(num_sms, N)
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(S, K, E, NvS, R, planning_num_sms)
     skips_source_dup = torch.ops._C_ascend.moonep_planning_skips_source_dup()
-    # ================================================================
-    # Allocate communication chunks as CANN VMM physical chunks (collective).
-    # 仅 buffer-backed 路径：shmem 未初始化时构造 Buffer，通信 chunk 是 CANN VMM
-    # （source VA），登记进全局 descriptor 注册表；调用方构造完所有 Buffer 后做
-    # ShmemRuntime.init_with_buffer，Buffer._ensure_shmem_views 再把 chunk 翻译成
-    # 内核要的对称地址（不是 source VA）。
-    # ================================================================
+    # Register source allocations before collective SHMEM initialization.
+    # _ensure_shmem_views translates their addresses after all buffers are registered.
     hidden_buf = create_vmm_physical([NvS, H], torch.bfloat16, device)
     # Cross-rank (symmetric) dispatch metadata.
     weights_buf = create_vmm_physical([NvS], torch.int32, device)
@@ -223,29 +194,25 @@ def _create_context(
         "weights_buf": weights_buf._vmm_allocation,
     }
 
-    # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
-    # from dispatch prevents the two protocols from sharing flag generations or
-    # becoming coupled through their unrelated layouts.
+    # Keep Combine and Dispatch flags separate so their generations cannot collide.
     combine_sync_buffer = create_vmm_physical([R * _COMBINE_SYNC_BYTES_PER_RANK], torch.uint8, device)
     combine_sync_buffer.zero_()
     vmm_chunks["combine_sync_buffer"] = combine_sync_buffer._vmm_allocation
 
-    # Dispatch sync_buffer：Token 控制区后追加 16 个 Token AIV 的四轮本地同步区。
+    # Peer flags are followed by four local barrier rounds for up to 16 token AIVs.
     dispatch_sync_buffer = create_vmm_physical([R * 16 * 6 * 512 + 16 * 4 * 512], torch.uint8, device)
     dispatch_sync_buffer.zero_()
     vmm_chunks["dispatch_sync_buffer"] = dispatch_sync_buffer._vmm_allocation
 
     planning_workspace = torch.empty(planning_local_elems, dtype=torch.int32, device=dev)
 
-    # ================================================================
-    # Allocate all kernel workspaces before SHMEM initialization.
-    # ================================================================
-    ws = _op_ws_bytes_from_env()
+    # Only Planning needs a separate symmetric workspace. Dispatch and Combine
+    # use the registered sync buffers above. UDMA Combine allocates local scratch on demand.
     kernels = {
-        "planning": PlanningOp(ws_bytes=planning_symmetric_bytes, num_sms=planning_num_sms),
-        "dispatch": DispatchOp(ws_bytes=ws, num_sms=num_sms),
-        "combine": CombineOp(ws_bytes=ws, num_sms=num_sms),
-        "prefetch": PrefetchOp(ws_bytes=0, num_sms=num_sms),
+        "planning": PlanningOp(planning_symmetric_bytes),
+        "dispatch": DispatchOp(),
+        "combine": CombineOp(),
+        "prefetch": PrefetchOp(),
     }
     transfer_udma = use_udma and udma_supported
     effective_udma = {
@@ -278,8 +245,6 @@ def _create_context(
         "_dispatch_use_udma": effective_udma["dispatch"],
         "_combine_use_udma": effective_udma["combine"],
         "_prefetch_use_udma": effective_udma["prefetch"],
-        # shmem symmetric chunks (tensors; tensor.data_ptr() is the symmetric
-        # base for peer addressing / device RMA — no separate Buffer handles).
         "hidden_buf": hidden_buf,
         "weights_buf": weights_buf,
         "combine_sync_buffer": combine_sync_buffer,
@@ -288,24 +253,13 @@ def _create_context(
         "vmm_chunks": vmm_chunks,
         # One local allocation; C++ slices every 32-byte-aligned subregion.
         "planning_workspace": planning_workspace,
-        # Local views (rebuilt over translated shmem addresses once
-        # _ensure_shmem_views runs after init_with_buffer).
+        # Replace these source views with symmetric views after SHMEM initialization.
         "hidden_buf_local": hidden_buf[:NvS],
         "weights_buf_local": weights_buf[:NvS],
         "kernels": kernels,
-        # buffer-backed 路径：等 init_with_buffer 后由 _ensure_shmem_views 翻译。
         "_shmem_views_ready": False,
-        # 注册进 buffer-backed init 的 VA 区间总字节（各 VMM chunk / op workspace 按
-        # 2MiB 粒度对齐后的实际分配大小）—— 供框架预算 descriptor 大小。
-        "shmem_footprint_bytes": (
-            sum(a.size for a in vmm_chunks.values())
-            + sum(
-                int(op._ws_tensor._vmm_allocation.size)
-                if op._ws_tensor is not None and getattr(op._ws_tensor, "_vmm_allocation", None) is not None
-                else 0
-                for op in kernels.values()
-            )
-        ),
+        # Include allocation padding when accounting for registered memory.
+        "shmem_footprint_bytes": sum(a.size for a in vmm_chunks.values()) + kernels["planning"].allocation_bytes,
     }
     _log_context_buffer_size(ctx)
     return ctx
@@ -389,10 +343,6 @@ class Buffer:
         ``rank`` may be supplied by bootstrap paths that do not create a
         torch.distributed process group.
         """
-        # 仅 buffer-backed：构造时 shmem 未初始化，通信 chunk 是 CANN VMM，登记进
-        # 全局 descriptor 注册表，等框架/测试调 ShmemRuntime.init_with_buffer。
-        # 真正需要 shmem 地址的调用点（dispatch/combine/prefetch）
-        # 经 _ensure_shmem_views 校验并翻译。
         if not isinstance(use_udma, bool):
             raise TypeError("use_udma must be a bool")
         self.explicitly_destroy = explicitly_destroy
@@ -450,15 +400,7 @@ class Buffer:
         return self._ctx
 
     def _ensure_shmem_views(self) -> None:
-        """Translate the VMM communication chunks to their kernel-facing shmem
-        addresses once the buffer-backed shmem heap is initialized.
-
-        After ``ShmemRuntime.init_with_buffer`` each registered source VA maps
-        to a local shmem symmetric address (``map_to_sym_ptr``); the kernels
-        address the chunks via that symmetric address (``aclshmem_ptr`` / device
-        RMA), so the ctx chunk tensors are rebuilt over the translated pointers.
-        Idempotent; raises if shmem is not yet buffer-backedly initialized.
-        """
+        """Resolve registered source addresses once per buffer after SHMEM initialization."""
         ctx = self._require_ctx()
         if ctx.get("_shmem_views_ready"):
             return
@@ -508,12 +450,9 @@ class Buffer:
         for view in tuple(getattr(self, "_capacity_views", ())):
             view.destroy()
 
-        # Collective teardown: kernel ops first (their workspaces), then the
-        # VMM communication chunks (unmap -> release -> free_physical), then a
-        # trailing barrier so no rank frees memory another rank is still using.
-        # shmem 总体 init/finalize 归框架/调用方（不再自行 shmem_finalize）。
-        for op in ctx["kernels"].values():
-            op.destroy()
+        # The caller has finalized SHMEM. Release workspaces before their communication buffers.
+        ctx["kernels"]["planning"].destroy()
+        ctx["kernels"]["combine"].destroy()
         for name in (
             "hidden_buf",
             "weights_buf",
@@ -866,7 +805,7 @@ class _CapacityView(Buffer):
         )
         if (
             local_elems > physical["planning_workspace"].numel()
-            or symmetric_bytes > physical["kernels"]["planning"]._ws_bytes
+            or symmetric_bytes > physical["kernels"]["planning"].workspace_bytes
         ):
             raise ValueError("planning workspace exceeds the maximum tier allocation")
 

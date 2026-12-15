@@ -1,18 +1,8 @@
 #pragma once
 
-// MoonEP-style plan-driven dispatch kernel.
-// UBMEM implementation — uses SHMEM symmetric window and DataCopyPad + UB/MTE.
-// No URMA/UDMA, no zero-fill.
-//
-// Ascend950 uses kMoonEPAivNum AIV cores.
-//
-// Single-kernel design:
-//   Phase 1 (Scatter): cores split routed slots N=S*K.
-//       For each routed slot, decode dst -> (dest_rank, loff).
-//       dst >= 0: SHMEM MTE put hidden row + write weight.
-//       dst <  0: write weight only (duplicate hidden).
-//   Phase 2 (Plan epilogue): expand duplicate hidden rows from the plan-provided
-//       dup_groups / dup_loffs / dup_counts directly in the local SHMEM tensor.
+// MTE Dispatch writes primary activations and optional route weights into
+// the symmetric receive window. MXFP8 stores group scales in a second plane.
+// Once all ranks publish their writes, each receiver expands its duplicates.
 
 #include "kernel_operator.h"
 #include "ascend_moonep/kernels/types.h"
@@ -237,7 +227,7 @@ __aicore__ void ScatterPhase(
     const __gm__ int32_t* dst,            // [S*K] (only first T*K read)
     GM_ADDR hidden_symmetric,             // SHMEM bf16 [NvS, H]
     GM_ADDR weights_symmetric,            // SHMEM fp32 [NvS]
-    uint32_t T,                           // real rows bound (legacy: S)
+    uint32_t T,                           // live token count
     uint32_t H, uint32_t K,
     uint32_t R,
     uint32_t NvS,

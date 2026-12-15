@@ -6,7 +6,6 @@ state. Hide SHMEM's internal declaration so calls bind to its own DSO;
 leave memfabric and SHMEM's public API unchanged.
 
 Applies to official SHMEM v1.8.0 (ed07fa687d1ca30e636b5a86e1e6ceba82d88535).
-Maintained by ascend-moonep; no upstream submodule commit is required.
 
 diff --git a/src/host/entity/mem_entity_inter.h b/src/host/entity/mem_entity_inter.h
 index c1051f9..3237142 100644

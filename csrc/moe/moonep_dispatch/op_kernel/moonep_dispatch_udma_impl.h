@@ -15,7 +15,7 @@ namespace DispatchMoonep {
 
 constexpr uint32_t kUdmaWqeBatchSize = 128;
 constexpr uint32_t kUdmaWqeBytes = 64;
-// 性能路径按运行时数量使用 QP0/1/2/4，传输 QP3/QP5 保持冷置，slot 5 用作 peer credit。
+// Dispatch uses QPs 0, 1, 2 and 4. Flag slot 5 holds peer credits.
 constexpr uint32_t kMaxCreatedUdmaQpCount = 6;
 constexpr uint32_t kMaxActiveUdmaQpCount = 4;
 constexpr uint32_t kActiveUdmaQpIndices[kMaxActiveUdmaQpCount] = {0, 1, 2, 4};
@@ -24,24 +24,21 @@ static_assert(kActiveUdmaQpIndices[kMaxActiveUdmaQpCount - 1] < kMaxCreatedUdmaQ
 static_assert(kPeerCreditFlagSlot < kMaxCreatedUdmaQpCount);
 static_assert(kPeerCreditFlagSlot > kActiveUdmaQpIndices[kMaxActiveUdmaQpCount - 1]);
 
-// 数据 put 统一 Relax Order：defer 阶段不产生 cqe，submit/immediate 阶段产生 cqe。
-// submit/immediate 产生的 CQE 延迟到当前 peer 完成阶段统一回收。
-// flag put 单独使用 Strong Order（见 PublishPeerCompletionSignal）。
-// aclshmemx_udma_op_config_t 只在 device 编译 pass 可见（shmem.h 用 __CCE_AICORE__ 保护），
-// 这几个常量只在 __aicore__ 函数内使用，必须用同样条件包裹，避免 host pass 实例化失败。
+// Batch data puts with relaxed ordering and request a CQE only on submission.
+// A strongly ordered flag on each QP publishes the preceding writes.
+// SHMEM exposes these configuration types only to the device and kernel tests.
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 inline constexpr aclshmemx_udma_op_config_t kUdmaDataRoNoCqeConfig{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
 inline constexpr aclshmemx_udma_op_config_t kUdmaDataRoCqeConfig{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
 inline constexpr aclshmemx_udma_op_config_t kUdmaSyncSoCqeConfig{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
 #endif
 
-// UB空间分配
 constexpr uint32_t kUdmaWqeScratchBytes = kUdmaWqeBatchSize * kUdmaWqeBytes;
-// 一个 SIMT thread block 对应一个 512B weight 冲突窗口。
+// A SIMT block owns one 512-byte window of route weights.
 constexpr uint32_t kWeightGmConflictGroupBytes = 512;
 constexpr uint32_t kWeightsPerGmConflictGroup = kWeightGmConflictGroupBytes / sizeof(float);
 constexpr uint32_t kWeightSimtThreadCount = kWeightsPerGmConflictGroup;
-// Epilogue metadata tile 独立保持 16KiB，不随 Weight slot 大小变化。
+// Epilogue metadata and local copies use separate UB tiles.
 constexpr uint32_t kMteUbBytes          = 16 * 1024;
 constexpr uint32_t kLocalCopyTileBytes  = 16 * 1024;
 constexpr uint32_t slotChunkCount = 8192;
@@ -58,7 +55,7 @@ constexpr uint32_t kDuplicateGroupsPerTile =
 constexpr uint32_t kAivUbCapacityBytes = 192 * 1024;
 constexpr uint32_t kMaxDispatchGroupWidth = 16;
 // 128P production topology: two 64P frames, each laid out as 8 direct-link
-// rows x 8 columns.  A red-box dispatch group is one 4-row x 4-column tile,
+// rows x 8 columns.  A dispatch group is one 4-row x 4-column tile,
 // so each frame contains two row blocks x two left/right sides = four groups.
 constexpr uint32_t kDispatchFrameCount = 2;
 constexpr uint32_t kDispatchRanksPerFrame = 64;
@@ -104,25 +101,23 @@ static_assert(kTwoFrameDispatchWorldSize == 128);
 static_assert(kWeightGmConflictGroupBytes % sizeof(float) == 0);
 static_assert(kWeightSimtThreadCount == 128);
 static_assert(kDuplicateHiddenStagingBytes <= kSlotSelectUbBytes);
-// SIMT VF 还需要框架预留 8KiB immediate data UB。
+// Reserve 8 KiB of UB for SIMT immediate data.
 static_assert(kUdmaWqeScratchBytes + kMteUbBytes + kLocalCopyTileBytes + kSlotSelectUbBytes <=
     kAivUbCapacityBytes - 8 * 1024);
 
-// 单次处理route数
 constexpr uint32_t kVectorSlotSelectCountAlign = 64;
-// hidden 以 BF16 原始字节搬运，统一通过 DataType 推导行宽。
+// Dispatch counts payload bytes in 16-bit units, including packed MXFP8 rows.
 using DataType = uint16_t;
-// 2 QP 性能实验按四个 chunk 为一组，将前三个交给 QP0，最后一个交给 QP1。
+// Split chunks 3:1 for two QPs and round-robin for all other queue counts.
 __aicore__ inline uint32_t GetChunkQpSlot(int64_t chunk_index, uint32_t active_qp_count)
 {
-    // 仅在 2 QP 模式启用 3:1 加权分发，其他模式保持原有均匀轮转。
     if (active_qp_count == 2) {
         return chunk_index % 4 == 3 ? 1U : 0U;
     }
     return static_cast<uint32_t>(chunk_index % active_qp_count);
 }
 
-// 每个 active AIV 的每个 QP completion flag 独占一个 512B cacheline。
+// Isolate each (AIV, QP) completion flag in a 512-byte region.
 __aicore__ inline __gm__ uint64_t *GetPeerCompletionFlag(
     int32_t src_rank, uint32_t peer_rank_index, uint32_t qp_idx, __gm__ uint8_t *sync_buffer)
 {
@@ -133,7 +128,7 @@ __aicore__ inline __gm__ uint64_t *GetPeerCompletionFlag(
         qp_idx * kPeerSyncFlagBytes);
 }
 
-// 每个 active AIV 的 peer credit 独占一个 512B cacheline（slot 5）。
+// Each active AIV uses its own credit slot.
 __aicore__ inline __gm__ uint64_t *GetPeerCreditFlag(
     int32_t src_rank, uint32_t peer_rank_index, __gm__ uint8_t *sync_buffer)
 {
@@ -144,13 +139,12 @@ __aicore__ inline __gm__ uint64_t *GetPeerCreditFlag(
         kPeerCreditFlagSlot * kPeerSyncFlagBytes);
 }
 
-// credit 同时编码 kernel 轮次和 group 代次，异步 peer 不会误消费旧值。
+// Encode both the launch and group generation to reject stale credits.
 __aicore__ inline uint64_t GetPeerCreditToken(uint64_t magic, uint32_t group, uint32_t group_count)
 {
     return magic * (static_cast<uint64_t>(group_count) + 1U) + group + 1U;
 }
 
-// 每个 active AIV 的每轮 barrier flag 独占一个 512B 区域。
 __aicore__ inline __gm__ uint64_t *GetGroupSyncFlag(
     uint32_t aiv_index, uint32_t round, __gm__ uint8_t *group_sync_buffer)
 {
@@ -158,7 +152,7 @@ __aicore__ inline __gm__ uint64_t *GetGroupSyncFlag(
     return reinterpret_cast<__gm__ uint64_t *>(group_sync_buffer + flag_index * kGroupSyncFlagBytes);
 }
 
-// Group sync token 按初始化、各 group completion、各 group done 的顺序单调递增。
+// Tokens increase across initialization and the completion and done phases of each group.
 __aicore__ inline uint64_t GetGroupSyncInitToken(uint64_t magic, uint32_t group_count)
 {
     const uint64_t token_count = static_cast<uint64_t>(group_count) * kGroupSyncPhasesPerGroup + 1U;
@@ -174,20 +168,19 @@ __aicore__ inline uint64_t GetGroupSyncPhaseToken(
     return magic * token_count + group_token_offset;
 }
 
-// Active AIV 使用四轮 dissemination barrier，每个 flag 始终保持单写者、单读者。
+// Each dissemination round doubles the reach. Four rounds cover up to 16 AIVs.
 __aicore__ inline void SyncActiveAivs(uint32_t aiv_index, uint32_t active_aiv_count,
     uint64_t sync_token, __gm__ uint8_t *group_sync_buffer)
 {
     uint32_t distance = 1U;
     uint32_t round = 0U;
-    // 每轮传播范围翻倍，16 个 active AIV 最多经过四轮完成严格同步。
     while (distance < active_aiv_count) {
         const uint32_t next_aiv = (aiv_index + distance) % active_aiv_count;
         __gm__ uint64_t *next_flag = GetGroupSyncFlag(next_aiv, round, group_sync_buffer);
         *next_flag = sync_token;
         dcci_cacheline(reinterpret_cast<__gm__ uint8_t *>(next_flag));
 
-        // 当前 AIV 只轮询自己的独占 flag，GE 允许安全消费已经推进到下一代的 token。
+        // A faster peer may already have published the next generation.
         aclshmem_uint64_wait_until(
             GetGroupSyncFlag(aiv_index, round, group_sync_buffer), ACLSHMEM_CMP_GE, sync_token);
         distance <<= 1U;
@@ -195,14 +188,12 @@ __aicore__ inline void SyncActiveAivs(uint32_t aiv_index, uint32_t active_aiv_co
     }
 }
 
-// 小于 16P 时全部 rank 构成一个 group，其余规模继续按 16 卡拆分 group。
 __aicore__ inline uint32_t GetDispatchGroupWidth(int32_t world_size)
 {
     return world_size < static_cast<int32_t>(kMaxDispatchGroupWidth) ?
         static_cast<uint32_t>(world_size) : kMaxDispatchGroupWidth;
 }
 
-// group 流控要求偶数 rank，并保证全部 rank 能完整拆分到等宽 group；kernel 固定启动 32 AIV，
 // The first group_width AIVs own the peer queues, leaving AIVs for local scatter.
 __aicore__ inline bool CanUseGroupFlowControl(int32_t world_size, int64_t aiv_count)
 {
@@ -221,13 +212,11 @@ __aicore__ inline bool UseTwoFrameDispatchSchedule(int32_t world_size)
 // The 128-rank schedule runs four subrounds per destination frame.
 __aicore__ inline uint32_t GetDispatchFrameToggle(uint32_t group)
 {
-    // 每四轮切换一次 frame_toggle，使同一目标框连续处理四个框内子轮次。
     return group / kDispatchGroupsPerFrame;
 }
 
 __aicore__ inline uint32_t GetDispatchFrameSubround(uint32_t group)
 {
-    // 每四轮依次枚举 subround 0..3，然后在另一个 frame_toggle 下重复。
     return group % kDispatchGroupsPerFrame;
 }
 
@@ -242,16 +231,14 @@ __aicore__ inline int32_t BuildTwoFrameDispatchRank(
         frame * kDispatchRanksPerFrame + row * kDispatchRanksPerDirectRow + column);
 }
 
-// 返回 rank 在当前 16P group 内的序号。128P 使用框内 4x4 红框布局；
-// 其他规模保留 PR 44 原有的跨 half-world group 映射。
+// Index ranks within a 4x4 tile at 128 ranks and across the two world halves otherwise.
 __aicore__ inline uint32_t GetGroupRankIndex(int32_t rank, int32_t world_size)
 {
     if (UseTwoFrameDispatchSchedule(world_size)) {
         const uint32_t local_rank = static_cast<uint32_t>(rank) % kDispatchRanksPerFrame;
         const uint32_t row = local_rank / kDispatchRanksPerDirectRow;
         const uint32_t column = local_rank % kDispatchRanksPerDirectRow;
-        // 将 rank 在 4x4 红框内的 (行偏移, 列偏移) 按行展开为 0..15；该编号用于定位
-        // peer 同步槽，且与 BuildTwoFrameDispatchRank 使用的组内编号完全一致。
+        // Use the same row-major lane order as BuildTwoFrameDispatchRank for peer flags.
         return (row % kDispatchGroupRows) * kDispatchGroupColumns +
             column % kDispatchGroupColumns;
     }
@@ -262,12 +249,7 @@ __aicore__ inline uint32_t GetGroupRankIndex(int32_t rank, int32_t world_size)
         static_cast<uint32_t>(rank % static_cast<int32_t>(half_group_width));
 }
 
-// 根据相对 group 和 group 内序号，返回当前核真正操作的全局 dst rank。
-// 128P alternating policy:
-//   left source group  : local, remote, local, remote, ...
-//   right source group : remote, local, remote, local, ...
-// For every round the transform is bijective, so every destination red-box
-// group receives from exactly one source red-box group.
+// Each round maps every destination group to exactly one source group.
 __aicore__ inline int32_t GetGroupDstRank(
     int32_t rank, int32_t world_size, uint32_t group, uint32_t group_rank_index)
 {
@@ -279,35 +261,19 @@ __aicore__ inline int32_t GetGroupDstRank(
         const uint32_t source_group_row = source_row / kDispatchGroupRows;
         const uint32_t source_group_side = source_column / kDispatchGroupColumns;
 
-        // frame_toggle：0/1 的框选择相位，需要结合 source_group_side 才能判断本框/跨框。
-        // subround   ：0..3 的框内目标序号，枚举目标框中的四个红框 group。
+        // Each frame contains four groups. The subround selects a row block and a side.
         const uint32_t frame_toggle = GetDispatchFrameToggle(group);
         const uint32_t subround = GetDispatchFrameSubround(group);
 
-        // 将 subround 看成两位二进制数：高位是 row_delta，低位是 side_delta。
-        //
-        //   subround（二进制）  row_delta  side_delta  相对目标 group
-        //          0（00）          0           0       同行块、同侧
-        //          1（01）          0           1       同行块、换侧
-        //          2（10）          1           0       换行块、同侧
-        //          3（11）          1           1       换行块、换侧
         const uint32_t group_row_delta = subround / 2U;
         const uint32_t group_side_delta = subround % 2U;
 
-        // source_frame、source_group_side 和 frame_toggle 都只取 0/1。这里的异或不是
-        // 哈希，而是“每遇到一个 1 就翻转一次目标框”；两个 1 会相互抵消：
-        //
-        //   源 group 位置   toggle=0   toggle=1
-        //   左侧 (0)        本框       对框
-        //   右侧 (1)        对框       本框
-        //
-        // 因而每一轮左右两侧 group 的本框/跨框方向互补，错开使用两级链路。
+        // Opposite sides alternate between local and remote frames in opposite phases
+        // to spread traffic across both link tiers.
         const uint32_t destination_frame =
             source_frame ^ source_group_side ^ frame_toggle;
-        // row_delta=0 保持上下 row block；row_delta=1 在两个 row block 间切换。
         const uint32_t destination_group_row =
             (source_group_row + group_row_delta) % kDispatchGroupRowBlocks;
-        // side_delta=0 保持左右侧；side_delta=1 在左、右 group 间切换。
         const uint32_t destination_group_side = source_group_side ^ group_side_delta;
 
         return BuildTwoFrameDispatchRank(
@@ -325,8 +291,7 @@ __aicore__ inline int32_t GetGroupDstRank(
         static_cast<int32_t>(peer_group * half_group_width + group_rank_index % half_group_width);
 }
 
-// 返回当前 group 中会向本 rank 发送数据的真实源 rank。
-// 128P 路径严格使用 GetGroupDstRank 的逆变换，保持 completion/credit 槽一一对应。
+// Invert the destination mapping so completion and credit slots identify the same peer.
 __aicore__ inline int32_t GetGroupIncomingPeer(
     int32_t rank, int32_t world_size, uint32_t group, uint32_t group_rank_index)
 {
@@ -338,15 +303,12 @@ __aicore__ inline int32_t GetGroupIncomingPeer(
         const uint32_t destination_group_row = destination_row / kDispatchGroupRows;
         const uint32_t destination_group_side = destination_column / kDispatchGroupColumns;
 
-        // 使用与正向映射完全相同的轮次解码结果，逐项撤销 side、row、frame 变换。
         const uint32_t frame_toggle = GetDispatchFrameToggle(group);
         const uint32_t subround = GetDispatchFrameSubround(group);
         const uint32_t group_row_delta = subround / 2U;
         const uint32_t group_side_delta = subround % 2U;
-        // 异或是自身的逆运算：对同一位异或两次会还原，即 x ^ b ^ b == x。
-        // 因此先恢复源 group 的左右侧，再使用同一公式反推出源框。
+        // Recover the source side before undoing the frame selection.
         const uint32_t source_group_side = destination_group_side ^ group_side_delta;
-        // 撤销 GetGroupDstRank 中对两个 row block 所做的循环偏移。
         const uint32_t source_group_row =
             (destination_group_row + kDispatchGroupRowBlocks - group_row_delta) %
             kDispatchGroupRowBlocks;
@@ -369,7 +331,7 @@ __aicore__ inline int32_t GetGroupIncomingPeer(
         static_cast<int32_t>(incoming_group * half_group_width + group_rank_index % half_group_width);
 }
 
-// 当前 group 完成后，credit 发给下一相对 group 中会向本 rank 发送数据的源 rank。
+// Grant the next incoming peer credit once the current group completes.
 __aicore__ inline int32_t GetNextGroupCreditPeer(
     int32_t rank, int32_t world_size, uint32_t group, uint32_t group_rank_index)
 {
@@ -417,7 +379,7 @@ __aicore__ inline void DispatchSplitRange(int64_t total, int64_t part_count, int
     range_end = range_begin + base_count + (part_index < remainder ? 1 : 0);
 }
 
-// Weight 按 512B GM 冲突窗口分核，避免相邻 AIV 拆分同一个 128-float route group。
+// Assign whole 512-byte windows so adjacent AIVs never split a weight group.
 __aicore__ inline void DispatchSplitWeightRange(int64_t total, int64_t part_count, int64_t part_index,
     int64_t &range_begin, int64_t &range_end)
 {
@@ -470,13 +432,12 @@ __aicore__ inline void IssueUbBytesToGm(GM_ADDR destination_gm,
     AscendC::DataCopyPad(destination_tensor, source_ub, copy_parameters);
 }
 
-// 每个 Token AIV 初始化自己的 completion/credit cacheline，随后完成一次局部严格同步。
+// Initialize local flags before any worker can start the peer protocol.
 __aicore__ inline void PrepareTokenScatterPeerSignals(int32_t current_rank,
     uint32_t group_rank_index, uint64_t magic, uint32_t active_qp_count,
     uint32_t active_aiv_count, uint32_t group_count,
     __gm__ uint8_t *sync_buffer, __gm__ uint8_t *group_sync_buffer)
 {
-    // 每个 active QP 使用独立 completion cacheline。
     for (uint32_t i = 0; i < active_qp_count; ++i) {
         const uint32_t qp_idx = kActiveUdmaQpIndices[i];
         __gm__ uint64_t *signal_flag = GetPeerCompletionFlag(current_rank, group_rank_index, qp_idx, sync_buffer);
@@ -491,12 +452,11 @@ __aicore__ inline void PrepareTokenScatterPeerSignals(int32_t current_rank,
         GetGroupSyncInitToken(magic, group_count), group_sync_buffer);
 }
 
-// 每个 active AIV 只轮询自己当前目标 peer 为本源 rank 发布的 credit。
 __aicore__ inline void WaitPeerCredit(uint32_t group, int32_t dst_rank,
     int32_t current_rank, uint32_t current_rank_index, uint64_t magic,
     uint32_t group_count, __gm__ uint8_t *sync_buffer)
 {
-    // self 不占用远端 UDMA 接收资源，因此无需等待远端 credit。
+    // Self copies consume no remote receive credit.
     if (dst_rank == current_rank) {
         return;
     }
@@ -505,7 +465,6 @@ __aicore__ inline void WaitPeerCredit(uint32_t group, int32_t dst_rank,
         GetPeerCreditFlag(dst_rank, current_rank_index, sync_buffer), ACLSHMEM_CMP_EQ, credit_token);
 }
 
-// 接收方只轮询当前入向 peer 对应的独占 completion cacheline。
 __aicore__ inline void WaitPeerCompletionSignal(int32_t incoming_peer,
     uint32_t current_rank_index, uint64_t magic, uint32_t active_qp_count,
     __gm__ uint8_t *sync_buffer)
@@ -518,18 +477,16 @@ __aicore__ inline void WaitPeerCompletionSignal(int32_t incoming_peer,
     }
 }
 
-// 当前 AIV 使用自己的 completion cacheline，向当前 dst 的全部 active QP 追加 SO。
 __aicore__ inline void PublishPeerCompletionSignal(int32_t dst_rank,
     int32_t current_rank, uint32_t group_rank_index, uint32_t active_qp_count,
     __gm__ uint8_t *sync_buffer, __ubuf__ uint8_t *udma_wqe_buffer)
 {
-    // 每个 active QP 都追加一个 SO，确保该 QP 上的 RO 对目标 peer 可见。
+    // A strongly ordered put on each QP publishes its relaxed data puts.
     for (uint32_t i = 0; i < active_qp_count; ++i) {
         const uint32_t qp_idx = kActiveUdmaQpIndices[i];
         __gm__ uint64_t *signal_flag = GetPeerCompletionFlag(
             current_rank, group_rank_index, qp_idx, sync_buffer);
 
-        // UDMA 不支持 self put，本地数据已由当前 AIV 完成。
         if (dst_rank == current_rank) {
             continue;
         }
@@ -539,7 +496,6 @@ __aicore__ inline void PublishPeerCompletionSignal(int32_t dst_rank,
     }
 }
 
-// 当前 AIV 收到 completion 后，用自己的 credit cacheline 授权下一入向 peer。
 __aicore__ inline void PublishNextPeerCredit(uint32_t group,
     int32_t current_rank, int32_t world_size, uint32_t group_rank_index,
     uint64_t magic, uint32_t group_count, __gm__ uint8_t *sync_buffer,
@@ -547,16 +503,15 @@ __aicore__ inline void PublishNextPeerCredit(uint32_t group,
 {
     const int32_t next_peer = GetNextGroupCreditPeer(
         current_rank, world_size, group, group_rank_index);
-    // self 的本地复制不占用远端接收资源，不需要跨 rank 发布 credit。
     if (next_peer == current_rank) {
         return;
     }
 
     constexpr uint32_t credit_word_count = kPeerSyncFlagBytes / sizeof(uint64_t);
     const uint64_t next_credit_token = GetPeerCreditToken(magic, group + 1U, group_count);
-    // 复用 local copy UB 生成 credit cacheline，避免为单一用途额外分配 buffer。
+    // Reuse the local copy tile to build the credit flag.
     AscendC::LocalTensor<uint64_t> credit_local = local_copy_buffer.Get<uint64_t>();
-    // 发送完整 512B cacheline，避免远端轮询与相邻 peer 同步位发生读写冲突。
+    // Write the full region to avoid contention with adjacent flags.
     for (uint32_t i = 0; i < credit_word_count; ++i) {
         credit_local.SetValue(i, i == 0U ? next_credit_token : 0U);
     }
@@ -573,7 +528,6 @@ __aicore__ inline void PublishNextPeerCredit(uint32_t group,
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-// 每个 active AIV 完成当前 peer，64P 及以下在 completion 和 group 结束位置统一锁步。
 __aicore__ inline void CompleteTokenScatterPeerWithSignal(uint32_t group, int32_t dst_rank,
     int32_t current_rank, int32_t world_size, uint32_t group_rank_index,
     uint32_t current_rank_index, uint64_t magic, uint32_t active_qp_count, bool enable_strict_group_sync,
@@ -586,34 +540,32 @@ __aicore__ inline void CompleteTokenScatterPeerWithSignal(uint32_t group, int32_
     PublishPeerCompletionSignal(
         dst_rank, current_rank, group_rank_index, active_qp_count, sync_buffer, udma_wqe_buffer);
 
-    // 当前 AIV 的序号决定入向源 peer，当前 rank 的组内序号决定远端 sender 使用的 completion 槽。
+    // The AIV index selects the incoming peer. Our lane selects the sender's flag slot.
     const int32_t incoming_peer = GetGroupIncomingPeer(current_rank, world_size, group, group_rank_index);
     WaitPeerCompletionSignal(
         incoming_peer, current_rank_index, magic, active_qp_count, sync_buffer);
 
-    // 64P 及以下先等齐本 rank 的全部 Token AIV，再允许任一 AIV 发布下一轮 credit。
+    // In lockstep mode all local workers must finish before any can issue new credit.
     if (enable_strict_group_sync) {
         SyncActiveAivs(group_rank_index, active_aiv_count,
             GetGroupSyncPhaseToken(magic, group, group_count, kGroupSyncCompletionPhase),
             group_sync_buffer);
     }
 
-    // 最后一个 group 不再启动下一轮，因此只需要完成当前入向 SO 确认。
     if (group + 1U < group_count) {
         PublishNextPeerCredit(
             group, current_rank, world_size, group_rank_index, magic, group_count,
             sync_buffer, local_copy_buffer);
     }
 
-    // self 路径没有 UDMA WQE，不访问 self QP 上下文。
     if (dst_rank != current_rank) {
-        // 入向 completion 已完成，且需要时已放行下一 peer；此时一次性回收当前出向 peer 的全部 CQE。
+        // Drain outgoing CQEs only after incoming completion and any credit handoff.
         for (uint32_t qp_i = 0; qp_i < active_qp_count; ++qp_i) {
             aclshmemx_udma_qp_quiet(dst_rank, kActiveUdmaQpIndices[qp_i]);
         }
     }
 
-    // 64P 及以下在 group 尾部等齐 credit 发布和 CQE 回收，更大规模保持各 AIV 异步推进。
+    // Above 64 ranks, the protocol lets AIVs progress independently.
     if (enable_strict_group_sync) {
         SyncActiveAivs(group_rank_index, active_aiv_count,
             GetGroupSyncPhaseToken(magic, group, group_count, kGroupSyncDonePhase),
@@ -621,7 +573,7 @@ __aicore__ inline void CompleteTokenScatterPeerWithSignal(uint32_t group, int32_
     }
 }
 
-// 第一阶段函数：向量筛选 primary dst，并聚合下发 token WQE。
+// Select primary routes in UB and batch token writes to each peer.
 __aicore__ inline void DispatchScatterToken(
     GM_ADDR hidden_gm,
     GM_ADDR dst_gm,
@@ -648,20 +600,18 @@ __aicore__ inline void DispatchScatterToken(
     const int32_t world_size = aclshmem_n_pes();
     const uint32_t group_width = GetDispatchGroupWidth(world_size);
     const uint32_t group_count = static_cast<uint32_t>(world_size) / group_width;
-    // Token 控制区后的起始 32KiB 专门保存本 rank 的局部同步 flag。
+    // Local barrier flags follow the peer control region.
     __gm__ uint8_t *group_sync_buffer =
         sync_buffer + static_cast<uint64_t>(world_size) * kRankSyncSlotBytes;
     const uint32_t group_rank_index = static_cast<uint32_t>(aiv_index) % group_width;
     const uint32_t current_rank_index = GetGroupRankIndex(current_rank, world_size);
-    // 卡数在 kernel 运行期间不变，只计算一次严格 group 同步开关。
     const bool enable_strict_group_sync = world_size <= kStrictGroupSyncMaxWorldSize;
 
-    // 步骤 0：Token AIV 初始化独占信号，并在局部严格同步后开始下发。
     PrepareTokenScatterPeerSignals(
         current_rank, group_rank_index, magic, active_qp_count,
         group_width, group_count, sync_buffer, group_sync_buffer);
 
-    // 步骤 1：将 dst 分块搬入 UB，并为筛选结果保留独立索引区，避免覆盖原始 dst。
+    // Keep selected indices separate from the original destinations.
     const uint32_t tensor_bytes = slotChunkCount * sizeof(int32_t);
     const uint32_t compare_mask_bytes = ((slotChunkCount / 8 + 31) / 32) * 32;
     AscendC::LocalTensor<int32_t> dst_local =
@@ -686,19 +636,17 @@ __aicore__ inline void DispatchScatterToken(
         }
     }
 
-    // 步骤 2：每个 active AIV 独立遍历 peer 序列，group 0 直接发送，后续 peer 等待独占 credit。
+    // The first group needs no credit. Later groups wait for the destination to grant it.
     for (uint32_t group = 0; group < group_count; ++group) {
         const int32_t dst_rank = GetGroupDstRank(current_rank, world_size, group, group_rank_index);
         const int32_t first_slot = static_cast<int32_t>(dst_rank * nvs_slots);
         const int32_t last_slot = static_cast<int32_t>(first_slot + nvs_slots - 1);
 
-        // 后续 peer 只消费 "目标端为当前源 rank" 发布的本代 credit。
         if (group > 0U) {
             WaitPeerCredit(
                 group, dst_rank, current_rank, current_rank_index, magic, group_count, sync_buffer);
         }
 
-        // 当前 AIV 完整处理当前 peer 的所有 chunk，再进入自己的下一个 peer。
         for (int64_t chunk_start = 0; dst_rank != current_rank && chunk_start < route_count;
              chunk_start += slotChunkCount) {
             const int64_t chunk_index = chunk_start / static_cast<int64_t>(slotChunkCount);
@@ -757,12 +705,11 @@ __aicore__ inline void DispatchScatterToken(
             aclshmemx_defer_t defer_action(udma_submit_state);
             aclshmemx_submit_t submit_action(udma_submit_state);
 
-            // 每批前 N-1 条只填 WQE，最后一条固定提交，消除逐 WQE 的 submit 判断。
+            // Defer all but the last WQE so each batch needs a single submission.
             for (uint64_t batch_start = 0; batch_start < local_selected_count; batch_start += kUdmaWqeBatchSize) {
                 const uint64_t batch_end = local_selected_count - batch_start > kUdmaWqeBatchSize ?
                     batch_start + kUdmaWqeBatchSize : local_selected_count;
 
-                // 当前 batch 除最后一条外全部 defer。
                 for (uint64_t selected = batch_start; selected + 1 < batch_end; ++selected) {
                     const int64_t route_index = selected_route_indices.GetValue(selected);
                     const int64_t token_index = route_index / num_topk;
@@ -770,14 +717,12 @@ __aicore__ inline void DispatchScatterToken(
                         dst_local.GetValue(route_index - chunk_start) - first_slot;
                     __gm__ uint8_t *hidden_destination =
                         hidden_window + output_offset * hidden_row_bytes;
-                    // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
                     __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
                     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoNoCqeConfig>(hidden_destination, hidden_source,
                         udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
                         EVENT_ID0, defer_action);
                 }
 
-                // 当前 batch 最后一条填完 WQE 后立即提交整批。
                 const uint64_t selected = batch_end - 1;
                 const int64_t route_index = selected_route_indices.GetValue(selected);
                 const int64_t token_index = route_index / num_topk;
@@ -785,7 +730,6 @@ __aicore__ inline void DispatchScatterToken(
                     dst_local.GetValue(route_index - chunk_start) - first_slot;
                 __gm__ uint8_t *hidden_destination =
                     hidden_window + output_offset * hidden_row_bytes;
-                // hidden 的内存类型由 Host 分配方式决定，kernel 始终读取真实 token 行。
                 __gm__ uint8_t *hidden_source = hidden + token_index * hidden_row_bytes;
                 aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUdmaDataRoCqeConfig>(hidden_destination, hidden_source,
                     udma_wqe_buffer, static_cast<uint32_t>(hidden_row_bytes), dst_rank, qp_idx,
@@ -793,7 +737,6 @@ __aicore__ inline void DispatchScatterToken(
             }
         }
 
-        // 步骤 5：向同一 dst/QP 追加 completion SO，等齐入向 completion、转发下一轮 credit 后统一回收 CQE。
         CompleteTokenScatterPeerWithSignal(group, dst_rank,
             current_rank, world_size, group_rank_index, current_rank_index,
             magic, active_qp_count, enable_strict_group_sync, sync_buffer, group_sync_buffer,
@@ -864,7 +807,7 @@ __aicore__ inline void ScatterLocalRowsAndScales(GM_ADDR hidden, GM_ADDR receive
     }
 }
 
-// 每个 SIMT thread 负责冲突窗口中的一个 weight，并直接写入目标 rank 的最终输出。
+// Each SIMT thread writes one route weight directly to its destination.
 __simt_vf__ __launch_bounds__(kWeightSimtThreadCount) inline void
 DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_destinations,
     __gm__ float *weight_window, uint32_t route_begin, uint32_t local_route_count,
@@ -874,15 +817,13 @@ DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_dest
     const uint32_t thread_index = static_cast<uint32_t>(threadIdx.x);
     const uint32_t local_group_count =
         (local_route_count + kWeightsPerGmConflictGroup - 1U) / kWeightsPerGmConflictGroup;
-    // 线程按 512B group 轮转，保持不同 rank/AIV 对目标 GM 冲突窗口的错峰顺序。
+    // Stagger the starting window across ranks and AIVs to reduce GM contention.
     for (uint32_t group_order = 0; group_order < local_group_count; ++group_order) {
         uint32_t group_index = first_group + group_order;
-        // group 序号超过本地范围后从头继续。
         if (group_index >= local_group_count) {
             group_index -= local_group_count;
         }
         const uint32_t local_route_index = group_index * kWeightsPerGmConflictGroup + thread_index;
-        // 尾部不足 128 条 route 时，空闲线程不访问输入和输出。
         if (local_route_index >= local_route_count) {
             continue;
         }
@@ -893,7 +834,6 @@ DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_dest
         const uint32_t flat_destination = encoded_bits ^ sign_mask;
         uint32_t destination_rank = 0;
         uint32_t destination_local_offset = 0;
-        // 2 次幂 route_count 使用移位解码，其他规模保留除法语义。
         if (route_count_is_power_of_two != 0U) {
             destination_rank = flat_destination >> route_shift;
             destination_local_offset = flat_destination & (route_count - 1U);
@@ -902,20 +842,19 @@ DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_dest
             destination_local_offset = flat_destination - destination_rank * route_count;
         }
 
-        // dst 全局唯一，不需要 atomic；self rank 也走同一条 SIMT p 路径。
+        // Unique destinations allow non-atomic stores, including local routes.
         ::simt::aclshmem_float_p(weight_window + destination_local_offset, weights[route_index],
             static_cast<int32_t>(destination_rank));
     }
-    // 每个 thread 在 VF 返回前完成自己的远端 store fence。
+    // Fence each thread's remote stores before the vector function returns.
     asc_threadfence();
 }
 
-// 每个 AIV 只启动一次 VF，128 个 thread 以 group-stride 覆盖本核的完整 route 范围。
+// Launch one vector function per AIV and stride over windows of 128 routes.
 __aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR dst_gm,
     GM_ADDR weights_buf_gm, int64_t route_count, int64_t nvs_slots,
     int64_t aiv_index, int64_t aiv_count)
 {
-    // 非法 AIV 序号和空输入不进入分片及取模流程。
     if (route_count <= 0 || aiv_count <= 0 || aiv_index < 0 || aiv_index >= aiv_count) {
         return;
     }
@@ -923,17 +862,15 @@ __aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR ds
     int64_t route_begin = 0;
     int64_t route_end = 0;
     DispatchSplitWeightRange(route_count, aiv_count, aiv_index, route_begin, route_end);
-    // route group 少于 AIV 数时，部分 AIV 没有工作。
     if (route_begin >= route_end) {
         return;
     }
 
-    // 移位解码语义挂在 nvs_slots（容量步长）上；route_count 只是行走边界。
+    // Decode destinations with the capacity stride. The live route count only bounds iteration.
     const uint32_t nvs_slots_u32 = static_cast<uint32_t>(nvs_slots);
     const uint32_t route_count_is_power_of_two =
         (nvs_slots_u32 & (nvs_slots_u32 - 1U)) == 0U ? 1U : 0U;
     uint32_t route_shift = 0;
-    // 2 次幂 route_count 预先计算移位量，避免每条 SIMT 线程重复计算。
     if (route_count_is_power_of_two != 0U) {
         for (uint32_t value = nvs_slots_u32; value > 1U; value >>= 1U) {
             ++route_shift;
@@ -956,15 +893,13 @@ __aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR ds
         route_begin_u32, local_route_count, nvs_slots_u32, route_count_is_power_of_two,
         route_shift, first_group);
 
-    // Scalar 等待 VF 完成，并确保 SIMT GM store 对后续跨 PE barrier 可见。
+    // Make SIMT stores visible before the cross-rank barrier.
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
-// 第三阶段函数：直接在本 rank 的 symmetric hidden 输出上按 plan 展开 duplicate hidden。
-// 用 hidden_stage 双缓冲批量搬运 primary 行，再逐 duplicate 写回 GM，替代逐 tile 的
-// CopyLocalBytes 往返。
+// Double-buffer primary rows in UB while expanding duplicates in the local symmetric window.
 template <bool Mxfp8>
 __aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_groups_gm,
     GM_ADDR dup_loffs_gm, GM_ADDR dup_counts_gm, int64_t route_count, int64_t hidden_dim,
@@ -1145,9 +1080,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
             return;
         }
 
-        // Row bound follows the real (pre-pad) token count when provided
-        // (legacy: S); the symmetric chunk geometry is derived inside the
-        // scatter helpers from the dst encoding, not from this count.
+        // Bound the scatter by live rows while keeping the capacity-based destination stride.
         const int64_t num_tokens = tiling.num_valid_tokens != 0
             ? static_cast<int64_t>(tiling.num_valid_tokens)
             : static_cast<int64_t>(tiling.S);
@@ -1155,7 +1088,6 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         const int64_t num_topk = static_cast<int64_t>(tiling.K);
         const uint32_t with_weights = tiling.with_weights;
 
-        // route_count = num_tokens * num_topk 参与后续除法/取模，启动前保证为正，避免除零。
         if (num_tokens <= 0 || hidden_dim <= 0 || num_topk <= 0) {
             return;
         }
@@ -1177,7 +1109,6 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         const int32_t world_size = aclshmem_n_pes();
         const int64_t aiv_count = AscendC::GetBlockNum();
         const int64_t aiv_index = AscendC::GetBlockIdx();
-        // 小于 16P 时全部 rank 使用一个 group，其余规模按 16 卡 group 拆分。
         if (!DispatchMoonep::CanUseGroupFlowControl(world_size, aiv_count) ||
             active_qp_count == 0U || active_qp_count > DispatchMoonep::kMaxActiveUdmaQpCount) {
             return;
@@ -1201,7 +1132,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
             reinterpret_cast<__ubuf__ uint8_t *>(udma_wqe_buffer.Get<uint8_t>().GetPhyAddr());
 
         const int64_t route_count = num_tokens * num_topk;
-        // dst 解码步长始终来自容量 S（chunk 几何）；num_tokens 可能是真实 T。
+        // Peers encode destinations using the same capacity even when their live row counts differ.
         const int64_t nvs_slots =
             static_cast<int64_t>(tiling.S) * num_topk;
 
@@ -1213,7 +1144,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
             CopyPlane(slot_select_buffer.Get<uint8_t>(), hidden_gm, mxfp8_input,
                       static_cast<uint64_t>(num_tokens) * logical_hidden, static_cast<uint32_t>(aiv_count));
         }
-        // 等待全部 rank 准备好普通 GM 输入和本地 symmetric window。
+        // All ranks must have initialized their symmetric windows before the first write.
         aclshmemx_sync_vec_all();
 
         // Peer workers own UDMA queues and publish per-peer completion credits.
@@ -1245,7 +1176,6 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
         // Duplicate expansion requires every local and remote primary to be visible.
         aclshmemx_sync_vec_all();
 
-        // Scatter 步骤 3：所有远端输出可见后，在本 rank 的 Hidden window 内展开 duplicate。
         if (!FusedMxfp8 || (dup_groups_gm != nullptr && dup_loffs_gm != nullptr && dup_counts_gm != nullptr)) {
             DispatchMoonep::DispatchEpilogue<FusedMxfp8>(
                 hidden_buf_gm, dup_groups_gm, dup_loffs_gm, dup_counts_gm,
@@ -1253,7 +1183,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
                 mte_buffer, local_copy_buffer, slot_select_buffer);
         }
 
-        // 所有 rank 完成普通 GM 输出后一起退出，Host 不承担 phase 同步。
+        // Finish duplicate expansion on all ranks before consuming the output.
         aclshmemx_sync_vec_all();
         if constexpr (FusedMxfp8) {
             CopySeparateOutputs(slot_select_buffer.Get<uint8_t>(), mxfp8_output, mxfp8_output_scales,

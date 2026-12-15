@@ -2,7 +2,7 @@
 
 import torch
 
-from .kernel_op import KernelOp
+from .buffer_c import create_vmm_physical, map_to_sym_ptr
 from .launchers import (
     _env_use_udma,
     launch_dispatch_op,
@@ -27,8 +27,24 @@ def _num_valid_tokens(ctx) -> int:
     return int(ctx.get("num_valid_tokens", 0) or 0)
 
 
-class PlanningOp(KernelOp):
+class PlanningOp:
     """Compute expert loads from Top-K expert IDs and build the routing plan."""
+
+    def __init__(self, workspace_bytes: int):
+        self.workspace_bytes = workspace_bytes
+        self._workspace = create_vmm_physical([workspace_bytes], torch.uint8, torch.npu.current_device())
+        self._symmetric_addr = None
+
+    @property
+    def allocation_bytes(self) -> int:
+        """Include VMM granularity padding in the registered memory footprint."""
+        return self._workspace._vmm_allocation.size
+
+    def destroy(self) -> None:
+        if self._workspace is not None:
+            self._workspace._vmm_allocation.destroy()
+            self._workspace = None
+            self._symmetric_addr = None
 
     def compute(self, ctx, topk_flat, cu_seqlens, plan):
         rank = int(ctx["rank"])
@@ -53,9 +69,9 @@ class PlanningOp(KernelOp):
             ),
         )
 
-        workspace = self.sym_workspace()
-        if workspace is None:
-            raise RuntimeError("PlanningOp requires a symmetric workspace")
+        # Resolve only after SHMEM has registered all ranks' allocations.
+        if self._symmetric_addr is None:
+            self._symmetric_addr = map_to_sym_ptr(self._workspace.data_ptr(), "planning_workspace")
         launch_planning_op(
             topk_flat,
             plan.dst,
@@ -65,22 +81,22 @@ class PlanningOp(KernelOp):
             plan.dup_loffs,
             plan.dup_counts,
             ctx["planning_workspace"],
-            int(workspace.addr),
-            int(workspace.length),
+            self._symmetric_addr,
+            self.workspace_bytes,
             S,
             _num_valid_tokens(ctx),
             K,
             E,
             NvS,
             B,
-            int(ctx.get("planning_num_sms", self.num_sms)),
+            int(ctx["planning_num_sms"]),
             rank,
             R,
             local_counts=plan.local_counts,
         )
 
 
-class DispatchOp(KernelOp):
+class DispatchOp:
     """Scatter activations and optional route weights using the tables produced by planning."""
 
     def compute(self, ctx, hidden_sh, route_weights_sk, plan):
@@ -104,11 +120,10 @@ class DispatchOp(KernelOp):
         )
 
 
-class CombineOp(KernelOp):
+class CombineOp:
     """Gather expert rows and reduce them to token order using the selected transport."""
 
-    def __init__(self, ws_bytes, num_sms):
-        super().__init__(ws_bytes, num_sms)
+    def __init__(self):
         self._workspace_tokens = 0
         self._local_workspace = None
 
@@ -148,10 +163,9 @@ class CombineOp(KernelOp):
         # Buffer.destroy synchronizes the device before releasing its operators.
         self._local_workspace = None
         self._workspace_tokens = 0
-        super().destroy()
 
 
-class PrefetchOp(KernelOp):
+class PrefetchOp:
     """Fetch selected Home weights into local Slots. An expert ID of -1 leaves its Slot unused."""
 
     def compute(self, ctx, weight_home, weight_slots, experts_to_copy):

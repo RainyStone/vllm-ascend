@@ -8,16 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-/*!
- * \file grouped_matmul_weight_quant_resplit_controller.h
- * \brief
- */
 // Adapted controller from the installed CANN grouped_matmul implementation.
 // Only scheduling/address setup changes: raw pointers instead of TensorList
 // descriptors and an explicit expert range. The CANN MXFP basic block, scale
 // interpretation, FP32 accumulation and BF16 output conversion are retained.
 // Unselected groups still advance X/Y/scale offsets using device counts.
-// CANN basic blocks remain external SDK headers; no SDK source tree is copied.
 #ifndef MOONEP_HOME_GMM_MX_CONTROLLER_H
 #define MOONEP_HOME_GMM_MX_CONTROLLER_H
 
@@ -136,8 +131,8 @@ GMM_WQ_RESPLIT_CONTROLLER_CLASS::Init(GM_ADDR x, GM_ADDR weight, GM_ADDR scale, 
     if (groupList != nullptr) {
         groupListGm_.SetGlobalBuffer((__gm__ int64_t *)groupList);
     }
-    basicBlock_.Init(gmmBaseTiling_->hasBias, gmmBaseTiling_->groupSize, 0, mmTiling_,
-                     tPipe); // gmm场景不确定group是否激活，Init中的prefetch size设定为0，在Process中做prefetch
+    // Defer prefetch until Process knows which groups are active.
+    basicBlock_.Init(gmmBaseTiling_->hasBias, gmmBaseTiling_->groupSize, 0, mmTiling_, tPipe);
 }
 
 GMM_WQ_RESPLIT_CONTROLLER_TEMPLATE_PARAM
@@ -177,17 +172,14 @@ __aicore__ inline void GMM_WQ_RESPLIT_CONTROLLER_CLASS::Process()
             for (ctrlParam.mOffset = 0; ctrlParam.mOffset < ctrlParam.mSize; ctrlParam.mOffset += ctrlParam.mL1Size) {
                 ctrlParam.nOffset = 0;
 
-                // 主块
                 SplitNByMultiCore(offsetParam, ctrlParam, gmmBaseTiling_->mainBlockCount,
                                   gmmBaseTiling_->mainBlockSize);
                 ctrlParam.basicBlockLimit += gmmBaseTiling_->mainBlockCount;
 
-                // 第一段尾块
                 SplitNByMultiCore(offsetParam, ctrlParam, gmmBaseTiling_->firstTailBlockCount,
                                   gmmBaseTiling_->firstTailBlockSize);
                 ctrlParam.basicBlockLimit += gmmBaseTiling_->firstTailBlockCount;
 
-                // 第二段尾块
                 SplitNByMultiCore(offsetParam, ctrlParam, gmmBaseTiling_->secondTailBlockCount,
                                   gmmBaseTiling_->secondTailBlockSize);
                 ctrlParam.basicBlockLimit += gmmBaseTiling_->secondTailBlockCount;
@@ -205,12 +197,12 @@ __aicore__ inline void
 GMM_WQ_RESPLIT_CONTROLLER_CLASS::InitOffsetParam(BasicBlockOffsetParam offsetParam[BASIC_BLOCK_PROCESS_NUM])
 {
     offsetParam[0].kbL1Size = mmTiling_->baseK * mmTiling_->stepKb;
-    offsetParam[0].kaL1Size = offsetParam[0].kbL1Size; // 当前实现a矩阵切分保持b矩阵一致
+    offsetParam[0].kaL1Size = offsetParam[0].kbL1Size;
     offsetParam[0].kSize = gmmBaseTiling_->kSize;
     offsetParam[0].nSize = gmmBaseTiling_->nSize;
     offsetParam[0].kAlign = CeilAlign(gmmBaseTiling_->kSize, static_cast<uint64_t>(BLOCK_CUBE));
     offsetParam[1].kbL1Size = mmTiling_->baseK * mmTiling_->stepKb;
-    offsetParam[1].kaL1Size = offsetParam[0].kbL1Size; // 当前实现a矩阵切分保持b矩阵一致
+    offsetParam[1].kaL1Size = offsetParam[0].kbL1Size;
     offsetParam[1].kSize = offsetParam[0].kSize;
     offsetParam[1].nSize = offsetParam[0].nSize;
     offsetParam[1].kAlign = offsetParam[0].kAlign;
@@ -243,16 +235,15 @@ GMM_WQ_RESPLIT_CONTROLLER_CLASS::SplitNByMultiCore(BasicBlockOffsetParam offsetP
                 basicBlockSize;
         offsetParam[ctrlParam.processId].yGmAddr = reinterpret_cast<GM_ADDR>(yGm_);
         if constexpr (IsMxA8W4<xType, wqmmConfig.antiQuantType>()) {
-            // MxA8W4场景，切换低阶api，支持kernel内动态调整k轴切分
+            // Choose the MXA8W4 K tile at runtime for the current M and N block.
             offsetParam[ctrlParam.processId].kbL1Size =
                 (offsetParam[ctrlParam.processId].mL1Size <= mxA8W4L1KDynamicConfigMThreshold_ &&
                  offsetParam[ctrlParam.processId].nL1Size <= MX_A8W4_L1_K_DYNAMIC_CONFIG_N_THRESHOLD) ?
                     MX_A8W4_L1_K_CONFIG_512 :
                     MX_A8W4_L1_K_CONFIG_256;
             uint64_t mL1Align = CeilAlign(offsetParam[ctrlParam.processId].mL1Size, BLOCK_CUBE);
-            // 实际A矩阵通过ND2NZ搬运实现，B矩阵通过MOVE_ALIGN搬运实现，两者效率不同。为了平衡两者的搬运效率，折算系数2简化计算。
+            // Account for the different transfer rates of ND2NZ for A and MOVE_ALIGN for B.
             uint64_t kaDepth = CeilDivide(offsetParam[ctrlParam.processId].nL1Size, mL1Align * A_B_BALANCE_FACTOR);
-            // L1的空间，给A矩阵预留80 Kb
             uint64_t aL1Size = MX_A8W4_A_L1_RESERVED_KB * GetKBUnit<xType>();
             uint64_t maxKaDepth = aL1Size / (mL1Align * offsetParam[ctrlParam.processId].kbL1Size);
             if (kaDepth > maxKaDepth) {
@@ -318,13 +309,6 @@ __aicore__ inline void GMM_WQ_RESPLIT_CONTROLLER_CLASS::PrefetchA(uint64_t mSize
     if constexpr (IsMxA8W4<xType, wqmmConfig.antiQuantType>()) {
         return;
     }
-    /*
-     * 准入条件：
-     * 1. m <= 512
-     * 2. A的大小在cubeNumBlocksN上可被一条mte2指令均分载入
-     * 3. 核数是N分核数的倍数
-     */
-
     uint64_t aSize = mSize * kSize * sizeof(xType);
     constexpr static uint64_t MAX_L1_PREFETCH_SIZE = A_L1_MAX_SIZE_WITH_BIAS_QUANT;
     if (mSize <= PREFETCH_A_MAX_M_SIZE &&
@@ -332,7 +316,7 @@ __aicore__ inline void GMM_WQ_RESPLIT_CONTROLLER_CLASS::PrefetchA(uint64_t mSize
         (gmmBaseTiling_->coreNum % gmmBaseTiling_->cubeNumBlocksN == 0)) {
         uint64_t aPrefetchSize =
             CeilAlign(CeilDivide(mSize * kSize, static_cast<uint64_t>(gmmBaseTiling_->cubeNumBlocksN)),
-                      GMM_CACHE_LINE_SIZE / sizeof(xType)); // prefetch需要保证128B的cacheline对齐
+                      GMM_CACHE_LINE_SIZE / sizeof(xType));
         basicBlock_.PrefetchA(aPrefetchSize, mSize * kSize);
     }
 }
@@ -357,7 +341,7 @@ GMM_WQ_RESPLIT_CONTROLLER_TEMPLATE_PARAM
 __aicore__ inline uint64_t
 GMM_WQ_RESPLIT_CONTROLLER_CLASS::GetSwitchedProcessId(const BasicBlockControlParam &ctrlParam)
 {
-    // vcv流水0/1倒换，vc流水ctrlParam.processId始终取0
+    // VCV alternates between two buffers. VC keeps the current buffer.
     if constexpr (std::is_base_of_v<WeightQuantVcvMatmulBasicBlockBaseClass,
                                     BasicBlock<xType, wType, antiQuantScaleType, scaleType, perTokenScaleType, biasType,
                                                yType, wqmmConfig, vecConfig>>) {

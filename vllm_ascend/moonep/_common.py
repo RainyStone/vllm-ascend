@@ -1,4 +1,4 @@
-"""Buffer geometry and symmetric workspace handles for the MoonEP runtime."""
+"""SHMEM transport flags and tensor views over caller-owned device storage."""
 
 from __future__ import annotations
 
@@ -8,16 +8,6 @@ import torch
 
 ACLSHMEM_DATA_OP_MTE = 0x01
 ACLSHMEM_DATA_OP_UDMA = 0x08
-
-
-class SymBuffer:
-    """Address and length of a registered symmetric workspace."""
-
-    __slots__ = ("addr", "length")
-
-    def __init__(self, addr: int, length: int):
-        self.addr = int(addr)
-        self.length = int(length)
 
 
 def _contiguous_strides(shape):

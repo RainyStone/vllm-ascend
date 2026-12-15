@@ -2,7 +2,7 @@
 
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Expert-range GMM1. No routing or transport is performed in this library.
+// GMM1 for the selected range of experts.
 #include <cstdint>
 #include <cstring>
 
@@ -25,7 +25,6 @@ constexpr uint32_t kMxBaseK = 256;
 constexpr uint32_t kBfBaseM = 128;
 constexpr uint32_t kBfBaseN = 128;
 constexpr uint32_t kCubeAlignment = 16;
-constexpr int kInvalidArgument = -22;
 
 #if defined(__NPU_DEVICE__) || defined(__CCE_AICORE__)
 static constexpr WeightQuantBatchMatmulV2::Arch35::VecAntiQuantConfig kMxVectorConfig{4, 0};

@@ -19,8 +19,8 @@ namespace {
 // same bootstrap is idempotent; mixing bootstraps or runtimes is rejected.
 enum class InitPath : int {
     NONE = 0,
-    BUFFERED,      // buffer-backed，UID bootstrap（单机）
-    BUFFERED_IPP   // buffer-backed，ip_port/DEFAULT bootstrap（多机）
+    BUFFERED,      // Group-wide UID
+    BUFFERED_IPP   // Shared config store
 };
 InitPath g_init_path = InitPath::NONE;
 int g_finalize_failure_rc = 0;
@@ -44,15 +44,14 @@ static_assert(std::is_same_v<
                   aclshmemx_mem_fabric_handle_t>,
               "unexpected aclshmemx buffer fabric_handle field type");
 
-// 返回 true 表示调用方应继续执行 init；返回 false 表示同路径幂等（直接返回 0）。
-// 已初始化但路径不同/未知时抛错。
+// Return false only when this bootstrap has already succeeded.
 bool acquire_init_path(InitPath requested) {
     TORCH_CHECK(g_finalize_failure_rc == 0,
         "shmem process is poisoned by a prior aclshmem_finalize failure (rc=",
         g_finalize_failure_rc,
         "); do not reinitialize or release caller-owned VMM backing");
     if (aclshmemx_init_status() != ACLSHMEM_STATUS_IS_INITIALIZED) {
-        return true;  // 尚未初始化，可以继续
+        return true;
     }
     if (g_init_path == InitPath::NONE) {
         TORCH_CHECK(false,
@@ -64,17 +63,14 @@ bool acquire_init_path(InitPath requested) {
         static_cast<int>(requested), ", current path ",
         static_cast<int>(g_init_path),
         "); two shmem init paths must not mix");
-    return false;  // 同路径幂等
+    return false;
 }
 
 }  // namespace
 
-// 确保 ACL 环境就绪，并验证宿主已选择的物理设备。
-// 若宿主（如 torch_npu）已初始化 ACL，aclInit 会返回非成功（重复初始化），
-// 此时只要当前设备可查询即可继续。
-// device_id 是物理 NPU id，与 EP subgroup 内的 my_pe 没有映射关系。
-// 这里绝不 set_device：设备选择必须由 torchrun/宿主在建立
-// tensor/VMM 之前完成，否则 8-rank EP2 的 subgroup PE 0/1 会错切到 NPU 0/1。
+// The host selects the NPU before allocating tensors. A subgroup rank need
+// not match that device ID. Accept an already initialized ACL runtime when
+// the selected device can be verified.
 void ensure_acl_ready(int device_id) {
     aclError acl_err = aclInit(nullptr);
     int32_t current_device = -1;
@@ -104,8 +100,7 @@ int acl_shmem_finalize() {
     return rc;
 }
 
-// 仅 rank0 调用：生成一个跨进程共享的 UID（原始字节），由 Python 层用
-// dist.broadcast_object_list 在 group 内广播给其他 rank。
+// Rank zero generates the binary UID and broadcasts it through the EP group.
 std::string acl_shmem_get_unique_id() {
     aclshmemx_uniqueid_t uid = ACLSHMEM_UNIQUEID_INITIALIZER;
     const int rc = aclshmemx_get_uniqueid(&uid);
@@ -117,11 +112,6 @@ void acl_shmem_barrier_all() {
     aclshmem_barrier_all();
 }
 
-// ================================================================
-// CANN VMM（aclrt* 物理分配 + shareable VA）
-// ================================================================
-
-// 构造 ACL 物理分配属性：HBM huge page、指定 device 的 DEVICE 内存。
 aclrtPhysicalMemProp vmm_mem_prop(int64_t device_id) {
     aclrtPhysicalMemProp prop{};
     prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
@@ -225,7 +215,7 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source
     TORCH_CHECK(size > 0 && size % gran == 0,
                 "vmm source size must be a positive multiple of granularity ",
                 gran, ", got ", size);
-    // 导出一次 Fabric V2 句柄，SHMEM 初始化直接使用 descriptor 中的句柄。
+    // Export once and pass the Fabric V2 handle to SHMEM during registration.
     int64_t handle = 0;
     int64_t va = 0;
     bool mapped = false;
@@ -252,8 +242,8 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, std::string> acl_vmm_alloc_source
 
 void acl_vmm_free_source(int64_t va, int64_t handle) {
     // Release the mapping before the physical allocation.
-    // 错误隔离：三步各自 try，失败继续后续，全部完成后若任一失败再抛。否则
-    // unmap 一步抛错会跳过 release/free → 泄漏预留 VA 与物理句柄。
+    // Attempt every cleanup step even if unmapping fails. Report the error
+    // after releasing the reserved address and the physical handle.
     std::string error;
     try {
         acl_vmm_unmap(va);
@@ -287,21 +277,13 @@ void acl_vmm_free_source(int64_t va, int64_t handle) {
 
 int64_t acl_shmem_get_buffer_ptr(int64_t local_va) {
     void* sym = aclshmemx_get_buffer_ptr(reinterpret_cast<void*>(local_va));
-    // 未注册返回 0（由调用方报"未注册"），已注册返回本地对称地址。
     if (sym == nullptr) {
         return 0;
     }
     return reinterpret_cast<int64_t>(sym);
 }
 
-// 共享的 buffer-backed 初始化实现。两种 bootstrap（UID 单机 / ip_port 多机）共用
-// descriptor 构造与 aclshmemx_init_attr_with_buffers 调用，仅 bootstrap_flags /
-// init 属性不同：
-//   ACLSHMEMX_INIT_WITH_UNIQUEID：uid_bytes 为 rank0 生成的 UID（经 Python 层
-//     dist 广播），用 aclshmemx_set_attr_uniqueid_args 填 comm_args；
-//   ACLSHMEMX_INIT_WITH_DEFAULT ：ip_port 为全体 rank 共享的 config store 地址
-//     （"tcp://<ip>:<port>" 或 "tcp6://[ipv6]:<port>"），rank0 建 server、其余连
-//     client（多机；user_buffer_mte 示例同款），comm_args 置空。
+// Both bootstrap methods register the same VMM descriptors.
 static int init_with_buffers_impl(
     InitPath path,
     aclshmemx_bootstrap_t bootstrap_flags,
@@ -339,7 +321,7 @@ static int init_with_buffers_impl(
     }
     ensure_acl_ready(device_id);
 
-    aclshmemx_init_attr_t attr;  // option_attr 用默认成员初始化器（含版本号）
+    aclshmemx_init_attr_t attr; // Keep the versioned option defaults.
     if (bootstrap_flags == ACLSHMEMX_INIT_WITH_UNIQUEID) {
         aclshmemx_uniqueid_t uid;
         std::memcpy(&uid, uid_bytes.data(), sizeof(uid));
@@ -347,8 +329,7 @@ static int init_with_buffers_impl(
             my_pe, n_pes, tail_bytes, &uid, &attr);
         TORCH_CHECK(rc == 0, "aclshmemx_set_attr_uniqueid_args failed with ", rc);
     } else {
-        // DEFAULT/IP-port：按 user_buffer_mte 示例直接填 attr，comm_args 留空
-        // （config store 从 attr.ip_port 解析，不再走 UID）。
+        // The config store uses attr.ip_port and needs no UID in comm_args.
         attr.my_pe = my_pe;
         attr.n_pes = n_pes;
         attr.local_mem_size = static_cast<uint64_t>(tail_bytes);
@@ -372,11 +353,9 @@ static int init_with_buffers_impl(
         }
     }
 
-    // 构造 optional attrs + native buffer descs（对齐 aclshmemx_buffer_desc_t）。
     std::vector<aclshmemx_buffer_optional_attr_t> optional_attrs(descriptors.size());
     std::vector<aclshmemx_buffer_desc_t> native_buffers(descriptors.size());
-    // caller 提供的 Fabric V2 handle（64B）需在 init 期间存活：shmem 会 deep-copy，
-    // 但 optional_attr.fabric_handle 指向这里的对象，因此用 vector 保活。
+    // Keep the handles alive until SHMEM copies the descriptors during initialization.
     std::vector<aclrtMemFabricHandle> fabric_handles(descriptors.size());
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const int64_t addr = std::get<0>(descriptors[i]);
@@ -402,13 +381,12 @@ static int init_with_buffers_impl(
             optional.mem_handle = reinterpret_cast<aclshmemx_drv_mem_handle_t>(
                 static_cast<uintptr_t>(mem_handle));
             if (!fabric_bytes.empty()) {
-                // 传 fabric_handle → shmem 直接用它，不再 re-export（见 shmem 的
-                // ExportUserBufferHeap：has_fabric_handle 分支直接用传入值）。
+                // Supplying the handle avoids exporting the allocation again.
                 optional.fabric_handle = &fabric_handles[i];
             }
             nb.optional_attr = &optional;
         } else {
-            // VA-only：由 shmem 从 addr 保留分配句柄。
+            // With only a VA, SHMEM retains the allocation handle itself.
             nb.optional_attr = nullptr;
         }
     }
@@ -424,8 +402,6 @@ static int init_with_buffers_impl(
     return init_rc;
 }
 
-// UID bootstrap（单机）：rank0 生成 UID 经 Python 层广播，其余 rank 用同一 UID
-// 初始化。对称空间作用域由广播范围（group）决定。
 int acl_shmem_init_with_buffers(
     int my_pe, int n_pes, int64_t tail_bytes, int data_op_engine_type,
     const std::string& uid_bytes,
@@ -437,8 +413,6 @@ int acl_shmem_init_with_buffers(
         descriptors, device_id, enable_udma, qp_count, prefetch_overlap);
 }
 
-// IP-port/DEFAULT bootstrap（多机）：全体 rank 传同一个 ip_port
-// （"tcp://<rank0_ip>:<port>"），rank0 建 config store server、其余连 client。
 int acl_shmem_init_with_buffers_ip_port(
     int my_pe, int n_pes, int64_t tail_bytes, int data_op_engine_type,
     const std::string& ip_port,

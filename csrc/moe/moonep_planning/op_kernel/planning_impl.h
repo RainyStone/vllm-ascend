@@ -15,7 +15,7 @@ using namespace AscendC;
 
 namespace {
 
-constexpr int32_t kFillTileElems = 1024; // 需要32B对齐
+constexpr int32_t kFillTileElems = 1024; // Tile transfers require 32-byte alignment.
 constexpr int32_t kInt32Bytes = 4;
 constexpr int32_t kMaxPlanningCores = 56;
 constexpr int32_t kMaxPlanningRanks = 1024;
@@ -285,17 +285,8 @@ __simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void SelectPrefetc
     }
     asc_syncthreads();
 
-    // 名次计数选择。旧实现是 B 轮「选最大 + 清零」的选择排序，每轮带一次
-    // log2(thread_count) 级的树归并 —— 每层约 B*(log2(T)+2) = 448 次
-    // asc_syncthreads()（B=64, T=32）。实测 skew 下 rank1 的远端专家全热，
-    // 64 轮跑满，planning 中位时长 ~1150us；rank0 的远端全冷，第 1 轮就 break，
-    // 只要 ~24us。
-    //
-    // 换成「名次计数」：每个候选并行算出有多少个排在它前面，名次 < B 的直接
-    // 落到该输出槽。比较器与旧版逐位一致（count 降序，并列时 expert 降序），
-    // 而 (count, expert) 是全序且 expert 唯一 ⇒ 名次唯一 ⇒ 无写冲突。
-    // 同步次数 448 -> 3。等价性由上游 test_topb_equiv.py 锁定
-    // （6 组边界 + 3000 组随机构型 + (E,B) 参数扫描，均逐位相同）。
+    // Count how many candidates precede each expert in descending (count, expert ID)
+    // order. Unique IDs give each selected expert a distinct slot without atomics.
     for (int32_t expert = thread;
          expert < expert_count;
          expert += thread_count) {
@@ -327,9 +318,8 @@ __simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void SelectPrefetc
     }
     asc_syncthreads();
 
-    // 清零被选中专家的 count，并把它们的计数搬到尾部 B 个槽位（旧版是在选择
-    // 过程中顺手清的；最终状态相同，但放在这里以免上面算名次的读者看到半清空
-    // 的 group_counts 而算错名次）。
+    // Wait for all readers before moving selected counts into the slot suffix.
+    // Clearing a count during ranking would change other experts' positions.
     for (int32_t slot = thread; slot < prefetch_count; slot += thread_count) {
         const int32_t expert = selected_experts[slot];
         if (expert >= 0) {
@@ -2350,11 +2340,8 @@ planning_kernel(
     const int32_t rank = static_cast<int32_t>(tiling.rank);
     const int32_t R = static_cast<int32_t>(tiling.world_size);
     const int32_t S = static_cast<int32_t>(tiling.num_tokens);
-    // Real (pre-pad) token count for this call. 0 keeps the legacy behavior
-    // (plan every padded row). Otherwise the route histogram, the dst ordinal
-    // scan and the source-dup scan stop at T*K rows, and the load-balance
-    // target becomes the real fair share, while every tensor size, the NvS
-    // chunk stride and the workspace layout stay keyed to S.
+    // Only live tokens contribute to routing and balancing. A zero count selects
+    // all S rows. The workspace and destination stride always use capacity.
     const int32_t T = tiling.num_valid_tokens != 0
         ? static_cast<int32_t>(tiling.num_valid_tokens)
         : S;
@@ -2364,8 +2351,6 @@ planning_kernel(
         static_cast<int32_t>(tiling.num_max_tokens_per_rank);
     const int32_t B = static_cast<int32_t>(tiling.num_prefetch_slots);
     const int32_t epn = E / R;
-    // Row bound for this launch: real routed rows T*K (legacy: S*K). Chunk
-    // geometry stays on NvS above.
     const int32_t N = T * K;
     const int32_t tpe_off =
         static_cast<int32_t>(tiling.symmetric_tpe_offset);
@@ -2687,7 +2672,7 @@ planning_kernel(
         const int32_t owner_assigned = owners_per_core + (core_idx < owner_tail_cores ? 1 : 0);
         const int32_t owner_end = owner_begin + owner_assigned;
 
-        // 每个core负责owner_assigned个rank的token数统计
+        // Each core reduces the token totals for its assigned owners.
         for (int32_t owner = owner_begin; owner < owner_end; ++owner) {
             int32_t total = 0;
             int32_t e_begin = owner * epn;
@@ -2735,9 +2720,7 @@ planning_kernel(
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
             const int32_t owner_local = owner - owner_begin;
-            // Store the RAW owner total; the fair-share target is applied by
-            // core 0 below (group fair share of the real rows, which equals
-            // the legacy total - N when every rank runs at full capacity).
+            // Core 0 needs the raw totals to compute the target across ranks.
             balance_out_ub.SetValue(owner_local, total);
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -2764,11 +2747,7 @@ planning_kernel(
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         }
 
-        // Fair-share target: with num_valid_tokens set the stored values are
-        // raw owner totals of the real routed rows, so the balance is taken
-        // against grand_total / R. When every rank runs at full capacity the
-        // grand total is R * (S * K) and this reproduces the legacy
-        // total - N target exactly.
+        // Ranks may have different live token counts, so balance against the global mean.
         {
             int32_t grand_total = 0;
             for (int32_t r = 0; r < R; ++r) {
@@ -3480,12 +3459,8 @@ planning_kernel(
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             }
             {
-                // 这里原本还有一个 PipeBarrier<PIPE_ALL>()。删掉它：上面那块
-                // 加载的是 UB [lookup_offset, +lookup_table_bytes)，这块加载的是
-                // [lookup_offset+lookup_table_bytes, +lookup_table_bytes)，**区域不相交**；
-                // 且上一块末尾的 WaitFlag<MTE2_S> 已经保证自己的 load 对 S 可见。
-                // 所以这个 PIPE_ALL 在两块之间排不出任何有用的序，只会白排空一次全流水。
-                // （PIPE_ALL 会等到 V/MTE3/Cube 全部排空，在 SIMT 段之后尤其贵。）
+                // The two lookup tables occupy disjoint UB regions. Each MTE2_S wait
+                // makes its own load visible to the scalar pipeline.
                 AscendC::DataCopyExtParams copy_params(
                     1,
                     static_cast<uint32_t>(
@@ -3689,14 +3664,9 @@ planning_kernel(
     // Source-side duplicate stages use one shared layout. Cross-core and
     // cross-rank synchronization remains explicit between the phase calls.
     if (tiling.skip_source_dup != 0) {
-        // MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=0：短路整个 source-dup 阶段。它每层做 3 轮跨卡
-        // 握手（counts -> prefixes -> payloads）加两次 inbox 轮询，而内核自身的
-        // 成本只有 ~40us（库标定：128 routes / 8 blocks = 48.7us）。买到的仅是
-        // dispatch 少传重复的 hidden 行。
-        //
-        // dup_counts={0,0} 表示 Dispatch 无需展开重复行。dst 保留每条
-        // route 的正向位置，加权 Combine 仍逐路由读取专家输出。
-        // dup_counts 是 torch.empty 出来的，必须显式清零，否则消费者读到脏值。
+        // Without deduplication every route keeps its destination. Clear both counts
+        // in the uninitialized output so Dispatch skips duplicate expansion and
+        // weighted Combine reads each route directly.
         if (core_idx == 0) {
             AscendC::LocalTensor<int32_t> dup_counts_ub =
                 resource.ubBuf.template GetBufferByByte<int32_t>(0);

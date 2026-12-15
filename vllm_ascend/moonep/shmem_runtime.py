@@ -16,7 +16,6 @@ from ._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 from .buffer_c import (
     shmem_finalize,
     shmem_init_with_buffer,
-    shmem_init_with_ip_port,
     symmetric_descriptors,
 )
 
@@ -26,18 +25,11 @@ def _env_udma_enabled() -> bool:
 
 
 def default_shmem_ip_port(master_addr: str, master_port: int) -> str:
-    """从 torchrun 的 rendezvous 地址推导 shmem DEFAULT-bootstrap 的 ip_port URL。
-
-    shmem 的 config store 是**独立的** TCP server，不能复用 torch 占用的
-    ``MASTER_PORT``，因此端口 +1（避免与 torch rendezvous 冲突）。``ip_port``
-    必须对所有 rank 一致：``MASTER_ADDR``/``MASTER_PORT`` 在 torchrun 多机启动下
-    是全体 rank 相同的环境变量，据此推导天然一致。
-    """
+    """Use the port after the torchrun rendezvous port for the separate SHMEM config store."""
     return f"tcp://{master_addr}:{int(master_port) + 1}"
 
 
 def _multi_node_launch() -> bool:
-    """torchrun 环境下是否多机（``WORLD_SIZE`` > 每节点进程数）。"""
     world = os.environ.get("WORLD_SIZE")
     local = os.environ.get("LOCAL_WORLD_SIZE")
     if world is None or local is None:
@@ -46,7 +38,7 @@ def _multi_node_launch() -> bool:
 
 
 def _env_shmem_ip_port() -> str | None:
-    """从 torchrun 环境推导 shmem ip_port；非多机或缺环境时返回 None。"""
+    """Infer a shared config store address for a multi-node torchrun job."""
     master_addr = os.environ.get("MASTER_ADDR")
     master_port = os.environ.get("MASTER_PORT")
     if not _multi_node_launch() or not master_addr or not master_port:
@@ -92,18 +84,9 @@ class ShmemRuntime:
     ) -> None:
         """Collectively initialize SHMEM from registered VMM buffers.
 
-          - ``ip_port is None``（默认）：UID bootstrap（单机）。rank0 生成 UID 并
-            在 ``group`` 内广播；全体 rank 用同一 UID 调
-            ``buffer_c.shmem_init_with_buffer``，对称空间作用域由广播范围决定。
-          - ``ip_port`` 非 None：ip_port/DEFAULT bootstrap（多机）。全体 rank 传
-            同一 ``ip_port``（``tcp://<rank0_ip>:<port>``），rank0 建 config
-            store server、其余连 client，无需 UID 广播 —— 见
-            ``ShmemRuntime.init_with_ip_port``。
-
-        ``descriptors`` defaults to the process-wide registered VMM allocations
-        (``buffer_c.symmetric_descriptors()``, populated by ``Buffer`` /
-        ``create_vmm_physical`` at construction). Must run AFTER every Buffer is
-        constructed and BEFORE the first dispatch/combine/prefetch.
+        By default, rank zero broadcasts a binary UID within the EP group.
+        Pass ip_port to use a shared config store instead. Construct every
+        Buffer before this call so the registry includes all allocations.
         """
         enable_udma, already_initialized = cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap)
         if already_initialized:
@@ -156,7 +139,7 @@ class ShmemRuntime:
             descriptors,
             int(rank),
             int(world_size),
-            uid_bytes,
+            uid_bytes=uid_bytes,
             tail_bytes=int(tail_bytes),
             data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
@@ -179,21 +162,11 @@ class ShmemRuntime:
         qp_count: int = 0,
         prefetch_overlap: bool = False,
     ) -> None:
-        """Initialize the buffer-backed shmem heap via ip_port/DEFAULT bootstrap
-        （多机，collective）。
+        """Collectively initialize SHMEM through a shared config store.
 
-        默认从 ``dist`` 获取 rank/world_size。未创建 process group 的调用方可显式
-        传入 ``rank`` 和 ``world_size``，此时本方法完全不调用 dist。全体 rank 传
-        同一个 ``ip_port``
-        （``"tcp://<rank0_ip>:<port>"`` 或 ``"tcp6://[ipv6]:<port>"``）：
-        rank0（my_pe=0）起 config store server、其余连 client，shmem 对称空间跨
-        多个节点，无需 UID 广播（等价 shmem Python 包的
-        ``aclshmem_init(InitAttr(ip_port=...))``）。
-
-        ``ip_port`` 缺省时从 torchrun 环境推导（``MASTER_ADDR`` / ``MASTER_PORT``，
-        端口 +1 避开 torch rendezvous，见 ``default_shmem_ip_port``）；多机 torchrun
-        启动下也可不传。``descriptors`` 缺省为进程内已登记的 VMM 分配
-        （``buffer_c.symmetric_descriptors()``）。调用时机同 ``init_with_buffer``。
+        Rank zero hosts the store. All ranks must use the same TCP address.
+        Multi-node torchrun jobs can infer it from MASTER_ADDR and MASTER_PORT.
+        Supply both rank and world_size to initialize without a process group.
         """
         enable_udma, already_initialized = cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap)
         if already_initialized:
@@ -223,11 +196,11 @@ class ShmemRuntime:
             descriptors = symmetric_descriptors()
         if enable_udma and not qp_count:
             qp_count = 2
-        shmem_init_with_ip_port(
+        shmem_init_with_buffer(
+            descriptors,
             int(rank),
             int(world_size),
-            ip_port,
-            descriptors,
+            ip_port=ip_port,
             tail_bytes=int(tail_bytes),
             data_op_engine_type=(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_MTE if enable_udma else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
@@ -242,23 +215,19 @@ class ShmemRuntime:
         """Validate compiled capability and plan queues without device work."""
         from . import _C
 
-        planner = getattr(_C, "acl_shmem_plan_udma_qp_layout", None)
-        if planner is None:
-            raise RuntimeError("UDMA prefetch overlap ABI unavailable; rebuild the SDK and kernels")
-        return tuple(planner(True, qp_count, True))
+        return tuple(_C.acl_shmem_plan_udma_qp_layout(True, qp_count, True))
 
     @classmethod
     def require_udma_prefetch_overlap(
         cls,
         qp_count: int | None = None,
     ) -> tuple[int, int, int]:
-        """Reject an old/shared-QP runtime before issuing work on a side stream."""
+        """Verify that side-stream prefetch has its own queue before issuing work."""
         from . import _C
 
-        query = getattr(_C, "acl_shmem_udma_qp_layout", None)
-        if not cls._initialized or query is None:
+        if not cls._initialized:
             raise RuntimeError("Dedicated UDMA prefetch queues were not initialized")
-        layout = tuple(query())
+        layout = tuple(_C.acl_shmem_udma_qp_layout())
         if layout not in ((3, 2, 2), (6, 4, 3)):
             raise RuntimeError(
                 f"UDMA prefetch overlap requires dedicated queues; got {layout}. "

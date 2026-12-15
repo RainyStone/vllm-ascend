@@ -58,9 +58,7 @@ if _has_cpp_extension():
 
     bootstrap_custom_op_env()
     _load_package_shmem_libs()
-    # 先加载 torch/torch_npu：_C.so 的 RUNPATH 不含 torch 包 lib 目录，
-    # 需在 _C 链接前让 libc10/libtorch_cpu/libtorch_npu 已可用（否则裸
-    # ``import vllm_ascend.moonep`` 报 "libtorch_npu.so: cannot open shared object"）。
+    # Load the Torch libraries before resolving the native extension's dependencies.
     import torch  # noqa: F401,E402
     import torch_npu  # noqa: F401,E402
 

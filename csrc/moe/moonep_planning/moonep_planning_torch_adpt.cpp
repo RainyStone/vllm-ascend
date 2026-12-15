@@ -570,8 +570,7 @@ void Planning(
 
     TORCH_CHECK(num_tokens > 0, "num_tokens must be positive");
     TORCH_CHECK(num_valid_tokens >= 0 && num_valid_tokens <= num_tokens,
-                "num_valid_tokens must be in [0, num_tokens] (0 = plan every "
-                "padded row, legacy behavior)");
+                "num_valid_tokens must be in [0, num_tokens] (0 plans all rows)");
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
     TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     TORCH_CHECK(world_size > 0, "world_size must be positive");
@@ -660,16 +659,11 @@ void Planning(
             num_experts / world_size,
             core_num,
             static_cast<int64_t>(kPlanningUbSizeBytes)));
-    // MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=0（默认）: 短路 source-dup 阶段。它每层要做 3 轮跨卡握手
-    // （counts -> prefixes -> payloads）+ 2 次 inbox 轮询，上游实测把 planning 的
-    // 中位时长从 ~40us（内核自身成本）推到 ~1138us。买到的只是 dispatch 少传
-    // 重复的 hidden 行，而 dispatch 本身才 ~180us/层。
-    // 由 PlanningSkipsSourceDup 缓存成功解析的配置；所有 rank 必须一致。
+    // All EP ranks must agree on whether to exchange duplicate-route metadata.
     const bool skip_source_dup = PlanningSkipsSourceDup();
     tiling.skip_source_dup = static_cast<uint8_t>(skip_source_dup ? 1u : 0u);
 
-    // Preserve the original SHMEM automatic selection unless explicitly
-    // forcing pull or push. This setting affects only the load-stats barrier.
+    // This setting only controls the barrier before the load statistics gather.
     tiling.load_stats_barrier_mode = GetPlanningLoadStatsBarrierMode();
 
     auto tpe_all = SliceWorkspace(local_workspace, layout.tpe_all);

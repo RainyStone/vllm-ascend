@@ -61,10 +61,7 @@ torch::Tensor LaunchPrefetch(
     TORCH_CHECK(E > 0 && H > 0 && Hp > 0 && B > 0,
                 "prefetch dimensions must be positive");
 
-    // aicore_count 是设备常量：同一个进程绑定同一张卡，整轮推理都不变。原实现
-    // 每次调用都走 aclrtGetDevice + aclrtGetDeviceInfo —— 这是 ACL 运行时的设备
-    // 属性查询，量级可达几十 us，而本 op 每层被调 2 次（w13 / w2 各一次）。
-    // 换成函数级 static，只查一次（C++11 起静态局部变量初始化线程安全）。
+    // Each worker stays on one device. Cache its core count across all prefetch payloads.
     static const int64_t block_dim = []() {
         int32_t device_id = 0;
         int64_t aicore_count = 0;

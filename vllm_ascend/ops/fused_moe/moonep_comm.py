@@ -15,7 +15,7 @@
 """MoonEP communication backend for expert-parallel MoE.
 
 Planning assigns routed rows to local Home experts or redundant Slots.
-The SDK dispatches activations over SHMEM and the weight manager prefetches
+MoonEP dispatches activations over SHMEM and the weight manager prefetches
 remote experts into the selected Slots. Grouped MLP consumes Home rows
 followed by Slot rows. Weighted combine uses the source rank's FP32 Top-K
 weights and group counts to gather valid expert results.
@@ -26,7 +26,7 @@ and kernels use the real token count to exclude unused capacity.
 
 MoonEP requires eager execution, contiguous expert sharding, and more than
 one EP rank. Dynamic EPLB, expert maps, mixed placement, and LoRA are
-unsupported. The SDK is loaded lazily when the backend is used.
+unsupported. The runtime loads when the backend is first used.
 """
 
 from __future__ import annotations
@@ -72,9 +72,6 @@ class MoonEPCombineMetadata:
 _moonep_layer_registry: list[dict] = []
 _registry_lock = threading.Lock()
 
-# Planning, dispatch and combine always use the real token count. Buffer
-# capacity remains independent of the rows included in routing and computation.
-
 
 def iter_prefetch_layers(model) -> Iterator[torch.nn.Module]:
     """Defer decoder traversal until prefetch hook installation is enabled."""
@@ -89,10 +86,6 @@ def iter_prefetch_layers(model) -> Iterator[torch.nn.Module]:
             return
 
 
-# Step-adaptive dispatch capacity (upstream MoonEPBufferPool equivalent).
-# Each Buffer fixes its receive capacity at S*K rows. Real token bounds and
-# group_list exclude unused rows from expert load and GEMM work; smaller
-# rungs still reduce capacity-sized copies and tail-processing overhead.
 def _moonep_pool_capacities(s_max: int, cost_per_token: int) -> list[int]:
     """Capacity ladder for the buffer pool (MOONEP_POOL_TOKEN_CAPACITY_TIERS overrides).
 
@@ -177,57 +170,34 @@ def _registry_keys() -> set[tuple]:
         return {(e["E"], e["K"], e["H"], e["nle"]) for e in _moonep_layer_registry}
 
 
-# ---------------------------------------------------------------------------
-# AICPU custom 调度器预热：必须排在"建立跨设备映射"之前，否则整个 DP wave 挂死。
-#
-# 驱动约束（2026-09-22 定位，2 卡最小复现脚本 scripts/repro_aicpu_vs_moonep_order.py）：
-# 本进程 VA 里一旦已经存在**跨设备**的 task group 映射——MoonEP 的对称堆正是在
-# collective init 时把其它 rank 的物理内存映射进本地 VA 空间——之后再启动本进程的
-# AICPU custom 调度器，驱动就会拒绝：
-#   dmesg  : [svm] um_smm_mmap_pre_handle Task group map dst_devid should be consistent
-#            with src_devid. (dst_udevid=0; src_udevid=1) → event_sched ret=3
-#   deviceN: [svm_attach_task_group] Notice master failed. (ret=3) →
-#            Failed to halMemBindSibling ... ret[3] →
-#            Aicpu custom schedule start failed, ret[22201]
-# 同一条约束对"跨设备映射之后才新建/首次使用的 HCCL 通信域"一样成立（表现为
-# ret=3 / HCCL error 19）。
-# 而 vllm-ascend 的 A5 attention metadata 算子（csrc/attention/*_metadata，按
-# add_modules_sources_aicpu 编译）正是 AICPU custom 算子：调度器起不来 → 算子永不
-# 执行 → host 卡在紧随其后的 .item()，该步在 DP 上永远等不齐 → 全体停住
-# （2026-09-22 14:32 的 DSv4 slot 运行实测：device-0 aicpu 日志 ret[22201]、8 卡
-#  再无输出、14:41 强杀）。
-# 调度器是在第一个 AICPU custom 任务**提交**时同步起来的，所以这里随便跑一个最小的
-# metadata 算子就够；起来之后即使已有 peer 映射，再跑 aicpu 算子也正常（已实测）。
-# 失败只告警不抛：真没有它最多是回到旧行为，不该把 MoonEP 起链整块拖垮。
-# ---------------------------------------------------------------------------
 _AICPU_WARMUP_OP = "npu_vllm_quant_lightning_indexer_metadata"
 
 
 def _warmup_aicpu_custom_scheduler() -> bool:
-    """在建立跨设备映射之前，先把本进程的 AICPU custom 调度器拉起来。
+    """Start the AICPU custom scheduler before SHMEM maps peer memory.
 
-    固定在 MoonEP 初始化时尝试预热，返回是否成功；原有跳过和失败策略保持不变。
+    The driver can reject scheduler startup after cross-device mappings
+    exist (error 22201), stalling subsequent attention metadata operations.
+    Submitting one small metadata task triggers startup when available.
     """
     rank = get_ep_group().rank_in_group
     try:
-        # 本函数在 load_model 末尾被调，此时通常**没有** forward context
-        # （vllm 的 get_forward_context() 会直接 assert），所以只能防御性读取。
+        # Model loading may finish before a forward context exists.
         capturing = bool(_EXTRA_CTX.capturing)
     except Exception:  # noqa: BLE001
         capturing = False
     if capturing:
-        # 图捕获期间不能插新算子、更不能 host 同步。
+        # Warmup submits work and synchronizes the host, both unsafe during capture.
         logger.info("[moonep-init r%s] stage=aicpu-warmup skipped (capturing)", rank)
         return False
     try:
         op = getattr(torch.ops._C_ascend, _AICPU_WARMUP_OP)
-    except Exception:  # noqa: BLE001 - 别的模型/版本可能没有这个算子
+    except Exception:  # noqa: BLE001 - The metadata operator may be unavailable.
         logger.info("[moonep-init r%s] stage=aicpu-warmup skipped (op %s not registered)", rank, _AICPU_WARMUP_OP)
         return False
     dev = f"npu:{torch.npu.current_device()}"
     lens = torch.ones(1, dtype=torch.int32, device=dev)
     try:
-        # 1 token 的最小调用：只为了触发调度器启动，忽略输出。
         op(
             num_heads_q=64,
             num_heads_k=1,
@@ -249,10 +219,10 @@ def _warmup_aicpu_custom_scheduler() -> bool:
             device=dev,
         )
         torch.npu.synchronize()
-    except Exception as exc:  # noqa: BLE001 - 预热失败不许改变原有行为
+    except Exception as exc:  # noqa: BLE001 - Warmup is best effort.
         logger.warning(
-            "[moonep-init r%s] stage=aicpu-warmup FAILED (%s: %s) —— "
-            "AICPU custom 调度器可能没起来，后续 aicpu 算子（A5 attention metadata）有挂住的风险",
+            "[moonep-init r%s] stage=aicpu-warmup FAILED (%s: %s). "
+            "The AICPU scheduler may not have started. A5 attention metadata operations may stall.",
             rank,
             type(exc).__name__,
             exc,
@@ -304,12 +274,9 @@ def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: 
     logger.info("[moonep-init r%s] stage=shmem-init-done", get_ep_group().rank_in_group)
 
 
-# ---------------------------------------------------------------------------
-# Runtime pool: capacity-specific Buffers per unique (E, K, H) layer shape.
-# Construction registers CANN VMM descriptors only; ShmemRuntime is initialized
-# once, after every Buffer has been created (two-phase, collective).
-# ---------------------------------------------------------------------------
 class _MoonEPRuntime:
+    """Build all capacity pools before registering their VMM descriptors collectively."""
+
     def __init__(self):
         self._lock = threading.Lock()
         self._ready = False
@@ -420,9 +387,7 @@ class _MoonEPRuntime:
         if prefetch_overlap:
             ShmemRuntime.validate_udma_prefetch_overlap()
         if not ShmemRuntime.is_initialized():
-            # 必须在下面的 collective init 之前：它会把 peer 的物理内存映射进本地
-            # VA，之后就再也起不了 AICPU custom 调度器了（见上方
-            # _warmup_aicpu_custom_scheduler 的驱动约束注释）。
+            # Bootstrap maps peer memory, so the AICPU scheduler must start first.
             _warmup_aicpu_custom_scheduler()
             _bootstrap_shmem(ShmemRuntime, group, use_udma=use_udma, prefetch_overlap=prefetch_overlap)
         qp_layout = ShmemRuntime.require_udma_prefetch_overlap() if prefetch_overlap else None
@@ -532,9 +497,6 @@ def _select_buffer_for_step(E: int, K: int, H: int, tokens: int):
     return pool[capacity], capacity, _MOONEP_RUNTIME._pads[pool_key]
 
 
-# ---------------------------------------------------------------------------
-# Token dispatcher
-# ---------------------------------------------------------------------------
 def _moonep_dispatch_transport(quant, hidden_states) -> str:
     """Select from per-layer quant metadata; never reinterpret quantized input."""
     from vllm_ascend.quantization.quant_type import QuantType
@@ -562,8 +524,7 @@ def _moonep_dispatch_transport(quant, hidden_states) -> str:
     npu_e8m0_format = getattr(torch_npu, "float8_e8m0fnu", None)
     if mxfp.per_token_scale_dtype not in (None, FLOAT8_E8M0FNU_DTYPE, npu_e8m0_format):
         raise NotImplementedError("W4A8MXFP dispatch requires group32 E8M0 activation scales")
-    # Keep the SDK as the authority for wire geometry. Unsupported W4A8MXFP
-    # shapes fail here; there is no BF16 retry or exception-driven fallback.
+    # Validate the activation layout before launching MXFP8 Dispatch.
     wire_geometry(int(hidden_states.shape[1]))
     return "mxfp8"
 

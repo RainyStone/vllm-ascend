@@ -108,8 +108,7 @@ CheckedDispatchArgs CheckDispatchArgs(
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
                 "S/H/K/R must be positive");
     TORCH_CHECK(num_valid_tokens >= 0 && num_valid_tokens <= S,
-                "num_valid_tokens must be in [0, S] (0 = scatter every padded "
-                "row, legacy behavior)");
+                "num_valid_tokens must be in [0, S] (0 scatters all rows)");
     TORCH_CHECK(rank >= 0 && rank < R, "rank must be in [0, R)");
     TORCH_CHECK(static_cast<uint64_t>(S) <= std::numeric_limits<uint32_t>::max() &&
                 static_cast<uint64_t>(H) <= std::numeric_limits<uint32_t>::max() &&
