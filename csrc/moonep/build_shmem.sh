@@ -12,7 +12,7 @@ RUNTIME_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "${RUNTIME_DIR}/../.." && pwd)
 SUBMODULE=csrc/third_party/shmem
 SHMEM_DIR="${ROOT_DIR}/${SUBMODULE}"
-PATCH="${RUNTIME_DIR}/patches/hide-internal-device-getter.patch"
+PATCH="${RUNTIME_DIR}/patches/restrict-shmem-exports.patch"
 
 if [[ ! -f "${SHMEM_DIR}/scripts/build.sh" ]]; then
     git -C "${ROOT_DIR}" submodule update --init -- "${SUBMODULE}"

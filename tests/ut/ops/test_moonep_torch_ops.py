@@ -126,6 +126,17 @@ def test_planning_workspace_lifetime(native_ops, monkeypatch):
     allocation.destroy.assert_called_once_with()
 
 
+def test_shmem_keeps_cpp_symbols_private(native_ops):
+    from vllm_ascend.moonep.runtime_audit import audit_loaded_shmem_library
+
+    library = audit_loaded_shmem_library()["realpath"]
+    symbols = subprocess.check_output(["nm", "-D", "--defined-only", "--format=posix", library], text=True)
+    exports = {line.split()[0] for line in symbols.splitlines()}
+    assert {"aclshmemx_init_attr_with_buffers", "aclshmem_finalize"} <= exports
+    # Both SHMEM and MemFabric instantiate std::vector for incompatible hybm_exchange_info types.
+    assert not {name for name in exports if name.startswith("_Z")}
+
+
 def test_public_extension_registers_moonep_without_shmem(native_ops):
     # Test import order in a fresh interpreter. The parent has already loaded MoonEP.
     script = textwrap.dedent("""
