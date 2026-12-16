@@ -32,7 +32,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const auto topk = static_cast<uint32_t>(values[4]);
     const auto valid_tokens = static_cast<uint32_t>(values[5]);
     if (dtype == ge::DT_UINT8) {
-        for (size_t i = 1; i <= 4; ++i) {
+        // UDMA Combine declares four outputs: output_sh and three auxiliary buffers.
+        for (size_t i = 1; i < 4; ++i) {
             if (context->GetOutputShape(i) == nullptr) {
                 return ge::GRAPH_FAILED;
             }
