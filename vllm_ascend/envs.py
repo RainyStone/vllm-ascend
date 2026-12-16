@@ -109,11 +109,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Non-sensitive; set before worker startup. Home GEMM1 requires cache off
     # and an already-supported Home GEMM backend/operator library.
     "MOONEP_PREFETCH_SIDE_STREAM_OVERLAP": _moonep_prefetch_side_stream_overlap,
-    # Redundant expert prefetch slots per EP rank, not the persistent cache size.
-    # Unset is resolved per layer as E/EP; the current planner requires B == E/EP.
-    # Runtime accepts integer values in [1, E/EP] before that planner check.
-    # Non-sensitive. This does not change the SDK's B parameter.
-    "MOONEP_REDUNDANT_EXPERT_SLOT_COUNT": lambda: os.getenv("MOONEP_REDUNDANT_EXPERT_SLOT_COUNT", None),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

@@ -100,7 +100,7 @@ def _log_context_buffer_size(ctx: dict) -> None:
     local_temp_bytes = tensor_nbytes(ctx["planning_workspace"])
     op_workspace_bytes = ctx["kernels"]["planning"].workspace_bytes
     combine_udma_local_workspace_bytes = 0
-    if ctx["_combine_use_udma"]:
+    if ctx["use_udma"]:
         combine_udma_local_workspace_bytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(
             ctx["S"], ctx["H"], ctx["K"], ctx["R"]
         )
@@ -138,7 +138,6 @@ def _create_context(
     num_ep_ranks: int,
     *,
     num_sms: int | None,
-    B: int | None,
     group: "dist.ProcessGroup | None",
     rank: int | None,
     use_udma: bool,
@@ -152,6 +151,8 @@ def _create_context(
         num_sms = 32
     assert isinstance(num_sms, int) and num_sms > 0, f"num_sms must be a positive int, got {num_sms}"
     R = num_ep_ranks
+    if E <= 0 or R <= 0 or E % R:
+        raise ValueError(f"MoonEP requires E={E} to be positive and divisible by R={R}")
     uses_process_group = rank is None
     if uses_process_group:
         rank = dist.get_rank(group=group)
@@ -167,11 +168,8 @@ def _create_context(
     props = torch.npu.get_device_properties(device)
     udma_supported = _is_ascend950(device, props)
 
-    epn = E // R
-    assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
-    if B is None:
-        B = epn
-    assert isinstance(B, int) and B > 0, f"B must be a positive int, got {B}"
+    if use_udma and not udma_supported:
+        raise RuntimeError("MoonEP UDMA requires Ascend 950")
 
     # Each routed token occupies one row. VMM rounds only the physical allocation.
     NvS = N
@@ -214,17 +212,6 @@ def _create_context(
         "combine": CombineOp(),
         "prefetch": PrefetchOp(),
     }
-    transfer_udma = use_udma and udma_supported
-    effective_udma = {
-        "planning": False,
-        "dispatch": transfer_udma,
-        "combine": transfer_udma,
-        "prefetch": transfer_udma,
-    }
-    os.environ["ASCEND_MOONEP_USE_UDMA"] = "1" if transfer_udma else "0"
-    for name, enabled in effective_udma.items():
-        os.environ[f"ASCEND_MOONEP_{name.upper()}_USE_UDMA"] = "1" if enabled else "0"
-
     ctx = {
         "rank": rank,
         "group": group,
@@ -234,17 +221,14 @@ def _create_context(
         "S": S,
         "K": K,
         "H": H,
-        "B": B,
+        "B": E // R,  # Planning reserves one remote slot per local expert.
         "N": N,
         "NvS": NvS,
         "num_sms": num_sms,
         "planning_num_sms": planning_num_sms,
         "planning_skips_source_dup": skips_source_dup,
         "device": device,
-        "_planning_use_udma": effective_udma["planning"],
-        "_dispatch_use_udma": effective_udma["dispatch"],
-        "_combine_use_udma": effective_udma["combine"],
-        "_prefetch_use_udma": effective_udma["prefetch"],
+        "use_udma": use_udma,
         "hidden_buf": hidden_buf,
         "weights_buf": weights_buf,
         "combine_sync_buffer": combine_sync_buffer,
@@ -332,7 +316,6 @@ class Buffer:
         num_ep_ranks: int,
         num_sms: int | None = None,
         *,
-        B: int | None = None,
         group: "dist.ProcessGroup | None" = None,
         explicitly_destroy: bool = False,
         rank: int | None = None,
@@ -354,7 +337,6 @@ class Buffer:
             E,
             num_ep_ranks,
             num_sms=num_sms,
-            B=B,
             group=group,
             rank=rank,
             use_udma=use_udma,
@@ -555,9 +537,6 @@ class Buffer:
                 experts_to_fetch,
             )
 
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
-    # -- optional per-call output reuse (dispatch(reuse_outputs=True)) --------
     def _reused_cache(self) -> dict:
         cache = getattr(self, "_output_cache", None)
         if cache is None:

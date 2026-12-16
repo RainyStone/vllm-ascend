@@ -4,7 +4,6 @@ import torch
 
 from .buffer_c import create_vmm_physical, map_to_sym_ptr
 from .launchers import (
-    _env_use_udma,
     launch_dispatch_op,
     launch_planning_op,
     launch_prefetch,
@@ -117,6 +116,7 @@ class DispatchOp:
             int(ctx["K"]),
             int(ctx["R"]),
             int(ctx["rank"]),
+            use_udma=ctx["use_udma"],
         )
 
 
@@ -131,7 +131,7 @@ class CombineOp:
         hidden = ctx["hidden_buf"]
         h, k, ranks = ctx["H"], ctx["K"], ctx["R"]
         sync = scratch = None
-        if _env_use_udma("combine"):
+        if ctx["use_udma"]:
             sync = ctx["combine_sync_buffer"]
             # All serial capacity views share the owner's largest allocation so far.
             if ctx["S"] > self._workspace_tokens:
@@ -185,4 +185,5 @@ class PrefetchOp:
             weight_home,
             weight_slots,
             experts_to_copy,
+            use_udma=ctx["use_udma"],
         )

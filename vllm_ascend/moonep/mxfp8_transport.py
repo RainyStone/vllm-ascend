@@ -50,7 +50,7 @@ class Mxfp8Transport:
         _, _, carrier_width = wire_geometry(self.hidden)
         device = ctx["hidden_buf"].device
         self.send_workspace = None
-        if ctx["_dispatch_use_udma"]:
+        if ctx["use_udma"]:
             self.send_workspace = (
                 carrier_view(wire_storage, self.capacity, self.hidden)
                 if wire_storage is not None
@@ -69,12 +69,10 @@ class Mxfp8Transport:
     def dispatch(self, hidden, route_weights_sk, topk_experts_sk, *, num_tokens=None, quantize=None, zero_copy=False):
         import torch_npu
 
-        from .launchers import _env_use_udma, launch_fused_mxfp8_dispatch
+        from .launchers import launch_fused_mxfp8_dispatch
         from .planning import run_dispatch_planning
 
         ctx = self.buffer._require_ctx()
-        if bool(_env_use_udma("dispatch")) != bool(ctx["_dispatch_use_udma"]):
-            raise RuntimeError("Dispatch backend changed after Buffer initialization")
 
         valid_tokens = hidden.shape[0] if num_tokens is None else int(num_tokens)
         if (

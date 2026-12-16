@@ -482,7 +482,6 @@ namespace ascend_moonep::ops {
 
 bool PlanningSkipsSourceDup() {
     // Cache the first successful read, shared by planning and weighted combine.
-    // Default 0 preserves the optimized experiments' source-dup-disabled path.
     static const bool skip_source_dup = []() {
         const char* value =
             std::getenv("MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED");
@@ -550,10 +549,8 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
-    bool use_udma,
     const c10::optional<torch::Tensor>& local_counts) {
     TORCH_CHECK(rank == ReadRuntimeState().rank, "rank does not match the active CANN-SHMEM PE");
-    (void)use_udma;
     CheckNpuInt32(topk_idx, "topk_idx");
     CheckNpuInt32(dst, "dst");
     CheckNpuInt32(cu_seqlens, "cu_seqlens");

@@ -30,12 +30,11 @@ from __future__ import annotations
 
 import dataclasses
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-from vllm.logger import logger
 
 from vllm_ascend import envs
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -214,17 +213,7 @@ class _LayerWeightLayout:
     H: int
     F: int
     epn: int
-    B: int
     specs: list[_PayloadSpec]
-
-
-def resolve_slot_count(local_experts: int) -> int:
-    """Return the per-rank Slot count shared by the Buffer and weight layout."""
-    configured = envs.MOONEP_REDUNDANT_EXPERT_SLOT_COUNT
-    slots = int(local_experts if configured is None else configured)
-    if not 1 <= slots <= local_experts:
-        raise ValueError(f"MOONEP_REDUNDANT_EXPERT_SLOT_COUNT must be in [1, {local_experts}], got {slots}")
-    return slots
 
 
 def _layer_weight_layout(layer, E: int, H: int) -> _LayerWeightLayout:
@@ -233,14 +222,13 @@ def _layer_weight_layout(layer, E: int, H: int) -> _LayerWeightLayout:
         raise NotImplementedError("MoonEP Slot requires unsplit expert weight tensors after loading")
     w13 = layer.w13_weight
     epn = int(w13.shape[0])
-    B = resolve_slot_count(epn)
     F = _infer_F(layer, H)
-    return _LayerWeightLayout(E, H, F, epn, B, _payload_specs(layer, H, F))
+    return _LayerWeightLayout(E, H, F, epn, _payload_specs(layer, H, F))
 
 
 def _slot_pool_key(layout: _LayerWeightLayout, rank: int, dev: int) -> tuple:
     payloads = tuple((spec.name, *spec.carrier) for spec in layout.specs)
-    return (layout.E, layout.H, layout.F, layout.B, rank, dev, payloads)
+    return (layout.E, layout.H, layout.F, layout.epn, rank, dev, payloads)
 
 
 def _build_slot_states(entries, rank: int, dev: int) -> list:
@@ -252,6 +240,8 @@ def _build_slot_states(entries, rank: int, dev: int) -> list:
             continue
         seen.add(id(layer))
         layout = _layer_weight_layout(layer, int(entry["E"]), int(entry["H"]))
+        if layout.epn != entry["nle"]:
+            raise ValueError(f"MoonEP expected {entry['nle']} local experts, got {layout.epn} weight rows")
         key = _slot_pool_key(layout, rank, dev)
         layers.append((layer, layout, key))
         counts[key] = counts.get(key, 0) + 1
@@ -298,7 +288,7 @@ class _SharedSlots:
                 slots = {}
                 for spec in layout.specs:
                     rows, cols = spec.carrier
-                    slot = create_vmm_physical([layout.B, rows, cols], torch.bfloat16, dev)
+                    slot = create_vmm_physical([layout.epn, rows, cols], torch.bfloat16, dev)
                     slot.zero_()
                     slots[spec.name] = slot
                 # One contiguous cache allocation per payload, sized to the
@@ -310,9 +300,7 @@ class _SharedSlots:
                         c = create_vmm_physical([cache_layers, _CACHED_EXPERT_COUNT, rows, cols], torch.bfloat16, dev)
                         c.zero_()
                         cache[spec.name] = c
-                # full [E+B] projections need home chunks; built per layer, so
-                # keep slot chunks here and let _LayerState build the fulls.
-                pool = {"slots": slots, "cache": cache, "B": layout.B, "cache_layers": cache_layers}
+                pool = {"slots": slots, "cache": cache, "cache_layers": cache_layers}
                 cls._pools[key] = pool
         return pool
 
@@ -338,9 +326,11 @@ class _LayerWeightState:
 
         if not 0 <= cache_layer_index < cache_layer_count:
             raise ValueError("MoonEP Slot cache layer index is outside its pool capacity")
-        E, H, F, epn, B = layout.E, layout.H, layout.F, layout.epn, layout.B
+        E, H, F, epn = layout.E, layout.H, layout.F, layout.epn
+        # Planning reserves one temporary slot per local expert.
+        B = epn
         w13 = layer.w13_weight
-        self.E, self.H, self.F, self.epn, self.B = E, H, F, epn, B
+        self.E, self.H, self.F, self.epn = E, H, F, epn
         self._specs = layout.specs
 
         shared = _SharedSlots.get(layout, rank, dev, cache_layers=cache_layer_count)
@@ -371,8 +361,7 @@ class _LayerWeightState:
         self._w2_src = layer.w2_weight
         self._published = False
         self._layer = layer
-        # persistent per-layer expert cache (FreeBalance-style reuse): one cache
-        # chunk per payload spec (bf16 carriers, like the slots themselves)
+        # Each layer has a private cache slice even when its slots are shared.
         self.cache_layer_index = cache_layer_index
         self.caches = dict(shared.get("cache") or {})
         self.cache_experts = [-1] * max(_CACHED_EXPERT_COUNT, 1)
@@ -629,7 +618,7 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
 # Join before GEMM1 in dispatch mode, or after Home GEMM1 in dispatch|home_gemm1 mode.
 _PREFETCH_OVERLAP = envs.MOONEP_PREFETCH_SIDE_STREAM_OVERLAP
 
-_PF: dict = {"stream": None, "done": False, "cur_key": None}
+_PF: dict = {"stream": None, "cur_key": None}
 
 
 class _SlotPrefetchReady(NamedTuple):
@@ -645,40 +634,6 @@ class _SlotPrefetchReady(NamedTuple):
 def select_prefetch_layer(layer) -> None:
     """Select the weight owner at the actual MoE call, including wrapped models."""
     _PF["cur_key"] = id(layer.w13_weight)
-
-
-def maybe_install_pf_stream(decoder_layers: Iterable[torch.nn.Module]) -> None:
-    """Record the current layer for the prefetch callback that runs after Planning."""
-    if _PREFETCH_OVERLAP == "none" or _PF["done"]:
-        return
-    from vllm.distributed.parallel_state import get_ep_group
-
-    from vllm_ascend.ascend_config import get_ascend_config
-
-    if not get_ascend_config().enable_moonep:
-        return
-    if get_ep_group().world_size <= 1:
-        return
-    try:
-        layers = list(decoder_layers)
-        if not layers:
-            return
-
-        def _pre(blk, args, kwargs):
-            try:
-                experts = getattr(getattr(blk, "mlp", None), "experts", None)
-                experts = getattr(experts, "routed_experts", experts)
-                if experts is not None:
-                    _PF["cur_key"] = id(experts.w13_weight)
-            except Exception:  # noqa: BLE001 - Layer discovery must not interrupt inference.
-                pass
-            return None
-
-        for blk in layers:
-            blk.register_forward_pre_hook(_pre, with_kwargs=True)
-        _PF["done"] = True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to register MoonEP prefetch layer hooks: %s", exc)
 
 
 def _prepare_slot_cache(state, plan):
@@ -723,9 +678,9 @@ def _apply_slot_cache_updates(
             state.cache_experts[cache_index] = expert_id
 
 
-def udma_prefetch_overlap_requested(use_udma: bool, slot_mode: bool) -> bool:
-    """Use the existing side-stream switch; no independent transport toggle."""
-    return bool(use_udma and slot_mode and _PREFETCH_OVERLAP != "none")
+def udma_prefetch_overlap_requested(use_udma: bool) -> bool:
+    """Only overlapping UDMA transfers require a dedicated prefetch queue."""
+    return use_udma and _PREFETCH_OVERLAP != "none"
 
 
 def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState | None]):
@@ -738,11 +693,7 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
     def _after(plan):
         ctx = buffer._require_ctx()
         # Overlapped UDMA prefetch must use a dedicated queue.
-        if (
-            _PREFETCH_OVERLAP != "none"
-            and ctx.get("_prefetch_use_udma", False)
-            and not ctx.get("udma_prefetch_overlap_ready", False)
-        ):
+        if _PREFETCH_OVERLAP != "none" and ctx["use_udma"] and not ctx.get("udma_prefetch_overlap_ready", False):
             raise RuntimeError("UDMA prefetch overlap requires dedicated QP initialization")
         try:
             key = _PF.get("cur_key")
@@ -773,11 +724,11 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
                 skip_prefetch=skip_prefetch,
                 completion_event=side.record_event(),
             )
-        except Exception as exc:  # noqa: BLE001 - keep the MTE fallback
-            if ctx.get("_prefetch_use_udma", False):
-                # A partial issue cannot safely fall back and submit again.
-                raise RuntimeError("UDMA side-stream prefetch failed") from exc
-            logger.warning_once("MoonEP side-stream prefetch failed: %s", exc)
+        except Exception as exc:
+            # Some projections may already be in flight. Retrying on the main
+            # stream could write the same slots without a completion event.
+            transport = "UDMA" if ctx["use_udma"] else "MTE"
+            raise RuntimeError(f"{transport} side-stream prefetch failed") from exc
 
     return _after
 

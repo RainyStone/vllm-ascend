@@ -20,10 +20,6 @@ from .buffer_c import (
 )
 
 
-def _env_udma_enabled() -> bool:
-    return os.environ.get("ASCEND_MOONEP_USE_UDMA", "0").strip().lower() in ("1", "true", "yes", "on")
-
-
 def default_shmem_ip_port(master_addr: str, master_port: int) -> str:
     """Use the port after the torchrun rendezvous port for the separate SHMEM config store."""
     return f"tcp://{master_addr}:{int(master_port) + 1}"
@@ -53,14 +49,10 @@ class ShmemRuntime:
     _poisoned = False
 
     @classmethod
-    def _check_init_preconditions(
-        cls, enable_udma: bool | None, qp_count: int, prefetch_overlap: bool
-    ) -> tuple[bool, bool]:
-        """Return the effective UDMA setting and whether initialization is complete."""
+    def _check_init_preconditions(cls, enable_udma: bool, qp_count: int, prefetch_overlap: bool) -> bool:
+        """Validate the requested transport and report whether SHMEM is already initialized."""
         if cls._poisoned:
             raise RuntimeError("shmem runtime is poisoned by a prior finalize failure; reinitialization is forbidden")
-        if enable_udma is None:
-            enable_udma = _env_udma_enabled()
         if prefetch_overlap:
             if not enable_udma:
                 raise ValueError("prefetch_overlap requires enable_udma=True")
@@ -68,7 +60,7 @@ class ShmemRuntime:
         already_initialized = cls._initialized
         if already_initialized and prefetch_overlap:
             cls.require_udma_prefetch_overlap(qp_count)
-        return enable_udma, already_initialized
+        return already_initialized
 
     @classmethod
     def init_with_buffer(
@@ -78,7 +70,7 @@ class ShmemRuntime:
         uid_bytes=None,
         tail_bytes: int = 0,
         ip_port: str | None = None,
-        enable_udma: bool | None = None,
+        enable_udma: bool = False,
         qp_count: int = 0,
         prefetch_overlap: bool = False,
     ) -> None:
@@ -88,8 +80,7 @@ class ShmemRuntime:
         Pass ip_port to use a shared config store instead. Construct every
         Buffer before this call so the registry includes all allocations.
         """
-        enable_udma, already_initialized = cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap)
-        if already_initialized:
+        if cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap):
             return
         if enable_udma and not qp_count:
             qp_count = 2
@@ -158,7 +149,7 @@ class ShmemRuntime:
         tail_bytes: int = 0,
         rank: int | None = None,
         world_size: int | None = None,
-        enable_udma: bool | None = None,
+        enable_udma: bool = False,
         qp_count: int = 0,
         prefetch_overlap: bool = False,
     ) -> None:
@@ -168,8 +159,7 @@ class ShmemRuntime:
         Multi-node torchrun jobs can infer it from MASTER_ADDR and MASTER_PORT.
         Supply both rank and world_size to initialize without a process group.
         """
-        enable_udma, already_initialized = cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap)
-        if already_initialized:
+        if cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap):
             return
         if ip_port is None:
             ip_port = _env_shmem_ip_port()

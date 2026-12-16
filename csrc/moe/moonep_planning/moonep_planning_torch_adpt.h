@@ -39,7 +39,6 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
-    bool use_udma,
     const c10::optional<torch::Tensor>& local_counts);
 
 }  // namespace ascend_moonep::ops

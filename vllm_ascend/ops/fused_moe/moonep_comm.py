@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import ipaddress
 import threading
-from collections.abc import Iterator
 from dataclasses import dataclass
 
 import torch
@@ -71,19 +70,6 @@ class MoonEPCombineMetadata:
 # Collective SHMEM initialization needs the full set of descriptors up front.
 _moonep_layer_registry: list[dict] = []
 _registry_lock = threading.Lock()
-
-
-def iter_prefetch_layers(model) -> Iterator[torch.nn.Module]:
-    """Defer decoder traversal until prefetch hook installation is enabled."""
-    for path in ("model.layers", "layers", "transformer.layers", "model.model.layers"):
-        obj = model
-        for part in path.split("."):
-            obj = getattr(obj, part, None)
-            if obj is None:
-                break
-        if obj is not None and len(obj):
-            yield from obj
-            return
 
 
 def _moonep_pool_capacities(s_max: int, cost_per_token: int) -> list[int]:
@@ -304,7 +290,7 @@ class _MoonEPRuntime:
     def _initialize_locked(self):
         # Initialize the native MoonEP package only when the runtime is selected.
         from vllm_ascend.moonep import Buffer, ShmemRuntime
-        from vllm_ascend.ops.fused_moe.moonep_weight_manager import _build_slot_states, resolve_slot_count
+        from vllm_ascend.ops.fused_moe.moonep_weight_manager import _build_slot_states
 
         if ShmemRuntime.is_initialized():
             raise RuntimeError("MoonEP: ShmemRuntime already initialized outside the MoonEP runtime.")
@@ -317,7 +303,6 @@ class _MoonEPRuntime:
         if capacity is None or capacity <= 0:
             raise RuntimeError("MoonEP: token capacity S was not configured (set_moonep_tokens_capacity).")
         # Fix the transport once before creating Buffers and SHMEM contexts.
-        # Planning remains native; the other three stages must match this choice.
         use_udma = envs.MOONEP_TRANSPORT_TYPE == "udma"
 
         keys = sorted(_registry_keys())
@@ -341,8 +326,7 @@ class _MoonEPRuntime:
             if H % 16 != 0:
                 raise ValueError(f"MoonEP: combine requires H % 16 == 0, got H={H}.")
             if K * H * capacity >= 2**31:
-                raise ValueError("MoonEP: S*K exceeds the planning int32 range.")
-            # The per-rank Slot count is bounded by the local expert count.
+                raise ValueError("MoonEP requires S*K*H < 2^31.")
             capacities = _moonep_pool_capacities(int(capacity), cost_per_token=K * H * 2)
             self._buffers[(E, K, H)] = Buffer.create_capacity_pool(
                 capacities,
@@ -350,7 +334,6 @@ class _MoonEPRuntime:
                 K,
                 E,
                 R,
-                B=resolve_slot_count(E // R),
                 group=group,
                 explicitly_destroy=True,
                 use_udma=use_udma,
@@ -383,7 +366,7 @@ class _MoonEPRuntime:
 
         from vllm_ascend.ops.fused_moe.moonep_weight_manager import udma_prefetch_overlap_requested
 
-        prefetch_overlap = udma_prefetch_overlap_requested(use_udma, True)
+        prefetch_overlap = udma_prefetch_overlap_requested(use_udma)
         if prefetch_overlap:
             ShmemRuntime.validate_udma_prefetch_overlap()
         if not ShmemRuntime.is_initialized():
@@ -423,28 +406,23 @@ class _MoonEPRuntime:
 
     def _validate_buffer_backends(self, use_udma: bool, *, prefetch_overlap_ready: bool) -> None:
         """Record queue readiness and check the effective transport of each pooled buffer."""
-        expected_backends = {
-            "planning": False,
-            "dispatch": use_udma,
-            "combine": use_udma,
-            "prefetch": use_udma,
-        }
+        transport = "udma" if use_udma else "mte"
         for (experts, topk, hidden), pool in self._buffers.items():
             for cap, buffer in pool.items():
                 ctx = buffer._require_ctx()
                 ctx["udma_prefetch_overlap_ready"] = prefetch_overlap_ready
-                actual = {name: bool(ctx[f"_{name}_use_udma"]) for name in expected_backends}
-                if actual != expected_backends:
-                    raise RuntimeError(f"MoonEP backend mismatch: requested={expected_backends}, effective={actual}")
-                backends = " ".join(f"{name}={'udma' if enabled else 'mte'}" for name, enabled in actual.items())
+                if ctx["use_udma"] != use_udma:
+                    raise RuntimeError("MoonEP Buffer transport does not match SHMEM initialization")
                 logger.info(
-                    "[moonep-backend r%s] E=%s K=%s H=%s S=%s %s",
+                    "[moonep-backend r%s] E=%s K=%s H=%s S=%s planning=mte dispatch=%s combine=%s prefetch=%s",
                     get_ep_group().rank_in_group,
                     experts,
                     topk,
                     hidden,
                     cap,
-                    backends,
+                    transport,
+                    transport,
+                    transport,
                 )
 
 
@@ -548,6 +526,10 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
                 "MoonEP dispatch cannot run inside captured graphs; "
                 "run with --enforce-eager (or disable graph capture) when enable_moonep is on."
             )
+        if token_dispatch_input.routing.apply_router_weight_on_input:
+            raise NotImplementedError(
+                "MoonEP applies routing weights at Combine and does not support apply_router_weight_on_input"
+            )
         hidden_states = token_dispatch_input.hidden_states
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
@@ -573,18 +555,13 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         hidden_c = pads["hidden"][:capacity]
         topk_c = pads["topk"][:capacity]
         dispatch_route_weights = None
-        send_dispatch_weights = (
-            not buffer._require_ctx()["planning_skips_source_dup"]
-            or token_dispatch_input.routing.apply_router_weight_on_input
-        )
-        if send_dispatch_weights:
+        if not buffer._require_ctx()["planning_skips_source_dup"]:
             if "route" not in pads:
                 pads["route"] = torch.zeros_like(pads["topk"], dtype=torch.float32)
             dispatch_route_weights = pads["route"][:capacity]
             dispatch_route_weights[:T].copy_(topk_weights)
         if hidden_states.dtype != torch.bfloat16:
             hidden_states = hidden_states.to(torch.bfloat16)
-        # copy_ casts on the device: no per-call .to() temporaries.
         if not use_mxfp8:
             hidden_c[:T].copy_(hidden_states)
         topk_c[:T].copy_(topk_ids)
@@ -603,10 +580,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
                 zero_copy=True,
             )
         else:
-            # zero_copy=True returns a view of the symmetric shard the dispatch
-            # kernel already wrote, so the MLP reads it in place and the
-            # library's full-shard copy-out (402 MB/layer) disappears.  The
-            # GMM2 may reuse the shard after GMM1 finishes reading on this stream.
+            # GMM1 consumes the symmetric shard in place. GMM2 may reuse it on the same stream.
             h_nvs, _, _, plan = buffer.dispatch(
                 hidden_c,
                 dispatch_route_weights,

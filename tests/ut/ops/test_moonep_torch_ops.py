@@ -212,15 +212,25 @@ class CaptureMoonEPOps(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("udma", [False, True])
-def test_launchers_use_registered_schemas(native_ops, monkeypatch, udma):
-    for stage in ("DISPATCH", "PREFETCH"):
-        monkeypatch.setenv(f"ASCEND_MOONEP_{stage}_USE_UDMA", str(int(udma)))
+def test_launchers_use_registered_schemas(native_ops, udma):
+    from vllm_ascend.moonep.ops import DispatchOp, PrefetchOp
+
     ids = torch.zeros(1, dtype=torch.int32)
     hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
     sync = torch.zeros(8, dtype=torch.uint8)
     plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
     ctx = dict(
-        hidden_buf=hidden, dispatch_sync_buffer=sync, S=1, K=1, R=1, rank=0, num_valid_tokens=1, _dispatch_use_udma=udma
+        hidden_buf=hidden,
+        dispatch_sync_buffer=sync,
+        S=1,
+        K=1,
+        H=1,
+        R=1,
+        E=1,
+        B=1,
+        rank=0,
+        num_valid_tokens=1,
+        use_udma=udma,
     )
     home = hidden.reshape(1, 1, 1)
     slots = torch.empty_like(home)
@@ -228,15 +238,16 @@ def test_launchers_use_registered_schemas(native_ops, monkeypatch, udma):
         launchers.launch_planning_op(
             ids, ids, ids, ids, ids, ids, ids, ids, 128, 64, 1, 1, 1, 1, 1, 1, 8, 0, 1, local_counts=None
         )
-        launchers.launch_dispatch_op(hidden, None, ids, ids, ids, ids, hidden, None, sync, 1, 1, 1, 1, 1, 0)
+        DispatchOp().compute(ctx, hidden, None, plan)
         launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, hidden if udma else None, None, plan)
-        assert launchers.launch_prefetch(home, slots, ids) is slots
+        assert PrefetchOp().compute(ctx, home, slots, ids) is slots
     assert [call[0] for call in capture.calls] == [
         native_ops.moonep_planning.default,
         native_ops.moonep_dispatch.default,
         native_ops.moonep_dispatch.mxfp8,
         native_ops.moonep_prefetch.default,
     ]
+    assert [arg.name for arg in native_ops.moonep_planning.default._schema.arguments][-2:] == ["ranks", "local_counts"]
     assert all(args[-1] is udma for _, args in capture.calls[1:])
 
 
@@ -253,10 +264,10 @@ def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
     stream = Mock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda device: stream)
     with CaptureMoonEPOps() as capture:
-        monkeypatch.setenv("ASCEND_MOONEP_COMBINE_USE_UDMA", "0")
+        ctx["use_udma"] = False
         stage.compute_weighted(ctx, hidden, plan, weights)
         assert stage._local_workspace is None
-        monkeypatch.setenv("ASCEND_MOONEP_COMBINE_USE_UDMA", "1")
+        ctx["use_udma"] = True
         for tokens in (4, 8, 4):
             ctx.update(S=tokens, num_valid_tokens=tokens)
             stage.compute_weighted(ctx, hidden, plan, weights)
@@ -270,3 +281,26 @@ def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
     stream.synchronize.assert_called_once()
     stage.destroy()
     assert stage._local_workspace is None
+
+
+@pytest.mark.parametrize("ranks, use_udma", [(2, False), (8, True)])
+def test_buffer_transport_and_slots(native_ops, monkeypatch, ranks, use_udma):
+    from vllm_ascend.moonep import api
+
+    def allocate(shape, dtype, device):
+        tensor = torch.zeros(shape, dtype=dtype)
+        tensor._vmm_allocation = SimpleNamespace(size=tensor.nbytes)
+        return tensor
+
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: SimpleNamespace(name="Ascend950"))
+    monkeypatch.setattr(api, "_is_ascend950", lambda *_: True)
+    monkeypatch.setattr(api, "create_vmm_physical", allocate)
+    monkeypatch.setattr(api, "PlanningOp", lambda _: SimpleNamespace(allocation_bytes=128))
+    monkeypatch.setattr(api, "planning_workspace_sizes", lambda *_: (16, 128))
+    monkeypatch.setattr(api, "_log_context_buffer_size", lambda _: None)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda size, dtype, device: empty(size, dtype=dtype))
+    ctx = api._create_context(32, 128, 2, 256, ranks, num_sms=8, group=None, rank=0, use_udma=use_udma)
+    assert ctx["B"] == 256 // ranks
+    assert ctx["use_udma"] is use_udma

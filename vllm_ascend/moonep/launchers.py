@@ -1,13 +1,6 @@
 """Launch the registered MoonEP operators and expose stage-level entry points."""
 
-import os
-
 import torch
-
-
-def _env_use_udma(name: str) -> bool:
-    key = f"ASCEND_MOONEP_{name.upper()}_USE_UDMA"
-    return os.environ.get(key, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def planning_workspace_sizes(
@@ -80,7 +73,6 @@ def launch_planning_op(
         core_num,
         rank,
         world_size,
-        _env_use_udma("planning"),
         local_counts,
     )
 
@@ -101,6 +93,8 @@ def launch_dispatch_op(
     num_topk: int,
     world_size: int,
     rank: int,
+    *,
+    use_udma: bool,
 ) -> None:
     torch.ops._C_ascend.moonep_dispatch.default(
         hidden_sh,
@@ -118,7 +112,7 @@ def launch_dispatch_op(
         num_topk,
         world_size,
         rank,
-        _env_use_udma("dispatch"),
+        use_udma,
     )
 
 
@@ -159,7 +153,7 @@ def launch_fused_mxfp8_dispatch(
         int(ctx["K"]),
         int(ctx["R"]),
         int(ctx["rank"]),
-        bool(ctx["_dispatch_use_udma"]),
+        ctx["use_udma"],
     )
 
 
@@ -167,6 +161,8 @@ def launch_prefetch(
     remote_expert: torch.Tensor,
     prefetch_buffers: torch.Tensor,
     experts_to_copy: torch.Tensor,
+    *,
+    use_udma: bool,
 ) -> torch.Tensor:
     """Prefetch selected expert weights into the provided Slot tensor."""
     assert remote_expert.dtype == torch.bfloat16
@@ -180,6 +176,4 @@ def launch_prefetch(
     assert prefetch_buffers.shape[0] == experts_to_copy.numel()
     assert remote_expert.shape[1:] == prefetch_buffers.shape[1:]
 
-    return torch.ops._C_ascend.moonep_prefetch(
-        remote_expert, prefetch_buffers, experts_to_copy, _env_use_udma("prefetch")
-    )
+    return torch.ops._C_ascend.moonep_prefetch(remote_expert, prefetch_buffers, experts_to_copy, use_udma)

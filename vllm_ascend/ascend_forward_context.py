@@ -344,27 +344,15 @@ def get_standard_mc2_capacity(tp_size: int):
     return min(capacity, _MC2_TOKENS_PER_RANK_LIMIT * tp_size)
 
 
-# MoonEP dispatch capacity (S): the static per-rank token capacity of the
-# ascend-moonep Buffer. Set from the scheduler's max_num_batched_tokens so that
-# every per-step MoE call fits inside the pre-allocated symmetric memory.
 _moonep_tokens_capacity: int | None = None
 
 
 def set_moonep_tokens_capacity(vllm_config) -> None:
-    """Set the MoonEP static per-rank token capacity S.
-
-    Steps never exceed ``max_num_batched_tokens`` (the scheduler batches one
-    step at a time), so sizing the symmetric buffers to that value guarantees
-    dispatch never overflows, at the cost of a per-rank symmetric footprint of
-    O(S*K*H). Only meaningful when ``enable_moonep`` is on.
-    """
+    """Size symmetric buffers for the larger of the scheduler and configured capture limits."""
     global _moonep_tokens_capacity
     if _moonep_tokens_capacity is not None:
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    # Decode / profile / capture steps may run with more tokens than the
-    # scheduler batch cap when prefill chunking is off; cover the graph
-    # capture sizes as well.
     if vllm_config.compilation_config.cudagraph_capture_sizes:
         max_num_tokens = max(max_num_tokens, vllm_config.compilation_config.max_cudagraph_capture_size)
     _moonep_tokens_capacity = int(max_num_tokens)

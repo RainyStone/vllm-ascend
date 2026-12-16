@@ -31,6 +31,8 @@ loads, each rank publishes its local expert weights in shared memory
   must be divisible by the EP size. Disable mixed placement and
   [expert parallelism load balancing (EPLB)](expert_parallelism_load_balancer.md).
 - Use unsplit per-layer expert weights without expert bias or MoE LoRA.
+  MoonEP applies routing weights when combining expert outputs. Models
+  that require `apply_router_weight_on_input=True` are unsupported.
   Supported paths include BF16 and W4A8MXFP. The latter uses MXFP8
   dispatch with E4M3 activations and one E8M0 scale per 32 values.
 - The top-k value must be at most 16 and the hidden size must be a
@@ -98,7 +100,6 @@ starting the server.
 | `MOONEP_TRANSPORT_TYPE` | `mte` | Select `mte` or `udma` for Dispatch, Combine and Prefetch. Planning always uses MTE. |
 | `MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED` | `0` | Set to `1` to send a token's activation once when multiple routes share a destination rank. The receiver expands the rows before expert computation. |
 | `MOONEP_PREFETCH_SIDE_STREAM_OVERLAP` | `dispatch` | Use `none` for serial prefetch or `dispatch` to overlap with Dispatch. See below to extend the overlap. |
-| `MOONEP_REDUNDANT_EXPERT_SLOT_COUNT` | Local expert count | Integer from 1 to the local expert count. Reserves this many slots per rank for remote experts. |
 | `MOONEP_CACHED_REDUNDANT_EXPERT_COUNT` | `0` | Nonnegative integer. A positive value caches remote experts across steps. Keep this at `0` for overlap with the first home matrix multiplication. |
 | `MOONEP_SHMEM_BOOTSTRAP_TYPE` | `ipport` | Use the data-parallel master address and a port (`ipport`) or exchange a unique ID (`uid`). |
 | `MOONEP_SHMEM_BOOTSTRAP_PORT` | `28765` | Choose a free TCP port on the data-parallel master for `ipport`. For multiple nodes, set `--data-parallel-address` to an address reachable from all nodes. |
@@ -107,6 +108,10 @@ To overlap prefetch with both Dispatch and the first grouped matrix
 multiplication for home experts, set
 `MOONEP_PREFETCH_SIDE_STREAM_OVERLAP='dispatch|home_gemm1'`. Quote the
 value in the shell and keep `MOONEP_CACHED_REDUNDANT_EXPERT_COUNT=0`.
+
+Planning chooses its synchronization algorithm automatically. To override
+the barrier before gathering expert loads, set `MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE`
+to `pull` or `push` on every EP rank before startup. The default is `auto`.
 
 ### Buffer sizing
 
@@ -129,5 +134,5 @@ allocation. Actual token counts determine how many rows the experts process.
   and synchronization work.
 - For UDMA with prefetch overlap, the runtime needs a dedicated prefetch
   queue pair. Small MXFP8 scale transfers can still use MTE.
-- If memory is tight, reduce the slot count or disable the remote expert
-  cache. Fewer slots limit how many remote experts a rank can serve at once.
+- Each rank reserves one temporary slot per local routed expert. To save
+  memory, keep the optional persistent expert cache disabled.

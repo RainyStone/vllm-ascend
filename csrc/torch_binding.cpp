@@ -3344,7 +3344,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
                 "Tensor(d!) dup_groups, Tensor(e!) dup_loffs, Tensor(f!) dup_counts, Tensor(g!) local_workspace, "
                 "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
-                "int experts, int max_routes, int slots, int cores, int rank, int ranks, bool use_udma, "
+                "int experts, int max_routes, int slots, int cores, int rank, int ranks, "
                 "Tensor(h!)? local_counts=None) -> ()");
     ops.impl("moonep_planning", torch::kPrivateUse1, &ascend_moonep::ops::Planning);
 

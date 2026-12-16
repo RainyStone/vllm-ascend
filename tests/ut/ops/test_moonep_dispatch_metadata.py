@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,20 +8,13 @@ import pytest
 import torch
 from vllm.forward_context import override_forward_context
 
-from vllm_ascend.ops.fused_moe import moonep_comm
+from vllm_ascend.ops.fused_moe import moonep_comm, moonep_weight_manager
 
 
 @pytest.mark.parametrize("use_mxfp8", [False, True], ids=["bf16", "mxfp8"])
-@pytest.mark.parametrize(
-    ("capabilities", "weight_on_input", "send_weights"),
-    [
-        ({"planning_skips_source_dup": True}, False, False),
-        ({"planning_skips_source_dup": True}, True, True),
-        ({"planning_skips_source_dup": False}, False, True),
-    ],
-    ids=["no-dedup", "input-weighting", "dedup"],
-)
-def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_on_input, send_weights):
+@pytest.mark.parametrize("send_weights", [False, True], ids=["no-dedup", "dedup"])
+def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, send_weights):
+    capabilities = {"planning_skips_source_dup": not send_weights}
     expected_counts = torch.tensor([3, 0, 4], dtype=torch.int64)
     cu = torch.tensor([0, 0, 3, 3, 7], dtype=torch.int32)
     plan = SimpleNamespace(local_counts=expected_counts)
@@ -59,7 +53,7 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
         topk_weights=original_weights,
         topk_ids=topk,
         quant=SimpleNamespace(quant_type=object()),
-        routing=SimpleNamespace(apply_router_weight_on_input=weight_on_input),
+        routing=SimpleNamespace(apply_router_weight_on_input=False),
     )
     out = dispatcher.token_dispatch(inputs)
     selected, skipped = (dispatch_mxfp8, dispatch) if use_mxfp8 else (dispatch, dispatch_mxfp8)
@@ -159,7 +153,7 @@ def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, se
         "K": top_k,
         "E": 4,
         "NvS": capacity * top_k,
-        "_dispatch_use_udma": use_udma,
+        "use_udma": use_udma,
         "hidden_buf": storage,
         "hidden_buf_local": storage,
         "rank": 0,
@@ -176,7 +170,6 @@ def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, se
         _reused_plan_outputs=lambda _: (plan, prefix),
     )
     monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: True)
-    monkeypatch.setattr(launchers, "_env_use_udma", lambda _: use_udma)
     monkeypatch.setattr(planning, "run_dispatch_planning", Mock())
     launch_fused = Mock()
     monkeypatch.setattr(launchers, "launch_fused_mxfp8_dispatch", launch_fused)
@@ -212,3 +205,112 @@ def test_mxfp8_transport_requires_fused_dispatch(monkeypatch):
     monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: False)
     with pytest.raises(RuntimeError, match="fused Dispatch support"):
         Mxfp8Transport(SimpleNamespace())
+
+
+def test_moonep_rejects_input_weighting_before_planning(monkeypatch):
+    monkeypatch.setattr(moonep_comm, "_EXTRA_CTX", SimpleNamespace(capturing=False))
+    dispatcher = object.__new__(moonep_comm.TokenDispatcherWithMoonEP)
+    dispatcher.top_k = 1
+    inputs = SimpleNamespace(routing=SimpleNamespace(apply_router_weight_on_input=True))
+    with pytest.raises(NotImplementedError, match="apply_router_weight_on_input"):
+        dispatcher.token_dispatch(inputs)
+
+
+@pytest.mark.parametrize("mode", ["none", "dispatch", "dispatch|home_gemm1"])
+@pytest.mark.parametrize("use_udma", [False, True])
+def test_prefetch_queue_requirement(monkeypatch, mode, use_udma):
+    monkeypatch.setattr(moonep_weight_manager, "_PREFETCH_OVERLAP", mode)
+    assert moonep_weight_manager.udma_prefetch_overlap_requested(use_udma) == (use_udma and mode != "none")
+
+
+@pytest.fixture
+def prefetch_streams(monkeypatch):
+    import torch_npu
+
+    main, side = Mock(), Mock()
+    monkeypatch.setattr(torch_npu.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(torch_npu.npu, "stream", lambda stream: nullcontext(stream))
+    monkeypatch.setattr(moonep_weight_manager, "_PF", {"stream": side, "cur_key": None})
+    monkeypatch.setattr(moonep_weight_manager, "_PREFETCH_OVERLAP", "dispatch")
+    monkeypatch.setattr(moonep_weight_manager, "_CACHED_EXPERT_COUNT", 0)
+    return main, side
+
+
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
+def test_prefetch_failure_aborts_dispatch(prefetch_streams, use_udma):
+    _, side = prefetch_streams
+    ctx = {"use_udma": use_udma, "udma_prefetch_overlap_ready": True}
+    layer = SimpleNamespace(w13_weight=object())
+    state = SimpleNamespace(prefetch_views=lambda: ["w13", "w2"])
+    moonep_weight_manager.select_prefetch_layer(layer)
+    buffer = SimpleNamespace(
+        _require_ctx=lambda: ctx, prefetch_projections=Mock(side_effect=RuntimeError("partial GET"))
+    )
+    hook = moonep_weight_manager._pf_stream_hook(buffer, {id(layer.w13_weight): state}.get)
+    with pytest.raises(RuntimeError, match="side-stream prefetch failed") as exc:
+        hook(object())
+    assert str(exc.value.__cause__) == "partial GET"
+    buffer.prefetch_projections.assert_called_once()
+    side.record_event.assert_not_called()
+    assert "slot_prefetch_ready" not in ctx
+
+
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
+def test_prefetch_uses_current_layer_and_joins_before_mlp(monkeypatch, prefetch_streams, use_udma):
+    from vllm_ascend.moonep.planning import run_dispatch_planning
+    from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+
+    main, side = prefetch_streams
+    ctx = {"use_udma": use_udma, "udma_prefetch_overlap_ready": True, "kernels": {"planning": Mock()}}
+    buffer = SimpleNamespace(_require_ctx=lambda: ctx, prefetch_projections=Mock(), combine_output=None)
+    layers = [SimpleNamespace(w13_weight=object()) for _ in range(2)]
+    states = {id(layer.w13_weight): Mock() for layer in layers}
+    plan = object()
+    monkeypatch.setattr(moonep_weight_manager, "_EXTRA_CTX", SimpleNamespace(capturing=False))
+    mlp_input = MoEMlpComputeInput(
+        hidden_states=torch.empty(1, 16),
+        group_list=torch.ones(1),
+        group_list_type=1,
+        dynamic_scale=None,
+        topk_scales=None,
+        weights=None,
+        quant=None,
+        fusion=False,
+        layer=layers[1],
+    )
+    monkeypatch.setattr(moonep_weight_manager, "build_mlp_compute_input", lambda **kw: mlp_input)
+
+    def apply_mlp(inputs, *args, **kwargs):
+        main.wait_event.assert_called_once_with(side.record_event.return_value)
+        assert inputs.weights is state.compute_weights.return_value
+        return "rows", None
+
+    monkeypatch.setattr(moonep_weight_manager, "apply_slot_mlp", apply_mlp)
+    ctx["after_planning_hook"] = moonep_weight_manager._pf_stream_hook(buffer, states.get)
+    for layer in layers:
+        moonep_weight_manager.select_prefetch_layer(layer)
+    state = states[id(layers[1].w13_weight)]
+    run_dispatch_planning(ctx, None, None, plan)
+    side.wait_event.assert_called_once_with(main.record_event.return_value)
+    main.wait_event.assert_not_called()
+    result = moonep_weight_manager.run_slot_forward(
+        state=state,
+        lookup_slot_state=states.get,
+        buffer=buffer,
+        plan=plan,
+        token_dispatch_output=None,
+        fused_experts_input=None,
+        use_fusion_ops=None,
+        quant_method=object(),
+    )
+    assert result == ("rows", None)
+    buffer.prefetch_projections.assert_called_once_with(plan=plan, projections=state.prefetch_views.return_value)
+    assert "slot_prefetch_ready" not in ctx
+
+
+def test_rejects_mismatched_local_weight_count_before_allocating_slots(monkeypatch):
+    layer = object()
+    monkeypatch.setattr(moonep_weight_manager, "_layer_weight_layout", lambda *_: SimpleNamespace(epn=16))
+    entries = [{"layer": layer, "E": 256, "H": 128, "nle": 32}]
+    with pytest.raises(ValueError, match="expected 32 local experts, got 16"):
+        moonep_weight_manager._build_slot_states(entries, rank=0, dev=0)
