@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """One local BF16 copy/zero kernel; communication ordering stays in Buffer."""
+
 from __future__ import annotations
 
 import torch
@@ -47,8 +48,7 @@ def publish_geometry(source, destination, row_counts=None):
 def require_linear_storage(get_format, *tensors):
     """Raw DMA must not interpret an NZ/blocked storage as a dense matrix."""
     if any(
-        get_format(tensor) not in LINEAR_NPU_FORMATS
-        for tensor in tensors if tensor is not None and tensor.numel() != 0
+        get_format(tensor) not in LINEAR_NPU_FORMATS for tensor in tensors if tensor is not None and tensor.numel() != 0
     ):
         raise ValueError("Fused publish requires linear NPU storage; blocked formats are unsupported")
 

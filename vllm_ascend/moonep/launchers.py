@@ -6,8 +6,8 @@ import torch
 
 
 def _env_use_udma(name: str) -> bool:
-    key = f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'
-    return os.environ.get(key, '0').strip().lower() in ('1', 'true', 'yes', 'on')
+    key = f"ASCEND_MOONEP_{name.upper()}_USE_UDMA"
+    return os.environ.get(key, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def planning_workspace_sizes(
@@ -80,7 +80,7 @@ def launch_planning_op(
         core_num,
         rank,
         world_size,
-        _env_use_udma('planning'),
+        _env_use_udma("planning"),
         local_counts,
     )
 
@@ -118,7 +118,7 @@ def launch_dispatch_op(
         num_topk,
         world_size,
         rank,
-        _env_use_udma('dispatch'),
+        _env_use_udma("dispatch"),
     )
 
 
@@ -128,16 +128,38 @@ def fused_mxfp8_dispatch_available() -> bool:
 
 
 def launch_fused_mxfp8_dispatch(
-    ctx, activation, input_scales, output, output_scales, row_bound,
-    packed_input, route_weights, plan,
+    ctx,
+    activation,
+    input_scales,
+    output,
+    output_scales,
+    row_bound,
+    packed_input,
+    route_weights,
+    plan,
 ) -> None:
     weights_buf = ctx["weights_buf"].view(torch.float32) if route_weights is not None else None
     torch.ops._C_ascend.moonep_dispatch.mxfp8(
-        activation, input_scales, output, output_scales, row_bound, packed_input, route_weights,
-        plan.dst, plan.dup_groups, plan.dup_loffs, plan.dup_counts,
-        ctx["hidden_buf"], weights_buf, ctx["dispatch_sync_buffer"],
-        int(ctx["S"]), int(ctx["num_valid_tokens"]), int(ctx["K"]),
-        int(ctx["R"]), int(ctx["rank"]), bool(ctx["_dispatch_use_udma"]),
+        activation,
+        input_scales,
+        output,
+        output_scales,
+        row_bound,
+        packed_input,
+        route_weights,
+        plan.dst,
+        plan.dup_groups,
+        plan.dup_loffs,
+        plan.dup_counts,
+        ctx["hidden_buf"],
+        weights_buf,
+        ctx["dispatch_sync_buffer"],
+        int(ctx["S"]),
+        int(ctx["num_valid_tokens"]),
+        int(ctx["K"]),
+        int(ctx["R"]),
+        int(ctx["rank"]),
+        bool(ctx["_dispatch_use_udma"]),
     )
 
 

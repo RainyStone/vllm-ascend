@@ -72,24 +72,22 @@ def allocate_planning_outputs(ctx: dict):
     The plan-owned dedup tensors are allocated here; the Ascend Planning kernel
     materializes their compact prefixes together with ``dup_counts``.
     """
-    E = ctx['E']
-    B = ctx.get('B', 0)
-    S = ctx['S']
-    K = ctx['K']
+    E = ctx["E"]
+    B = ctx.get("B", 0)
+    S = ctx["S"]
+    K = ctx["K"]
     N = S * K
-    NvS = ctx['NvS']
-    dev = ctx['weights_buf'].device
+    NvS = ctx["NvS"]
+    dev = ctx["weights_buf"].device
 
     # Over-allocate output tensors to a multiple of 4 and then slice, avoiding
     # an out-of-bounds full-vector write at the tail (returned shapes unchanged).
     dst = torch.empty(_round4(N), dtype=torch.int32, device=dev)[:N]
-    cu_seqlens = torch.empty(_round4(E + B), dtype=torch.int32, device=dev)[:E + B]
-    experts_to_copy = torch.empty(_round4(ctx['R'] * B), dtype=torch.int32, device=dev)[
-        :ctx['R'] * B
-    ].view(ctx['R'], B)
-    dup_groups = torch.empty(
-        _round4(NvS * 3), dtype=torch.int32, device=dev
-    )[:NvS * 3].view(NvS, 3)
+    cu_seqlens = torch.empty(_round4(E + B), dtype=torch.int32, device=dev)[: E + B]
+    experts_to_copy = torch.empty(_round4(ctx["R"] * B), dtype=torch.int32, device=dev)[: ctx["R"] * B].view(
+        ctx["R"], B
+    )
+    dup_groups = torch.empty(_round4(NvS * 3), dtype=torch.int32, device=dev)[: NvS * 3].view(NvS, 3)
     dup_loffs = torch.empty(_round4(NvS), dtype=torch.int32, device=dev)[:NvS]
     dup_counts = torch.empty(_round4(2), dtype=torch.int32, device=dev)[:2]
 
@@ -104,7 +102,7 @@ def allocate_planning_outputs(ctx: dict):
         dup_counts=dup_counts,
         local_counts=local_counts,
         N=N,
-        R=ctx['R'],
+        R=ctx["R"],
         E=E,
         B=B,
         NvS=NvS,
@@ -115,9 +113,7 @@ def allocate_planning_outputs(ctx: dict):
 
 def run_dispatch_planning(ctx, topk_flat, cu_seqlens, plan):
     """Issue planning, then invoke the prefetch hook before dispatch starts."""
-    ctx["kernels"]["planning"].compute(
-        ctx, topk_flat, cu_seqlens, plan
-    )
+    ctx["kernels"]["planning"].compute(ctx, topk_flat, cu_seqlens, plan)
     after_planning = ctx.get("after_planning_hook")
     if after_planning is not None:
         after_planning(plan)

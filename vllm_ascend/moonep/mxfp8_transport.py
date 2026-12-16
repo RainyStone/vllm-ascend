@@ -5,7 +5,9 @@ The 16-bit carrier is a view of bytes, never a float conversion. Only the
 dispatch context uses carrier width; planning, model H and BF16 combine keep
 the original geometry. Importing this module does not allocate device memory.
 """
+
 from __future__ import annotations
+
 import torch
 
 MX_GROUP_SIZE = 32
@@ -66,6 +68,7 @@ class Mxfp8Transport:
 
     def dispatch(self, hidden, route_weights_sk, topk_experts_sk, *, num_tokens=None, quantize=None, zero_copy=False):
         import torch_npu
+
         from .launchers import _env_use_udma, launch_fused_mxfp8_dispatch
         from .planning import run_dispatch_planning
 
@@ -75,8 +78,10 @@ class Mxfp8Transport:
 
         valid_tokens = hidden.shape[0] if num_tokens is None else int(num_tokens)
         if (
-            hidden.dtype != torch.bfloat16 or hidden.ndim != 2
-            or hidden.shape[1] != self.hidden or not hidden.is_contiguous()
+            hidden.dtype != torch.bfloat16
+            or hidden.ndim != 2
+            or hidden.shape[1] != self.hidden
+            or not hidden.is_contiguous()
         ):
             raise ValueError("MXFP8 source must be contiguous BF16 [T,H]")
         if not 1 <= valid_tokens <= min(self.capacity, hidden.shape[0]):
@@ -122,8 +127,15 @@ class Mxfp8Transport:
             output, output_scales = self.separate_outputs
         row_bound = cu_seqlens.reshape(-1)[-1:]
         launch_fused_mxfp8_dispatch(
-            self.wire_ctx, quantized_hidden, activation_scales, output, output_scales,
-            row_bound, self.send_workspace, route_weights_sk, plan,
+            self.wire_ctx,
+            quantized_hidden,
+            activation_scales,
+            output,
+            output_scales,
+            row_bound,
+            self.send_workspace,
+            route_weights_sk,
+            plan,
         )
 
         if route_weights_sk is not None:
@@ -133,6 +145,9 @@ class Mxfp8Transport:
 
         # Return fresh views so dispose_tensor() can only repoint the caller's tensors.
         return (
-            output[:], output_scales[:], self.weights[:] if route_weights_sk is not None else None,
-            cu_seqlens, plan,
+            output[:],
+            output_scales[:],
+            self.weights[:] if route_weights_sk is not None else None,
+            cu_seqlens,
+            plan,
         )

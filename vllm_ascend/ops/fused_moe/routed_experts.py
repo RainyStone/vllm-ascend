@@ -457,8 +457,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             from vllm_ascend.ops.fused_moe.moonep_comm import register_moonep_layer
 
             register_moonep_layer(
-                E=self.moe_config.num_experts, K=self.top_k,
-                H=self.hidden_size, nle=self.local_num_experts, layer=self,
+                E=self.moe_config.num_experts,
+                K=self.top_k,
+                H=self.hidden_size,
+                nle=self.local_num_experts,
+                layer=self,
             )
         self.return_with_event = False
 

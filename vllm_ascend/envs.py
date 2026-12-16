@@ -45,13 +45,11 @@ def _bool_env(name: str, default: bool) -> bool:
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
+
 def _moonep_prefetch_side_stream_overlap() -> str:
     value = os.getenv("MOONEP_PREFETCH_SIDE_STREAM_OVERLAP", "dispatch")
     if value not in ("none", "dispatch", "dispatch|home_gemm1"):
-        raise ValueError(
-            "MOONEP_PREFETCH_SIDE_STREAM_OVERLAP must be none, dispatch, "
-            "or dispatch|home_gemm1"
-        )
+        raise ValueError("MOONEP_PREFETCH_SIDE_STREAM_OVERLAP must be none, dispatch, or dispatch|home_gemm1")
     return value
 
 
@@ -65,18 +63,14 @@ def _moonep_cached_redundant_expert_count() -> int:
 def _moonep_shmem_bootstrap_type() -> str:
     value = os.getenv("MOONEP_SHMEM_BOOTSTRAP_TYPE", "ipport")
     if value not in ("ipport", "uid"):
-        raise ValueError(
-            f"MOONEP_SHMEM_BOOTSTRAP_TYPE must be ipport or uid, got {value!r}"
-        )
+        raise ValueError(f"MOONEP_SHMEM_BOOTSTRAP_TYPE must be ipport or uid, got {value!r}")
     return value
 
 
 def _moonep_transport_type() -> str:
     value = os.getenv("MOONEP_TRANSPORT_TYPE", "mte")
     if value not in ("mte", "udma"):
-        raise ValueError(
-            f"MOONEP_TRANSPORT_TYPE must be mte or udma, got {value!r}"
-        )
+        raise ValueError(f"MOONEP_TRANSPORT_TYPE must be mte or udma, got {value!r}")
     return value
 
 
@@ -120,7 +114,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Runtime accepts integer values in [1, E/EP] before that planner check.
     # Non-sensitive. This does not change the SDK's B parameter.
     "MOONEP_REDUNDANT_EXPERT_SLOT_COUNT": lambda: os.getenv("MOONEP_REDUNDANT_EXPERT_SLOT_COUNT", None),
-
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
