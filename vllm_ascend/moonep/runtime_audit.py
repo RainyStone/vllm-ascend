@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import sys
 from pathlib import Path
+
+import regex as re
 
 _SHMEM_SONAME = re.compile(r"^libshmem\.so(?:\..*)?$")
 _MAPS_ESCAPE = re.compile(r"\\([0-7]{3})")

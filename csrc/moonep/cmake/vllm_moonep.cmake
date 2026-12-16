@@ -18,6 +18,10 @@ target_sources(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}/../moe/moonep_planning/moonep_planning_torch_adpt.cpp"
   "${MOONEP_ROOT}/../moe/moonep_prefetch/moonep_prefetch_torch_adpt.cpp"
 )
+# torch_npu's op-plugin selects the named tensor API using CURRENT_VERSION.
+set_property(SOURCE "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
+  APPEND PROPERTY COMPILE_DEFINITIONS "CURRENT_VERSION=V${Torch_VERSION_MAJOR}R${Torch_VERSION_MINOR}")
+
 target_include_directories(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${TORCH_NPU_PATH}/.."
   "${TORCH_NPU_PATH}/include/third_party/op-plugin")

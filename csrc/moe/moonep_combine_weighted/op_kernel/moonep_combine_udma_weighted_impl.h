@@ -65,8 +65,8 @@ __forceinline__ __aicore__ void CombineSplitRange(
     end = start + base + ((part_idx < rem) ? 1U : 0U);
 }
 
-// Match dispatch's 6:2 CLOS port ratio: each four route chunks use
-// QP0, QP0, QP0, and QP1. A single AIV owns both QPs for a remote PE.
+// Match the 6:2 port split used by dispatch. For every four chunks, send
+// three through QP0 and one through QP1. One AIV owns both QPs per remote PE.
 __forceinline__ __aicore__ uint32_t CombineGetChunkQpIndex(
     uint32_t chunk_index) {
     return chunk_index % 4U == 3U ? 1U : 0U;
