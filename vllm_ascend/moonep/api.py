@@ -1,9 +1,11 @@
 """MoonEP Buffer API for planning, dispatch, prefetch, and combine over SHMEM."""
 
 import logging
+import os
 import warnings
 import weakref
 from collections.abc import Sequence
+from contextlib import suppress
 
 import torch
 import torch.distributed as dist
@@ -31,6 +33,27 @@ from .planning import MoonEPCommPlan, allocate_planning_outputs, run_dispatch_pl
 from .shmem_runtime import ShmemRuntime
 
 logger = logging.getLogger(__name__)
+
+_COMBINE_SYNC_BYTES_PER_RANK = 16 * 2 * 512
+
+
+def _is_ascend950(device: int, props) -> bool:
+    names = [
+        os.environ.get("SOC_VERSION", ""),
+        os.environ.get("ASCEND_SOC_VERSION", ""),
+        getattr(props, "name", ""),
+        getattr(props, "soc_name", ""),
+    ]
+    get_device_name = getattr(torch.npu, "get_device_name", None)
+    if get_device_name is not None:
+        try:
+            names.append(get_device_name(device))
+        except TypeError:
+            with suppress(Exception):
+                names.append(get_device_name())
+        except Exception:
+            pass
+    return any("ascend950" in "".join(c for c in str(name).lower() if c.isalnum()) for name in names)
 
 
 def _planning_num_sms(default: int, routes: int, override: int | None) -> int:
@@ -63,10 +86,29 @@ def _log_context_buffer_size(ctx: dict) -> None:
         return
 
     hidden_chunk_bytes = tensor_nbytes(ctx["hidden_buf"])
-    meta_vars_bytes = tensor_nbytes(ctx["weights_buf"])
+    meta_vars_bytes = sum(
+        tensor_nbytes(ctx[name])
+        for name in (
+            "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
+        )
+    )
     local_temp_bytes = tensor_nbytes(ctx["planning_workspace"])
     op_workspace_bytes = ctx["kernels"]["planning"].workspace_bytes
-    total_bytes = hidden_chunk_bytes + meta_vars_bytes + local_temp_bytes + op_workspace_bytes
+    combine_udma_local_workspace_bytes = 0
+    if ctx["use_udma"]:
+        combine_udma_local_workspace_bytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(
+            ctx["S"], ctx["H"], ctx["K"], ctx["R"]
+        )
+
+    total_bytes = (
+        hidden_chunk_bytes
+        + meta_vars_bytes
+        + local_temp_bytes
+        + op_workspace_bytes
+        + combine_udma_local_workspace_bytes
+    )
     log_lines = [
         "MoonEP-Ascend comm buffer sizes (per rank):",
         "  config                 : "
@@ -79,6 +121,7 @@ def _log_context_buffer_size(ctx: dict) -> None:
         f"  meta_vars              : {format_nbytes(meta_vars_bytes)}",
         f"  local_temp             : {format_nbytes(local_temp_bytes)}",
         f"  op_symmetric_workspace : {format_nbytes(op_workspace_bytes)}",
+        f"  combine_udma_ws (lazy) : {format_nbytes(combine_udma_local_workspace_bytes)}",
         f"  total_shmem+local      : {format_nbytes(total_bytes)}",
     ]
     logger.info("\n".join(log_lines))
@@ -119,6 +162,13 @@ def _create_context(
     N = S * K
     device = torch.npu.current_device()
     dev = f"npu:{device}"
+    props = torch.npu.get_device_properties(device)
+    udma_supported = _is_ascend950(device, props)
+
+    use_udma = config.use_udma
+    if use_udma and not udma_supported:
+        raise RuntimeError("MoonEP UDMA requires Ascend 950")
+
     # Each routed token occupies one row. VMM rounds only the physical allocation.
     NvS = N
 
@@ -141,8 +191,20 @@ def _create_context(
         "weights_buf": weights_buf._vmm_allocation,
     }
 
+    # Keep Combine and Dispatch flags separate so their generations cannot collide.
+    combine_sync_buffer = create_vmm_physical([R * _COMBINE_SYNC_BYTES_PER_RANK], torch.uint8, device)
+    combine_sync_buffer.zero_()
+    vmm_chunks["combine_sync_buffer"] = combine_sync_buffer._vmm_allocation
+
+    # Peer flags are followed by four local barrier rounds for up to 16 token AIVs.
+    dispatch_sync_buffer = create_vmm_physical([R * 16 * 6 * 512 + 16 * 4 * 512], torch.uint8, device)
+    dispatch_sync_buffer.zero_()
+    vmm_chunks["dispatch_sync_buffer"] = dispatch_sync_buffer._vmm_allocation
+
     planning_workspace = torch.empty(planning_local_elems, dtype=torch.int32, device=dev)
 
+    # Only Planning needs a separate symmetric workspace. Dispatch and Combine
+    # use the registered sync buffers above. UDMA Combine allocates local scratch on demand.
     kernels = {
         "planning": PlanningOp(planning_symmetric_bytes),
         "dispatch": DispatchOp(),
@@ -166,8 +228,11 @@ def _create_context(
         "config": config,
         "load_stats_barrier_mode": barrier_mode,
         "device": device,
+        "use_udma": use_udma,
         "hidden_buf": hidden_buf,
         "weights_buf": weights_buf,
+        "combine_sync_buffer": combine_sync_buffer,
+        "dispatch_sync_buffer": dispatch_sync_buffer,
         # Keep the registered allocations alive until SHMEM finalizes.
         "vmm_chunks": vmm_chunks,
         # One local allocation; C++ slices every 32-byte-aligned subregion.
@@ -329,6 +394,8 @@ class Buffer:
         for name in (
             "hidden_buf",
             "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
         ):
             allocation = ctx["vmm_chunks"][name]
             sym = map_to_sym_ptr(allocation.source_va, name)
@@ -365,9 +432,12 @@ class Buffer:
 
         # The caller has finalized SHMEM. Release workspaces before their communication buffers.
         ctx["kernels"]["planning"].destroy()
+        ctx["kernels"]["combine"].destroy()
         for name in (
             "hidden_buf",
             "weights_buf",
+            "combine_sync_buffer",
+            "dispatch_sync_buffer",
         ):
             allocation = ctx["vmm_chunks"].get(name)
             if allocation is not None:
@@ -499,6 +569,7 @@ class Buffer:
         *,
         num_tokens=None,
         quantize=None,
+        wire_storage=None,
         zero_copy=False,
     ):
         """Dispatch FP8 activations and group scales to separate contiguous receive planes.
@@ -510,7 +581,7 @@ class Buffer:
 
         transport = getattr(self, "_mxfp8_transport", None)
         if transport is None:
-            transport = Mxfp8Transport(self)
+            transport = Mxfp8Transport(self, wire_storage=wire_storage)
             self._mxfp8_transport = transport
         return transport.dispatch(
             hidden_sh,
@@ -659,8 +730,9 @@ class Buffer:
         row_counts=None,
         clear_publish_tail=True,
     ):
-        """FP32 multiply/accumulate, one final BF16 cast (MTE).
+        """FP32 multiply/accumulate, one final BF16 cast (MTE/UDMA).
         source weights are local to the original token rank; no weight RMA.
+        Calls and scratch reuse must remain ordered on the current NPU stream.
         Fused publication copies valid BF16 rows to SHMEM. Optional int64
         row_counts stay on the device. clear_publish_tail=False permits
         leaving the remaining capacity unchanged. Use it only with plans
@@ -715,7 +787,7 @@ class _CapacityView(Buffer):
             raise ValueError("planning workspace exceeds the maximum tier allocation")
 
         # This context is copied at pool construction, before any dispatch.
-        # The owner provides shared storage and operators.
+        # The owner provides shared storage and operators, including Combine scratch.
         # Each view keeps its own output cache and per-call hooks.
         hidden = physical["hidden_buf"][:rows]
         weights = physical["weights_buf"][:rows]

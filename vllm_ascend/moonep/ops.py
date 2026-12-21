@@ -101,21 +101,38 @@ class DispatchOp:
             plan.dst,
             ctx["hidden_buf"],
             weights_buf,
+            ctx["dispatch_sync_buffer"],
             int(ctx["S"]),
             _num_valid_tokens(ctx),
             int(ctx["H"]),
             int(ctx["K"]),
             int(ctx["R"]),
             int(ctx["rank"]),
+            use_udma=ctx["use_udma"],
         )
 
 
 class CombineOp:
     """Gather expert rows and reduce them to token order using the selected transport."""
 
+    def __init__(self):
+        self._workspace_tokens = 0
+        self._local_workspace = None
+
     def compute_weighted(self, ctx, output_sh, plan, source_topk_weights_sk):
         hidden = ctx["hidden_buf"]
         h, k, ranks = ctx["H"], ctx["K"], ctx["R"]
+        sync = scratch = None
+        if ctx["use_udma"]:
+            sync = ctx["combine_sync_buffer"]
+            # All serial capacity views share the owner's largest allocation so far.
+            if ctx["S"] > self._workspace_tokens:
+                nbytes = torch.ops._C_ascend.moonep_combine_workspace_bytes(ctx["S"], h, k, ranks)
+                if self._local_workspace is not None:
+                    torch.npu.current_stream(hidden.device).synchronize()
+                self._local_workspace = torch.empty(nbytes, dtype=torch.uint8, device=hidden.device)
+                self._workspace_tokens = ctx["S"]
+            scratch = self._local_workspace
         torch.ops._C_ascend.moonep_combine_weighted(
             hidden,
             source_topk_weights_sk,
@@ -127,7 +144,14 @@ class CombineOp:
             k,
             ranks,
             ctx["rank"],
+            sync,
+            scratch,
         )
+
+    def destroy(self):
+        # Buffer.destroy synchronizes the device before releasing its operators.
+        self._local_workspace = None
+        self._workspace_tokens = 0
 
 
 class PrefetchOp:
@@ -150,4 +174,5 @@ class PrefetchOp:
             weight_home,
             weight_slots,
             experts_to_copy,
+            use_udma=ctx["use_udma"],
         )

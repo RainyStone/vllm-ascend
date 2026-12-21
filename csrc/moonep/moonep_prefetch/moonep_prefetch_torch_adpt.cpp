@@ -16,7 +16,8 @@ namespace ascend_moonep::ops {
 torch::Tensor LaunchPrefetch(
     torch::Tensor remote_expert,
     torch::Tensor prefetch_buffers,
-    torch::Tensor experts_to_copy) {
+    torch::Tensor experts_to_copy,
+    bool use_udma) {
     // remote_expert is a logical cross-PE view. Its data pointer is the local
     // SHMEM chunk base; the device kernel resolves peer bases with
     // aclshmem_ptr and therefore does not require a globally contiguous view.
@@ -73,7 +74,9 @@ torch::Tensor LaunchPrefetch(
         return aicore_count;
     }();
 
-    EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, experts_to_copy, block_dim, prefetch_buffers);
+    const int64_t qp = use_udma ? ReadRuntimeState().prefetch_qp : -1;
+    const auto plan = use_udma ? ByteView(experts_to_copy) : experts_to_copy;
+    EXEC_NPU_CMD(aclnnMoonepPrefetch, remote_expert, plan, block_dim, qp, use_udma, prefetch_buffers);
     return prefetch_buffers;
 }
 

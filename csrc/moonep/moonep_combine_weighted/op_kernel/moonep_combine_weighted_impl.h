@@ -26,8 +26,8 @@ __aicore__ inline void moonep_combine_weighted_kernel(
     TPipe pipe;
     TBuf<TPosition::VECCALC> storage;
     pipe.InitBuffer(storage, kUbBytes);
-    ascend_moonep::combine::WeightedReduction reduction(
-        storage.Get<uint8_t>(), kUbBytes, reinterpret_cast<__gm__ bfloat16_t*>(hidden),
+    ascend_moonep::combine::WeightedReduction<false> reduction(
+        storage.Get<uint8_t>(), kUbBytes, reinterpret_cast<__gm__ bfloat16_t*>(hidden), nullptr,
         reinterpret_cast<__gm__ int32_t*>(dst), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ bfloat16_t*>(output), tiling.hidden, tiling.num_topk,
         tiling.rank, tiling.world_size, tiling.num_tokens * tiling.num_topk);

@@ -670,6 +670,9 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
 
     def _after(plan):
         ctx = buffer._require_ctx()
+        # Overlapped UDMA prefetch must use a dedicated queue.
+        if ctx["config"].requires_prefetch_queue and not ctx.get("udma_prefetch_overlap_ready", False):
+            raise RuntimeError("UDMA prefetch overlap requires dedicated QP initialization")
         try:
             key = _PF.get("cur_key")
             state = lookup_slot_state(key) if key is not None else None
@@ -702,7 +705,8 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
         except Exception as exc:
             # Some projections may already be in flight. Retrying on the main
             # stream could write the same slots without a completion event.
-            raise RuntimeError("MTE side-stream prefetch failed") from exc
+            transport = "UDMA" if ctx["use_udma"] else "MTE"
+            raise RuntimeError(f"{transport} side-stream prefetch failed") from exc
 
     return _after
 

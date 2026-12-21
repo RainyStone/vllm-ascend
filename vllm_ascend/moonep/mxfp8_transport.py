@@ -35,7 +35,7 @@ def carrier_view(storage, rows: int, hidden: int):
 class Mxfp8Transport:
     """One in-flight dispatch per Buffer. Zero-copy views also expire at combine publish."""
 
-    def __init__(self, buffer):
+    def __init__(self, buffer, wire_storage=None):
         from .launchers import fused_mxfp8_dispatch_available
 
         if not fused_mxfp8_dispatch_available():
@@ -48,6 +48,14 @@ class Mxfp8Transport:
         self.capacity = int(ctx["S"])
         self.rows = int(ctx["NvS"])
         _, _, carrier_width = wire_geometry(self.hidden)
+        device = ctx["hidden_buf"].device
+        self.send_workspace = None
+        if ctx["use_udma"]:
+            self.send_workspace = (
+                carrier_view(wire_storage, self.capacity, self.hidden)
+                if wire_storage is not None
+                else torch.empty(self.capacity, carrier_width, dtype=torch.bfloat16, device=device)
+            )
         received = carrier_view(ctx["hidden_buf_local"], self.rows, self.hidden)
         self.wire_ctx = dict(ctx, H=carrier_width, hidden_buf=received, hidden_buf_local=received)
         received_bytes = received.view(torch.uint8).view(-1)
@@ -123,6 +131,7 @@ class Mxfp8Transport:
             output,
             output_scales,
             row_bound,
+            self.send_workspace,
             route_weights_sk,
             plan,
         )

@@ -224,6 +224,8 @@ def _check_moonep_rank_config(config: MoonEPConfig, ep_group) -> None:
 def _bootstrap_shmem(shmem_runtime, group, config: MoonEPConfig) -> None:
     """Bootstrap SHMEM through the rank-zero config store or a UID broadcast."""
     bootstrap = config.shmem_bootstrap_type
+    use_udma = config.use_udma
+    prefetch_overlap = config.requires_prefetch_queue
     logger.info(
         "[moonep-init r%s] stage=shmem-init-enter bootstrap_type=%s",
         get_ep_group().rank_in_group,
@@ -254,9 +256,12 @@ def _bootstrap_shmem(shmem_runtime, group, config: MoonEPConfig) -> None:
             group=group,
             ip_port=f"tcp://{bootstrap_ip}:{port}",
             descriptors=symmetric_descriptors(),
+            enable_udma=use_udma,
+            qp_count=0,
+            prefetch_overlap=prefetch_overlap,
         )
     else:
-        shmem_runtime.init_with_buffer(group=group)
+        shmem_runtime.init_with_buffer(group=group, enable_udma=use_udma, prefetch_overlap=prefetch_overlap)
     logger.info("[moonep-init r%s] stage=shmem-init-done", get_ep_group().rank_in_group)
 
 
@@ -305,6 +310,7 @@ class _MoonEPRuntime:
         # Fix the transport once before creating Buffers and SHMEM contexts.
         config = get_ascend_config().moonep_config
         _check_moonep_rank_config(config, ep_group)
+        use_udma = config.use_udma
 
         keys = sorted(_registry_keys())
         if not keys:
@@ -365,10 +371,22 @@ class _MoonEPRuntime:
         self._states = states = _build_slot_states(entries, rank, dev, config.cached_expert_count)
         self._state_by_w13 = {id(st._w13_src): st for st in states}
 
+        prefetch_overlap = config.requires_prefetch_queue
+        if prefetch_overlap:
+            ShmemRuntime.validate_udma_prefetch_overlap()
         if not ShmemRuntime.is_initialized():
             # Bootstrap maps peer memory, so the AICPU scheduler must start first.
             _warmup_aicpu_custom_scheduler()
             _bootstrap_shmem(ShmemRuntime, group, config)
+        qp_layout = ShmemRuntime.require_udma_prefetch_overlap() if prefetch_overlap else None
+        if qp_layout is not None:
+            logger.info(
+                "[moonep-udma-qp] allocated=%s dispatch_count=%s prefetch_qp=%s",
+                qp_layout[0],
+                qp_layout[1],
+                qp_layout[2],
+            )
+        self._validate_buffer_backends(use_udma, prefetch_overlap_ready=qp_layout is not None)
         dev = torch.npu.current_device()
         torch.npu.synchronize(dev)
         torch.npu.empty_cache()
@@ -390,7 +408,27 @@ class _MoonEPRuntime:
             free_after - free_before,
             free_after,
         )
-        logger.info("[moonep-backend r%s] planning=mte dispatch=mte combine=mte prefetch=mte", rank)
+
+    def _validate_buffer_backends(self, use_udma: bool, *, prefetch_overlap_ready: bool) -> None:
+        """Record queue readiness and check the effective transport of each pooled buffer."""
+        transport = "udma" if use_udma else "mte"
+        for (experts, topk, hidden), pool in self._buffers.items():
+            for cap, buffer in pool.items():
+                ctx = buffer._require_ctx()
+                ctx["udma_prefetch_overlap_ready"] = prefetch_overlap_ready
+                if ctx["use_udma"] != use_udma:
+                    raise RuntimeError("MoonEP Buffer transport does not match SHMEM initialization")
+                logger.info(
+                    "[moonep-backend r%s] E=%s K=%s H=%s S=%s planning=mte dispatch=%s combine=%s prefetch=%s",
+                    get_ep_group().rank_in_group,
+                    experts,
+                    topk,
+                    hidden,
+                    cap,
+                    transport,
+                    transport,
+                    transport,
+                )
 
 
 _MOONEP_RUNTIME = _MoonEPRuntime()
@@ -536,6 +574,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
                 dispatch_route_weights,
                 topk_c,
                 num_tokens=T,
+                wire_storage=hidden_c,
                 zero_copy=True,
             )
         else:

@@ -7,6 +7,7 @@ namespace ascend_moonep {
 // Shared host/device launch width. Lives here so unity builds of multiple
 // kernels do not redefine a file-local kMoonEPAivNum.
 inline constexpr uint32_t kMoonEPAivNum = 32;
+inline constexpr uint32_t kMoonEPUdmaCombineQpCount = 2;
 
 struct alignas(8) MoonEPCombineTilingData {
     uint32_t rank;              // current rank
@@ -21,6 +22,17 @@ struct alignas(8) MoonEPCombineTilingData {
     uint32_t num_valid_tokens;
 };
 
+struct alignas(8) MoonEPUdmaCombineTilingData {
+    uint32_t S;
+    uint32_t H;
+    uint32_t K;
+    uint32_t R;
+    uint32_t rank;
+    uint32_t reserved;  // Keep the UDMA valid-token field at byte 24.
+    // Zero selects all S rows.
+    uint32_t num_valid_tokens;
+};
+
 struct alignas(8) MoonEPDispatchTilingData {
     uint32_t S;
     uint32_t H;
@@ -30,6 +42,8 @@ struct alignas(8) MoonEPDispatchTilingData {
     uint32_t with_weights;
     // Zero selects all S rows. Destination offsets always use the S*K stride.
     uint32_t num_valid_tokens;
+    // Zero lets the device select the queue count for serial prefetch.
+    uint32_t udma_dispatch_qp_count;
 };
 
 enum class PlanningLoadStatsBarrierMode : uint8_t {

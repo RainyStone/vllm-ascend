@@ -12,14 +12,18 @@ constexpr MicroAPI::CastTrait kToFloat{
     MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::UNKNOWN,
     MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 
+
+// Staged remote rows come from UDMA workspace in source-route order. Direct
+// gathers issue MTE reads against the destination rank's symmetric BF16 shard.
+template <bool RemoteRowsStaged>
 class WeightedReduction {
 public:
     __aicore__ WeightedReduction(LocalTensor<uint8_t> ub, uint32_t ub_bytes,
-        __gm__ bfloat16_t* published,
+        __gm__ bfloat16_t* published, __gm__ bfloat16_t* staged,
         __gm__ int32_t* destinations, __gm__ float* coefficients,
         __gm__ bfloat16_t* output, uint32_t hidden, uint32_t topk,
         uint32_t rank, uint32_t world_size, uint32_t shard_rows)
-        : ub_(ub), published_(published), hidden_(hidden), topk_(topk),
+        : ub_(ub), published_(published), staged_(staged), hidden_(hidden), topk_(topk),
           rank_(rank), world_size_(world_size), shard_rows_(shard_rows) {
         dst_.SetGlobalBuffer(destinations);
         weights_.SetGlobalBuffer(coefficients);
@@ -50,9 +54,9 @@ public:
             // A bank contains consecutive routes, potentially spanning tokens.
             // Keep both banks in flight and accumulate in original top-k order.
             uint32_t masks[2] = {};
-            masks[0] = IssueBank(0, 0, routes);
+            masks[0] = IssueBank(0, token, 0, routes);
             if (rows_per_bank_ < routes) {
-                masks[1] = IssueBank(1, rows_per_bank_, routes);
+                masks[1] = IssueBank(1, token, rows_per_bank_, routes);
             }
             uint32_t bank = 0;
             uint32_t k = 0;
@@ -81,7 +85,7 @@ public:
                 if (next < routes) {
                     SetFlag<HardEvent::V_MTE2>(event);
                     WaitFlag<HardEvent::V_MTE2>(event);
-                    masks[bank] = IssueBank(bank, next, routes);
+                    masks[bank] = IssueBank(bank, token, next, routes);
                 }
                 bank ^= 1U;
             }
@@ -99,7 +103,8 @@ private:
     static constexpr uint32_t kWindowTokens = 16;
     static constexpr uint32_t kMaxK = 16;
     // Direct reads share remote links; a shallow queue avoids peer bursts.
-    static constexpr uint32_t kMaxBankRows = 2;
+    // Staged UDMA rows are local and benefit from a deeper read queue.
+    static constexpr uint32_t kMaxBankRows = RemoteRowsStaged ? 8 : 2;
     static constexpr uint32_t kMetadataBytes = kWindowTokens * kMaxK * (sizeof(int32_t) + sizeof(float));
 
     __aicore__ LocalTensor<int32_t> Dst() { return ub_.template ReinterpretCast<int32_t>(); }
@@ -117,7 +122,7 @@ private:
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     }
 
-    __aicore__ uint32_t IssueBank(uint32_t bank, uint32_t first, uint32_t routes) {
+    __aicore__ uint32_t IssueBank(uint32_t bank, uint32_t token, uint32_t first, uint32_t routes) {
         uint32_t mask = 0;
         const auto event = bank == 0 ? EVENT_ID0 : EVENT_ID1;
         for (uint32_t i = 0; i < rows_per_bank_ && first + i < routes; ++i) {
@@ -128,7 +133,7 @@ private:
                 continue;
             }
             const uint32_t offset = dst - peer * shard_rows_;
-            LoadRow(Row(bank, i), peer, offset, event);
+            LoadRow(Row(bank, i), peer, offset, token * topk_ + first + i, event);
             mask |= 1U << i;
         }
         SetFlag<HardEvent::MTE2_V>(event);
@@ -136,12 +141,16 @@ private:
     }
 
     __aicore__ void LoadRow(LocalTensor<bfloat16_t> row, uint32_t peer, uint32_t offset,
-                            TEventID event) {
+                            uint32_t route, TEventID event) {
         auto* source = published_ + static_cast<uint64_t>(offset) * hidden_;
         if (peer != rank_) {
-            auto* target = reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr());
-            aclshmemx_mte_get_nbi(target, source, hidden_, peer, event);
-            return;
+            if constexpr (RemoteRowsStaged) {
+                source = staged_ + static_cast<uint64_t>(route) * hidden_;
+            } else {
+                auto* target = reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr());
+                aclshmemx_mte_get_nbi(target, source, hidden_, peer, event);
+                return;
+            }
         }
         GlobalTensor<bfloat16_t> local;
         local.SetGlobalBuffer(source, hidden_);
@@ -198,6 +207,7 @@ private:
     GlobalTensor<float> weights_;
     GlobalTensor<bfloat16_t> output_;
     __gm__ bfloat16_t* published_;
+    __gm__ bfloat16_t* staged_;
     uint32_t hidden_;
     uint32_t topk_;
     uint32_t rank_;

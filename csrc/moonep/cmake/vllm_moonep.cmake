@@ -9,6 +9,7 @@ endif()
 target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MOONEP_OPS)
 target_sources(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"
   "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
   "${MOONEP_ROOT}/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
   "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_out.cpp"

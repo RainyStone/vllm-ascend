@@ -683,7 +683,7 @@ class MoonEPConfig:
     """MoonEP settings shared by all expert-parallel ranks for the lifetime of a service."""
 
     enable_moonep: bool = Field(default=False, strict=True)
-    transport_type: Literal["mte"] = "mte"
+    transport_type: Literal["mte", "udma"] = "mte"
     prefetch_overlap: Literal["none", "dispatch"] = "dispatch"
     cached_expert_count: int = Field(default=0, ge=0, strict=True)
     shmem_bootstrap_type: Literal["ipport", "uid"] = "ipport"
@@ -698,6 +698,15 @@ class MoonEPConfig:
     @classmethod
     def _normalize_tiers(cls, tiers: tuple[int, ...] | None) -> tuple[int, ...] | None:
         return tuple(sorted(set(tiers))) if tiers else None
+
+    @property
+    def use_udma(self) -> bool:
+        return self.transport_type == "udma"
+
+    @property
+    def requires_prefetch_queue(self) -> bool:
+        """Overlapping UDMA transfers require a dedicated prefetch queue."""
+        return self.use_udma and self.prefetch_overlap != "none"
 
 
 @config

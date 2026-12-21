@@ -11,6 +11,7 @@
 #include "runtime/aclnn_buffer.h"
 #include "runtime/ops/tensor_checks.h"
 #include "runtime/runtime_state.h"
+#include "moonep_combine_udma_weighted.h"
 
 namespace {
 
@@ -21,13 +22,14 @@ void LaunchMoonEPCombineWeightedKernel(
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_dst = ByteView(dst);
     auto buf_hidden_sk_out = ByteView(hidden_sk_out);
-    const std::array<int64_t, 6> config = {
+    const std::array<int64_t, 7> config = {
         tiling.rank, tiling.world_size, tiling.num_tokens, tiling.hidden,
-        tiling.num_topk, tiling.num_valid_tokens,
+        tiling.num_topk, tiling.num_valid_tokens, 0,
     };
     at::IntArrayRef launch_config(config);
+    const at::Tensor unused;
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
-        hidden_buf, buf_source_topk_weights_sk, buf_dst, launch_config, buf_hidden_sk_out);
+        hidden_buf, buf_source_topk_weights_sk, buf_dst, launch_config, buf_hidden_sk_out, unused, unused);
 }
 
 void CheckSameDevice(
@@ -93,13 +95,25 @@ void MoonEPCombineWeighted(
         dst, hidden_sk_out, tiling);
 }
 
+int64_t CombineWorkspaceBytes(int64_t tokens, int64_t hidden, int64_t topk, int64_t ranks)
+{
+    return GetUdmaCombineWorkspaceLayout(tokens, hidden, topk, ranks).total_bytes;
+}
+
 void CombineWeighted(at::Tensor hidden_buf, at::Tensor weights, at::Tensor dst,
                      at::Tensor output,
                      int64_t tokens, int64_t valid_tokens, int64_t hidden, int64_t topk, int64_t ranks,
-                     int64_t rank)
+                     int64_t rank, const std::optional<at::Tensor>& sync, const std::optional<at::Tensor>& scratch)
 {
     const auto runtime = ReadRuntimeState();
     TORCH_CHECK(rank == runtime.rank, "rank does not match the active CANN-SHMEM PE");
-    MoonEPCombineWeighted(hidden_buf, weights, dst, output, tokens, valid_tokens, hidden, topk, ranks, rank);
+    TORCH_CHECK(sync.has_value() == scratch.has_value(), "UDMA Combine requires both sync and scratch buffers");
+    if (sync) {
+        TORCH_CHECK(ranks == runtime.world_size, "UDMA weighted combine world size does not match SHMEM");
+        const auto layout = GetUdmaCombineWorkspaceLayout(tokens, hidden, topk, ranks);
+        MoonEPUdmaCombineWeighted(hidden_buf, weights, *sync, dst, output, tokens, valid_tokens, hidden, topk, ranks, rank, *scratch, layout);
+    } else {
+        MoonEPCombineWeighted(hidden_buf, weights, dst, output, tokens, valid_tokens, hidden, topk, ranks, rank);
+    }
 }
 }  // namespace ascend_moonep::ops

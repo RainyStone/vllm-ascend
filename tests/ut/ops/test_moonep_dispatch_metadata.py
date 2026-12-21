@@ -134,9 +134,10 @@ def test_moonep_selects_same_capacity_across_ranks(
         assert buffer is pool[expected]
 
 
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
 @pytest.mark.parametrize("send_weights", [False, True], ids=["no-weights", "with-weights"])
 @pytest.mark.parametrize("zero_copy", [False, True])
-def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, send_weights, zero_copy):
+def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, send_weights, zero_copy):
     from vllm_ascend.moonep import launchers, planning
     from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
 
@@ -148,6 +149,7 @@ def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, send_weights
         "K": top_k,
         "E": 4,
         "NvS": capacity * top_k,
+        "use_udma": use_udma,
         "hidden_buf": storage,
         "hidden_buf_local": storage,
         "rank": 0,
@@ -182,8 +184,9 @@ def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, send_weights
 
     launch_fused.assert_called_once()
     args = launch_fused.call_args.args
+    assert (args[6] is not None) == use_udma
     assert torch.equal(args[5], prefix[-1:])
-    assert args[6] is route_weights
+    assert args[7] is route_weights
     assert args[-1] is plan
     if send_weights:
         torch.testing.assert_close(received_weights, ctx["weights_buf_local"])
@@ -209,6 +212,13 @@ def test_moonep_rejects_input_weighting_before_planning(monkeypatch):
         dispatcher.token_dispatch(inputs)
 
 
+@pytest.mark.parametrize("mode", ["none", "dispatch"])
+@pytest.mark.parametrize("use_udma", [False, True])
+def test_prefetch_queue_requirement(mode, use_udma):
+    config = MoonEPConfig(transport_type="udma" if use_udma else "mte", prefetch_overlap=mode)
+    assert config.requires_prefetch_queue == (use_udma and mode != "none")
+
+
 def test_capacity_tiers_include_max_and_drop_oversized_entries():
     config = MoonEPConfig(pool_token_capacity_tiers=(64, 32, 64, 2048))
     assert moonep_comm._moonep_pool_capacities(512, 1024, config) == [32, 64, 512]
@@ -226,7 +236,7 @@ def test_auto_capacity_tiers_honor_budget_and_count():
 
 @pytest.mark.parametrize("bootstrap", ["ipport", "uid"])
 def test_shmem_uses_moonep_config(monkeypatch, bootstrap):
-    config = MoonEPConfig(shmem_bootstrap_type=bootstrap, shmem_bootstrap_port=29123)
+    config = MoonEPConfig(transport_type="udma", shmem_bootstrap_type=bootstrap, shmem_bootstrap_port=29123)
     monkeypatch.setattr(moonep_comm, "get_ep_group", lambda: SimpleNamespace(rank_in_group=0))
     runtime, group = Mock(), object()
     if bootstrap == "ipport":
@@ -243,10 +253,13 @@ def test_shmem_uses_moonep_config(monkeypatch, bootstrap):
             group=group,
             ip_port="tcp://127.0.0.1:29123",
             descriptors=[],
+            enable_udma=True,
+            qp_count=0,
+            prefetch_overlap=True,
         )
         runtime.init_with_buffer.assert_not_called()
     else:
-        runtime.init_with_buffer.assert_called_once_with(group=group)
+        runtime.init_with_buffer.assert_called_once_with(group=group, enable_udma=True, prefetch_overlap=True)
         runtime.init_with_ip_port.assert_not_called()
 
 
@@ -290,10 +303,13 @@ def prefetch_streams(monkeypatch):
     return main, side
 
 
-def test_prefetch_failure_aborts_dispatch(prefetch_streams):
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
+def test_prefetch_failure_aborts_dispatch(prefetch_streams, use_udma):
     _, side = prefetch_streams
     ctx = {
-        "config": MoonEPConfig(),
+        "config": MoonEPConfig(transport_type="udma" if use_udma else "mte"),
+        "use_udma": use_udma,
+        "udma_prefetch_overlap_ready": True,
     }
     layer = SimpleNamespace(w13_weight=object())
     state = SimpleNamespace(cache_experts=[], prefetch_views=lambda: ["w13", "w2"])
@@ -310,13 +326,16 @@ def test_prefetch_failure_aborts_dispatch(prefetch_streams):
     assert "slot_prefetch_ready" not in ctx
 
 
-def test_prefetch_uses_current_layer_and_joins_before_mlp(monkeypatch, prefetch_streams):
+@pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
+def test_prefetch_uses_current_layer_and_joins_before_mlp(monkeypatch, prefetch_streams, use_udma):
     from vllm_ascend.moonep.planning import run_dispatch_planning
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 
     main, side = prefetch_streams
     ctx = {
-        "config": MoonEPConfig(),
+        "config": MoonEPConfig(transport_type="udma" if use_udma else "mte"),
+        "use_udma": use_udma,
+        "udma_prefetch_overlap_ready": True,
         "kernels": {"planning": Mock()},
     }
     buffer = SimpleNamespace(_require_ctx=lambda: ctx, prefetch_projections=Mock(), combine_output=None)

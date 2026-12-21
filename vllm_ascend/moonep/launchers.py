@@ -79,12 +79,15 @@ def launch_dispatch_op(
     dst: torch.Tensor,
     hidden_buf: torch.Tensor,
     route_weights_buf: torch.Tensor | None,
+    sync_buffer: torch.Tensor,
     num_tokens: int,
     num_valid_tokens: int,
     hidden_size: int,
     num_topk: int,
     world_size: int,
     rank: int,
+    *,
+    use_udma: bool,
 ) -> None:
     torch.ops._C_ascend.moonep_dispatch.default(
         hidden_sh,
@@ -92,12 +95,14 @@ def launch_dispatch_op(
         dst,
         hidden_buf,
         route_weights_buf,
+        sync_buffer,
         num_tokens,
         num_valid_tokens,
         hidden_size,
         num_topk,
         world_size,
         rank,
+        use_udma,
     )
 
 
@@ -113,6 +118,7 @@ def launch_fused_mxfp8_dispatch(
     output,
     output_scales,
     row_bound,
+    packed_input,
     route_weights,
     plan,
 ) -> None:
@@ -123,15 +129,18 @@ def launch_fused_mxfp8_dispatch(
         output,
         output_scales,
         row_bound,
+        packed_input,
         route_weights,
         plan.dst,
         ctx["hidden_buf"],
         weights_buf,
+        ctx["dispatch_sync_buffer"],
         int(ctx["S"]),
         int(ctx["num_valid_tokens"]),
         int(ctx["K"]),
         int(ctx["R"]),
         int(ctx["rank"]),
+        ctx["use_udma"],
     )
 
 
@@ -139,6 +148,8 @@ def launch_prefetch(
     remote_expert: torch.Tensor,
     prefetch_buffers: torch.Tensor,
     experts_to_copy: torch.Tensor,
+    *,
+    use_udma: bool,
 ) -> torch.Tensor:
     """Prefetch selected expert weights into the provided Slot tensor."""
     assert remote_expert.dtype == torch.bfloat16
@@ -152,4 +163,4 @@ def launch_prefetch(
     assert prefetch_buffers.shape[0] == experts_to_copy.numel()
     assert remote_expert.shape[1:] == prefetch_buffers.shape[1:]
 
-    return torch.ops._C_ascend.moonep_prefetch(remote_expert, prefetch_buffers, experts_to_copy)
+    return torch.ops._C_ascend.moonep_prefetch(remote_expert, prefetch_buffers, experts_to_copy, use_udma)

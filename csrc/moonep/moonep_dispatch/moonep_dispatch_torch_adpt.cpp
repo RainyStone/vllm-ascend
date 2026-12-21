@@ -22,25 +22,33 @@ void LaunchMoonEPDispatchKernel(
     const torch::Tensor& dst,
     const torch::Tensor& output,
     const torch::Tensor& output_scales,
+    const torch::Tensor& packed_input,
     const torch::Tensor& hidden_buf,
     const torch::Tensor& weights_buf,
-    const ascend_moonep::MoonEPDispatchTilingData& tiling) {
+    const torch::Tensor& sync_buffer,
+    const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    bool use_udma,
+    uint64_t magic) {
     const auto input_scales_desc = ByteView(input_scales);
     const auto row_bound_desc = ByteView(row_bound);
     const auto weights_desc = ByteView(weights);
+    const auto dst_desc = use_udma ? ByteView(dst) : dst;
     const auto output_desc = ByteView(output);
     const auto output_scales_desc = ByteView(output_scales);
+    const auto packed_input_desc = ByteView(packed_input);
     const auto hidden_buf_desc = ByteView(hidden_buf);
     const auto weights_buf_desc = ByteView(weights_buf);
-    const std::array<int64_t, 7> config = {
+    const auto sync_desc = use_udma ? ByteView(sync_buffer) : torch::Tensor{};
+    const std::array<int64_t, 9> config = {
         tiling.S, tiling.H, tiling.K, tiling.R,
-        tiling.rank, tiling.with_weights, tiling.num_valid_tokens,
+        tiling.rank, tiling.with_weights, tiling.num_valid_tokens, tiling.udma_dispatch_qp_count,
+        static_cast<int64_t>(magic),
     };
     at::IntArrayRef launch_config(config);
     EXEC_NPU_CMD(aclnnMoonepDispatch,
-        input, input_scales_desc, row_bound_desc, weights_desc, dst,
+        input, input_scales_desc, row_bound_desc, weights_desc, dst_desc,
         launch_config,
-        output_desc, output_scales_desc, hidden_buf_desc, weights_buf_desc);
+        output_desc, output_scales_desc, packed_input_desc, hidden_buf_desc, weights_buf_desc, sync_desc);
 }
 
 void CheckSameDevice(
@@ -75,6 +83,7 @@ CheckedDispatchArgs CheckDispatchArgs(
     int64_t K,
     int64_t R,
     int64_t rank,
+    bool use_udma,
     bool mxfp8 = false) {
 
     const auto runtime = ReadRuntimeState();
@@ -146,6 +155,7 @@ CheckedDispatchArgs CheckDispatchArgs(
         with_weights ? *route_weights_buf : hidden_buf;
 
     MoonEPDispatchTilingData tiling{};
+    tiling.udma_dispatch_qp_count = use_udma ? runtime.dispatch_qp_count : 0;
     tiling.S = static_cast<uint32_t>(S);
     tiling.H = static_cast<uint32_t>(H);
     tiling.K = static_cast<uint32_t>(K);
@@ -157,6 +167,13 @@ CheckedDispatchArgs CheckDispatchArgs(
     return {route_weights_arg, route_weights_buf_arg, tiling};
 }
 
+uint64_t NextDispatchMagic() {
+    // Maintain magic counter, shared by BF16 and MXFP8 so interleaved dispatches use distinct completion signals.
+    static uint64_t magic = 2048;
+    ++magic;
+    return magic;
+}
+
 }  // namespace
 
 void MoonEPDispatch(
@@ -165,19 +182,21 @@ void MoonEPDispatch(
     torch::Tensor dst,
     torch::Tensor hidden_buf,
     c10::optional<torch::Tensor> route_weights_buf,
+    torch::Tensor sync_buffer,
     int64_t S,
     int64_t num_valid_tokens,
     int64_t H,
     int64_t K,
     int64_t R,
-    int64_t rank) {
+    int64_t rank,
+    bool use_udma) {
 
     auto args = CheckDispatchArgs(
-        hidden_sh, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank);
+        hidden_sh, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank, use_udma);
 
     LaunchMoonEPDispatchKernel(
-        hidden_sh, {}, {}, args.route_weights, dst, {}, {}, hidden_buf, args.route_weights_buf,
-        args.tiling);
+        hidden_sh, {}, {}, args.route_weights, dst, {}, {}, {}, hidden_buf, args.route_weights_buf, sync_buffer,
+        args.tiling, use_udma, use_udma ? NextDispatchMagic() : 0);
 }
 
 void MoonEPMxfp8Dispatch(
@@ -186,18 +205,23 @@ void MoonEPMxfp8Dispatch(
     const torch::Tensor& output,
     const torch::Tensor& output_scales,
     const torch::Tensor& row_bound,
+    const c10::optional<torch::Tensor>& packed_input,
     const c10::optional<torch::Tensor>& route_weights,
     const torch::Tensor& dst,
     const torch::Tensor& hidden_buf,
     const c10::optional<torch::Tensor>& route_weights_buf,
+    const torch::Tensor& sync_buffer,
     int64_t S,
     int64_t num_valid_tokens,
     int64_t K,
     int64_t R,
-    int64_t rank) {
+    int64_t rank,
+    bool use_udma) {
     constexpr int64_t group_size = 32;
     constexpr int64_t hidden_alignment = 1024;
     constexpr int64_t max_hidden = 16384;
+    TORCH_CHECK(packed_input.has_value() == use_udma,
+                "Only UDMA MXFP8 dispatch requires a send workspace");
     TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::ScalarType::Float8_e4m3fn,
                 "MXFP8 activations must be E4M3FN [T,H]");
     const auto H = input.size(1);
@@ -208,7 +232,7 @@ void MoonEPMxfp8Dispatch(
     const auto groups = H / group_size;
     const auto carrier_width = (H + groups) / 2;
     auto args = CheckDispatchArgs(
-        input, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, true);
+        input, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, use_udma, true);
 
     CheckNpuContiguous(input_scales, "input_scales");
     CheckNpuContiguous(output, "output");
@@ -226,10 +250,21 @@ void MoonEPMxfp8Dispatch(
                 output_scales.numel() == S * K * groups, "MXFP8 output_scales shape or dtype mismatch");
     TORCH_CHECK(row_bound.scalar_type() == torch::kInt32 && row_bound.numel() == 1,
                 "MXFP8 row_bound must be one int32");
+    if (use_udma) {
+        const auto& packed = *packed_input;
+        CheckNpuContiguous(packed, "packed_input");
+        CheckSameDevice(packed, input, "packed_input");
+        TORCH_CHECK(packed.scalar_type() == torch::kBFloat16 && packed.dim() == 2 &&
+                    packed.size(0) == S && packed.size(1) == carrier_width,
+                    "MXFP8 send workspace must be BF16 [S,carrier_width]");
+        CheckNpuContiguous(sync_buffer, "sync_buffer");
+        CheckSameDevice(sync_buffer, input, "sync_buffer");
+    }
     LaunchMoonEPDispatchKernel(
         input, input_scales, row_bound, args.route_weights, dst,
-        output, output_scales,
-        hidden_buf, args.route_weights_buf, args.tiling);
+        output, output_scales, packed_input.value_or(at::Tensor{}),
+        hidden_buf, args.route_weights_buf, sync_buffer, args.tiling,
+        use_udma, use_udma ? NextDispatchMagic() : 0);
 }
 
 }  // namespace ascend_moonep::ops

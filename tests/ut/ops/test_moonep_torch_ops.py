@@ -197,10 +197,10 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
                 "local_counts",
             },
         ),
-        ("moonep_dispatch", {"hidden_buf", "weights_buf"}),
-        ("moonep_dispatch.mxfp8", {"output", "output_scales", "hidden_buf", "weights_buf"}),
+        ("moonep_dispatch", {"hidden_buf", "weights_buf", "sync"}),
+        ("moonep_dispatch.mxfp8", {"output", "output_scales", "packed_input", "hidden_buf", "weights_buf", "sync"}),
         ("moonep_prefetch", {"slots"}),
-        ("moonep_combine_weighted", {"output"}),
+        ("moonep_combine_weighted", {"output", "sync", "scratch"}),
         ("moonep_gmm2_out", {"out"}),
         ("moonep_combine_publish", {"destination"}),
     ],
@@ -227,14 +227,17 @@ class CaptureMoonEPOps(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def test_launchers_use_registered_schemas(native_ops):
+@pytest.mark.parametrize("udma", [False, True])
+def test_launchers_use_registered_schemas(native_ops, udma):
     from vllm_ascend.moonep.ops import DispatchOp, PrefetchOp
 
     ids = torch.zeros(1, dtype=torch.int32)
     hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
+    sync = torch.zeros(8, dtype=torch.uint8)
     plan = SimpleNamespace(dst=ids)
     ctx = dict(
         hidden_buf=hidden,
+        dispatch_sync_buffer=sync,
         S=1,
         K=1,
         H=1,
@@ -244,6 +247,7 @@ def test_launchers_use_registered_schemas(native_ops):
         rank=0,
         num_valid_tokens=1,
         config=MoonEPConfig(),
+        use_udma=udma,
     )
     home = hidden.reshape(1, 1, 1)
     slots = torch.empty_like(home)
@@ -269,7 +273,7 @@ def test_launchers_use_registered_schemas(native_ops):
             local_counts=None,
         )
         DispatchOp().compute(ctx, hidden, None, plan)
-        launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, None, plan)
+        launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, hidden if udma else None, None, plan)
         assert PrefetchOp().compute(ctx, home, slots, ids) is slots
     assert [call[0] for call in capture.calls] == [
         native_ops.moonep_planning.default,
@@ -282,11 +286,44 @@ def test_launchers_use_registered_schemas(native_ops):
         "local_counts",
     ]
     assert capture.calls[0][1][16] == 2
+    assert all(args[-1] is udma for _, args in capture.calls[1:])
 
 
-@pytest.mark.parametrize("ranks", [2, 8])
+def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
+    from vllm_ascend.moonep.ops import CombineOp
+
+    stage = CombineOp()
+    hidden = torch.empty(8, 32, dtype=torch.bfloat16)
+    ids = torch.zeros(8, dtype=torch.int32)
+    weights = torch.ones(8, dtype=torch.float32)
+    sync = torch.empty(32, dtype=torch.uint8)
+    plan = SimpleNamespace(dst=ids)
+    ctx = dict(hidden_buf=hidden, combine_sync_buffer=sync, S=4, K=1, H=32, R=1, rank=0, num_valid_tokens=4)
+    stream = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: stream)
+    with CaptureMoonEPOps() as capture:
+        ctx["use_udma"] = False
+        stage.compute_weighted(ctx, hidden, plan, weights)
+        assert stage._local_workspace is None
+        ctx["use_udma"] = True
+        for tokens in (4, 8, 4):
+            ctx.update(S=tokens, num_valid_tokens=tokens)
+            stage.compute_weighted(ctx, hidden, plan, weights)
+    assert all(op == native_ops.moonep_combine_weighted.default for op, _ in capture.calls)
+    args4, args8, args4_again = [args for _, args in capture.calls[1:]]
+    assert all(args[-2] is sync for args in (args4, args8, args4_again))
+    bytes_per_route = hidden.size(1) * hidden.element_size()
+    assert args4[-1].numel() == 4 * bytes_per_route
+    assert args8[-1].numel() == 8 * bytes_per_route
+    assert args4_again[-1] is args8[-1]
+    stream.synchronize.assert_called_once()
+    stage.destroy()
+    assert stage._local_workspace is None
+
+
+@pytest.mark.parametrize("ranks, use_udma", [(2, False), (8, True)])
 @pytest.mark.parametrize(("barrier", "expected"), [("auto", 0), ("push", 1), ("pull", 2)])
-def test_buffer_transport_and_slots(native_ops, monkeypatch, ranks, barrier, expected):
+def test_buffer_transport_and_slots(native_ops, monkeypatch, ranks, use_udma, barrier, expected):
     from vllm_ascend.moonep import api
 
     def allocate(shape, dtype, device):
@@ -295,14 +332,19 @@ def test_buffer_transport_and_slots(native_ops, monkeypatch, ranks, barrier, exp
         return tensor
 
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: SimpleNamespace(name="Ascend950"))
+    monkeypatch.setattr(api, "_is_ascend950", lambda *_: True)
     monkeypatch.setattr(api, "create_vmm_physical", allocate)
     monkeypatch.setattr(api, "PlanningOp", lambda _: SimpleNamespace(allocation_bytes=128))
     monkeypatch.setattr(api, "planning_workspace_sizes", lambda *_: (16, 128))
     monkeypatch.setattr(api, "_log_context_buffer_size", lambda _: None)
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda size, dtype, device: empty(size, dtype=dtype))
-    config = MoonEPConfig(planning_num_cores=16, planning_load_stats_barrier_mode=barrier)
+    config = MoonEPConfig(
+        transport_type="udma" if use_udma else "mte", planning_num_cores=16, planning_load_stats_barrier_mode=barrier
+    )
     ctx = api._create_context(32, 128, 2, 256, ranks, num_sms=8, group=None, rank=0, config=config)
     assert ctx["planning_num_sms"] == 16
     assert ctx["load_stats_barrier_mode"] == expected
     assert ctx["B"] == 256 // ranks
+    assert ctx["use_udma"] is use_udma

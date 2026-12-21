@@ -29,17 +29,21 @@ ge::graphStatus Tile(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     const auto* blocks = attrs->GetAttrPointer<int64_t>(0);
+    const auto* qp = attrs->GetAttrPointer<int64_t>(1);
+    const auto* udma = attrs->GetAttrPointer<bool>(2);
     auto* workspace = context->GetWorkspaceSizes(1);
     if (blocks == nullptr || *blocks <= 0 || *blocks > std::numeric_limits<uint32_t>::max() ||
-        workspace == nullptr) {
+        qp == nullptr || *qp < -1 || udma == nullptr || workspace == nullptr) {
         return ge::GRAPH_FAILED;
     }
+    const auto expected_dtype = *udma ? ge::DT_UINT8 : ge::DT_INT32;
+    const auto plan_elements_per_id = *udma ? static_cast<int64_t>(sizeof(int32_t)) : 1;
     const int64_t plan_size = selection.GetDim(0);
-    if (plan_desc->GetDataType() != ge::DT_INT32 ||
-        plan_size != dst.GetDim(0)) {
+    if (plan_desc->GetDataType() != expected_dtype || plan_size % plan_elements_per_id != 0 ||
+        plan_size / plan_elements_per_id != dst.GetDim(0)) {
         return ge::GRAPH_FAILED;
     }
-    *data = {src.GetDim(0), src.GetDim(1), src.GetDim(2), dst.GetDim(0)};
+    *data = {src.GetDim(0), src.GetDim(1), src.GetDim(2), dst.GetDim(0), *qp};
     context->SetBlockDim(static_cast<uint32_t>(*blocks));
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;

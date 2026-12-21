@@ -92,14 +92,14 @@ once per quantization type and hidden size.
 ## Configuration
 
 Set MoonEP options under `moonep_config` in `--additional-config`.
-The example below uses MTE. Omitted fields
+The example below uses UDMA. Omitted fields
 use their defaults. Restart the service to change these settings.
 
 ```json
 {
   "moonep_config": {
     "enable_moonep": true,
-    "transport_type": "mte"
+    "transport_type": "udma"
   }
 }
 ```
@@ -109,7 +109,7 @@ use their defaults. Restart the service to change these settings.
 | Field | Default | Values and effect |
 | --- | --- | --- |
 | `enable_moonep` | `false` | Enable MoonEP on Ascend 950. |
-| `transport_type` | `"mte"` | Use MTE for all communication. |
+| `transport_type` | `"mte"` | Select `mte` or `udma` for Dispatch, Combine and Prefetch. Planning always uses MTE. |
 | `prefetch_overlap` | `"dispatch"` | Use `none` for serial prefetch, or `dispatch` to overlap with Dispatch. |
 | `cached_expert_count` | `0` | Nonnegative number of remote experts cached per layer and EP rank across steps. Zero disables caching. |
 | `shmem_bootstrap_type` | `"ipport"` | Use the data-parallel master address and a port (`ipport`) or exchange a unique ID (`uid`). |
@@ -133,5 +133,7 @@ The real token count determines how many rows the experts process.
 
 - Compare with native EP by setting `moonep_config.enable_moonep` to `false` and keeping
   the model, parallelism, eager mode, input data and concurrency unchanged.
+- For UDMA with prefetch overlap, the runtime needs a dedicated prefetch
+  queue pair. Small MXFP8 scale transfers can still use MTE.
 - Each rank reserves one temporary slot per local routed expert. To save
   memory, keep the optional persistent expert cache disabled.

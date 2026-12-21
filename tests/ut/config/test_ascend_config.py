@@ -674,7 +674,7 @@ class TestAscendConfig(TestBase):
     def test_init_moonep_config(self, mock_is_950, mock_fix_incompatible_config):
         settings = {
             "enable_moonep": True,
-            "transport_type": "mte",
+            "transport_type": "udma",
             "prefetch_overlap": "none",
             "cached_expert_count": 2,
             "shmem_bootstrap_type": "uid",
