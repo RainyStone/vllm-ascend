@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
-from vllm_ascend.moonep.config import MoonEPConfig
 
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.moonep import launchers
 
 

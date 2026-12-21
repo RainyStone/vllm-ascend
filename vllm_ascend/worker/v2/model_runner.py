@@ -72,6 +72,7 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
+    set_moonep_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
@@ -316,6 +317,8 @@ class NPUModelRunner(GPUModelRunner):
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
+        if self.ascend_config.moonep_config.enable_moonep:
+            set_moonep_tokens_capacity(vllm_config)
         set_mc2_mask(vllm_config, self.device)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
@@ -358,6 +361,15 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
+                    if get_ascend_config().moonep_config.enable_moonep:
+                        from vllm_ascend.ops.fused_moe.moonep_comm import ensure_runtime_initialized
+
+                        # The parent measured live Torch allocations before MoonEP built its
+                        # pools and handed expert storage to SHMEM. Count the net change
+                        # here. The worker profiles external VMM allocations separately.
+                        allocated_before = torch.npu.memory_allocated(self.device)
+                        ensure_runtime_initialized()
+                        self.model_memory_usage += torch.npu.memory_allocated(self.device) - allocated_before
                 except BaseException:
                     # self.model may not exist yet. Close every recorded owner
                     # without collectives and retain failures for shutdown retry.

@@ -8,7 +8,8 @@ from collections.abc import Sequence
 import torch
 import torch.distributed as dist
 import torch_npu
-from vllm_ascend.moonep.config import MoonEPConfig
+
+from vllm_ascend.ascend_config import MoonEPConfig
 
 from .buffer_c import (
     _OWNER_SOURCE_VA_ATTR,

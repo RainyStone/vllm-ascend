@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.forward_context import override_forward_context
-from vllm_ascend.moonep.config import MoonEPConfig
 
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.ops.fused_moe import moonep_comm, moonep_weight_manager
 
 

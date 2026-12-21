@@ -20,7 +20,7 @@ remote experts into the selected Slots. Grouped MLP consumes Home rows
 followed by Slot rows. Weighted combine uses the source rank's FP32 Top-K
 weights and group counts to gather valid expert results.
 
-The caller initializes the SHMEM buffer pools and publishes weights
+Model Runner V2 initializes the SHMEM buffer pools and publishes weights
 after model loading. Each step selects a capacity shared by all EP ranks,
 and kernels use the real token count to exclude unused capacity.
 
@@ -40,9 +40,9 @@ import torch_npu  # noqa: F401
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm_ascend.moonep.config import MoonEPConfig
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_config import MoonEPConfig, get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_moonep_tokens_capacity
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
@@ -264,8 +264,6 @@ class _MoonEPRuntime:
     """Build all capacity pools before registering their VMM descriptors collectively."""
 
     def __init__(self):
-        self.config: MoonEPConfig | None = None
-        self.capacity: int | None = None
         self._lock = threading.Lock()
         self._ready = False
         self._fail: Exception | None = None
@@ -301,13 +299,11 @@ class _MoonEPRuntime:
         R = ep_group.world_size
         if R <= 1:
             raise RuntimeError("MoonEP requires expert parallelism (EP world size > 1).")
-        capacity = self.capacity
+        capacity = get_moonep_tokens_capacity()
         if capacity is None or capacity <= 0:
-            raise RuntimeError("MoonEP: token capacity S must be positive.")
+            raise RuntimeError("MoonEP: token capacity S was not configured (set_moonep_tokens_capacity).")
         # Fix the transport once before creating Buffers and SHMEM contexts.
-        config = self.config
-        if config is None:
-            raise RuntimeError("Configure MoonEP before initializing the buffer pools")
+        config = get_ascend_config().moonep_config
         _check_moonep_rank_config(config, ep_group)
 
         keys = sorted(_registry_keys())
@@ -400,27 +396,16 @@ class _MoonEPRuntime:
 _MOONEP_RUNTIME = _MoonEPRuntime()
 
 
-def get_moonep_tokens_capacity() -> int | None:
-    return _MOONEP_RUNTIME.capacity
-
-
-def ensure_runtime_initialized(config: MoonEPConfig, capacity: int) -> None:
+def ensure_runtime_initialized() -> None:
     """Initialize the registered layers after weight loading and before the first forward.
 
     Warm up the AICPU scheduler before establishing cross-device mappings.
     All EP ranks must enter SHMEM initialization with the same buffer layout.
     """
-    if not config.enable_moonep:
+    if not get_ascend_config().moonep_config.enable_moonep:
         return
     if get_ep_group().world_size <= 1:
         return
-    with _MOONEP_RUNTIME._lock:
-        if _MOONEP_RUNTIME.config is not None and (
-            _MOONEP_RUNTIME.config != config or _MOONEP_RUNTIME.capacity != capacity
-        ):
-            raise RuntimeError("MoonEP runtime settings cannot change after initialization")
-        _MOONEP_RUNTIME.config = config
-        _MOONEP_RUNTIME.capacity = capacity
     _MOONEP_RUNTIME._ensure_initialized()
 
 
