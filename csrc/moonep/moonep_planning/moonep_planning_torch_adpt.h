@@ -22,6 +22,9 @@ void Planning(
     torch::Tensor dst,
     torch::Tensor cu_seqlens,
     torch::Tensor experts_to_copy,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor local_workspace,
     int64_t symmetric_workspace_addr,
     int64_t symmetric_workspace_bytes,
@@ -34,6 +37,7 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
+    bool enable_source_deduplication,
     int64_t load_stats_barrier_mode,
     const c10::optional<torch::Tensor>& local_counts);
 

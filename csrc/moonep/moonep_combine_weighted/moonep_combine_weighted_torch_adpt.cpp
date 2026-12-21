@@ -17,10 +17,14 @@ namespace {
 
 void LaunchMoonEPCombineWeightedKernel(
     torch::Tensor hidden_buf, torch::Tensor source_topk_weights_sk,
-    torch::Tensor dst, torch::Tensor hidden_sk_out,
+    torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
+    torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
     const ascend_moonep::MoonEPCombineTilingData& tiling) {
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_dst = ByteView(dst);
+    auto buf_dup_groups = ByteView(dup_groups);
+    auto buf_dup_loffs = ByteView(dup_loffs);
+    auto buf_dup_counts = ByteView(dup_counts);
     auto buf_hidden_sk_out = ByteView(hidden_sk_out);
     const std::array<int64_t, 7> config = {
         tiling.rank, tiling.world_size, tiling.num_tokens, tiling.hidden,
@@ -29,7 +33,8 @@ void LaunchMoonEPCombineWeightedKernel(
     at::IntArrayRef launch_config(config);
     const at::Tensor unused;
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
-        hidden_buf, buf_source_topk_weights_sk, buf_dst, launch_config, buf_hidden_sk_out, unused, unused);
+        hidden_buf, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
+        buf_dup_counts, launch_config, buf_hidden_sk_out, unused, unused, unused);
 }
 
 void CheckSameDevice(
@@ -50,7 +55,8 @@ namespace ascend_moonep::ops {
 
 void MoonEPCombineWeighted(
     torch::Tensor hidden_buf, torch::Tensor source_topk_weights_sk,
-    torch::Tensor dst, torch::Tensor hidden_sk_out,
+    torch::Tensor dst, torch::Tensor dup_groups, torch::Tensor dup_loffs,
+    torch::Tensor dup_counts, torch::Tensor hidden_sk_out,
     int64_t S, int64_t num_valid_tokens, int64_t H, int64_t K,
     int64_t R, int64_t rank) {
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && K <= 16 && R > 0,
@@ -67,8 +73,12 @@ void MoonEPCombineWeighted(
     CheckNpuContiguous(hidden_buf, "hidden_buf");
     CheckNpuContiguous(source_topk_weights_sk, "source_topk_weights_sk");
     CheckNpuContiguous(dst, "dst");
+    CheckNpuContiguous(dup_groups, "dup_groups");
+    CheckNpuContiguous(dup_loffs, "dup_loffs");
+    CheckNpuContiguous(dup_counts, "dup_counts");
     CheckNpuContiguous(hidden_sk_out, "hidden_sk_out");
-    for (const auto& tensor : {source_topk_weights_sk, dst, hidden_sk_out}) {
+    for (const auto& tensor : {source_topk_weights_sk, dst, dup_groups,
+                              dup_loffs, dup_counts, hidden_sk_out}) {
         CheckSameDevice(tensor, hidden_buf, "weighted combine tensor");
     }
     TORCH_CHECK(hidden_buf.scalar_type() == torch::kBFloat16 &&
@@ -79,7 +89,7 @@ void MoonEPCombineWeighted(
                 source_topk_weights_sk.size(0) == S &&
                 source_topk_weights_sk.size(1) == stride,
                 "source_topk_weights_sk must be fp32 [S,align8(K)]");
-    CheckRoutingTableShapes(dst, N);
+    CheckRoutingTableShapes(dst, dup_groups, dup_loffs, dup_counts, N);
     TORCH_CHECK(hidden_sk_out.scalar_type() == torch::kBFloat16 &&
                 hidden_sk_out.dim() == 2 && hidden_sk_out.size(0) == S &&
                 hidden_sk_out.size(1) == H, "hidden_sk_out must be bf16 [S,H]");
@@ -92,7 +102,7 @@ void MoonEPCombineWeighted(
     tiling.block_dim = 32;
     tiling.num_valid_tokens = static_cast<uint32_t>(num_valid_tokens);
     LaunchMoonEPCombineWeightedKernel(hidden_buf, source_topk_weights_sk,
-        dst, hidden_sk_out, tiling);
+        dst, dup_groups, dup_loffs, dup_counts, hidden_sk_out, tiling);
 }
 
 int64_t CombineWorkspaceBytes(int64_t tokens, int64_t hidden, int64_t topk, int64_t ranks)
@@ -101,7 +111,7 @@ int64_t CombineWorkspaceBytes(int64_t tokens, int64_t hidden, int64_t topk, int6
 }
 
 void CombineWeighted(at::Tensor hidden_buf, at::Tensor weights, at::Tensor dst,
-                     at::Tensor output,
+                     at::Tensor dup_groups, at::Tensor dup_loffs, at::Tensor dup_counts, at::Tensor output,
                      int64_t tokens, int64_t valid_tokens, int64_t hidden, int64_t topk, int64_t ranks,
                      int64_t rank, const std::optional<at::Tensor>& sync, const std::optional<at::Tensor>& scratch)
 {
@@ -111,9 +121,11 @@ void CombineWeighted(at::Tensor hidden_buf, at::Tensor weights, at::Tensor dst,
     if (sync) {
         TORCH_CHECK(ranks == runtime.world_size, "UDMA weighted combine world size does not match SHMEM");
         const auto layout = GetUdmaCombineWorkspaceLayout(tokens, hidden, topk, ranks);
-        MoonEPUdmaCombineWeighted(hidden_buf, weights, *sync, dst, output, tokens, valid_tokens, hidden, topk, ranks, rank, *scratch, layout);
+        MoonEPUdmaCombineWeighted(hidden_buf, weights, *sync, dst, dup_groups, dup_loffs,
+            dup_counts, output, tokens, valid_tokens, hidden, topk, ranks, rank, *scratch, layout);
     } else {
-        MoonEPCombineWeighted(hidden_buf, weights, dst, output, tokens, valid_tokens, hidden, topk, ranks, rank);
+        MoonEPCombineWeighted(hidden_buf, weights, dst, dup_groups, dup_loffs,
+            dup_counts, output, tokens, valid_tokens, hidden, topk, ranks, rank);
     }
 }
 }  // namespace ascend_moonep::ops

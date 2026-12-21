@@ -36,6 +36,39 @@
             -2
           ],
           "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 3,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 4,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
         }
       ],
       "outputs": [
@@ -64,6 +97,17 @@
         {
           "name": "local_workspace",
           "index": 2,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "normalized_dst",
+          "index": 3,
           "dtype": "uint8",
           "format": "ND",
           "paramType": "optional",
@@ -116,6 +160,39 @@
             -2
           ],
           "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 3,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 4,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
         }
       ],
       "outputs": [
@@ -144,6 +221,17 @@
         {
           "name": "local_workspace",
           "index": 2,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "normalized_dst",
+          "index": 3,
           "dtype": "uint8",
           "format": "ND",
           "paramType": "optional",

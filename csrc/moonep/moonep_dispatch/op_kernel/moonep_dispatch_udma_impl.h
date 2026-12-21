@@ -1,7 +1,7 @@
 #pragma once
 
-// Dedicated peer workers send remote activations over UDMA. The other
-// AIVs share local copies, MXFP8 scale writes and optional route weights.
+// Dedicated peer workers send remote primary activations over UDMA. The other
+// AIVs share local primary copies, MXFP8 scale writes and optional route weights.
 // A cross-rank barrier separates all scatter writes from duplicate expansion.
 
 #include "kernel_operator.h"
@@ -38,12 +38,20 @@ constexpr uint32_t kUdmaWqeScratchBytes = kUdmaWqeBatchSize * kUdmaWqeBytes;
 constexpr uint32_t kWeightGmConflictGroupBytes = 512;
 constexpr uint32_t kWeightsPerGmConflictGroup = kWeightGmConflictGroupBytes / sizeof(float);
 constexpr uint32_t kWeightSimtThreadCount = kWeightsPerGmConflictGroup;
+// Epilogue metadata and local copies use separate UB tiles.
 constexpr uint32_t kMteUbBytes          = 16 * 1024;
 constexpr uint32_t kLocalCopyTileBytes  = 16 * 1024;
 constexpr uint32_t slotChunkCount = 8192;
 constexpr uint32_t kSlotTensorBytes = slotChunkCount * sizeof(int32_t);
 constexpr uint32_t kSlotCompareMaskBytes = ((slotChunkCount / 8 + 31) / 32) * 32;
 constexpr uint32_t kSlotSelectUbBytes = 4 * kSlotTensorBytes + kSlotCompareMaskBytes;
+constexpr uint32_t kDuplicateHiddenStageBytes = 65504;
+constexpr uint32_t kDuplicateHiddenStagingBytes = 2 * kDuplicateHiddenStageBytes;
+constexpr uint32_t kDuplicateGroupFields = 3;
+constexpr uint32_t kDuplicateGroupStagingBytes = kMteUbBytes;
+constexpr uint32_t kDuplicateLoffStagingBytes = kLocalCopyTileBytes;
+constexpr uint32_t kDuplicateGroupsPerTile =
+    kDuplicateGroupStagingBytes / (kDuplicateGroupFields * sizeof(int32_t));
 constexpr uint32_t kAivUbCapacityBytes = 192 * 1024;
 constexpr uint32_t kMaxDispatchGroupWidth = 16;
 // 128P production topology: two 64P frames, each laid out as 8 direct-link
@@ -92,6 +100,7 @@ static_assert(kDispatchGroupsPerFrame == 4);
 static_assert(kTwoFrameDispatchWorldSize == 128);
 static_assert(kWeightGmConflictGroupBytes % sizeof(float) == 0);
 static_assert(kWeightSimtThreadCount == 128);
+static_assert(kDuplicateHiddenStagingBytes <= kSlotSelectUbBytes);
 // Reserve 8 KiB of UB for SIMT immediate data.
 static_assert(kUdmaWqeScratchBytes + kMteUbBytes + kLocalCopyTileBytes + kSlotSelectUbBytes <=
     kAivUbCapacityBytes - 8 * 1024);
@@ -402,6 +411,27 @@ __aicore__ inline void CopyGmInt32ToUb(AscendC::LocalTensor<int32_t> destination
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
 }
 
+__aicore__ inline void CopyGmBytesToUb(AscendC::LocalTensor<uint8_t> destination_ub,
+    GM_ADDR source_gm, uint32_t bytes, AscendC::TEventID event_id)
+{
+    AscendC::GlobalTensor<uint8_t> source_tensor;
+    source_tensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(source_gm), bytes);
+    AscendC::DataCopyPadExtParams<uint8_t> pad_parameters {false, 0, 0, 0};
+    AscendC::DataCopyExtParams copy_parameters {1, bytes, 0, 0, 0};
+    AscendC::DataCopyPad(destination_ub, source_tensor, copy_parameters, pad_parameters);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+}
+
+__aicore__ inline void IssueUbBytesToGm(GM_ADDR destination_gm,
+    AscendC::LocalTensor<uint8_t> source_ub, uint32_t bytes)
+{
+    AscendC::GlobalTensor<uint8_t> destination_tensor;
+    destination_tensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(destination_gm), bytes);
+    AscendC::DataCopyExtParams copy_parameters {1, bytes, 0, 0, 0};
+    AscendC::DataCopyPad(destination_tensor, source_ub, copy_parameters);
+}
+
 // Initialize local flags before any worker can start the peer protocol.
 __aicore__ inline void PrepareTokenScatterPeerSignals(int32_t current_rank,
     uint32_t group_rank_index, uint64_t magic, uint32_t active_qp_count,
@@ -543,7 +573,7 @@ __aicore__ inline void CompleteTokenScatterPeerWithSignal(uint32_t group, int32_
     }
 }
 
-// Select routes in UB and batch token writes to each peer.
+// Select primary routes in UB and batch token writes to each peer.
 __aicore__ inline void DispatchScatterToken(
     GM_ADDR hidden_gm,
     GM_ADDR dst_gm,
@@ -640,8 +670,8 @@ __aicore__ inline void DispatchScatterToken(
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
 
-            // A belongs to the peer when its encoded slot is in the
-            // peer's capacity interval.
+            // A primary belongs to the peer when its encoded slot is in the
+            // peer's capacity interval. This also excludes all negative duplicates.
             if (power_of_two) {
                 AscendC::ShiftRight(decoded_ranks, dst_local, slot_shift, padded_count);
             } else {
@@ -745,7 +775,7 @@ __aicore__ inline void ScatterScaleRows(GM_ADDR src, GM_ADDR dst, const __gm__ i
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
-// Auxiliary AIVs split rows by source route. Local activations use
+// Auxiliary AIVs split primary rows by source route. Local activations use
 // ordinary GM copies while the dedicated peer workers submit remote WQEs.
 template <bool WithScales>
 __aicore__ inline void ScatterLocalRowsAndScales(GM_ADDR hidden, GM_ADDR receive, GM_ADDR dst,
@@ -799,7 +829,9 @@ DispatchScatterWeightsSimtVf(__gm__ float *weights, __gm__ int32_t *encoded_dest
         }
 
         const uint32_t route_index = route_begin + local_route_index;
-        const uint32_t flat_destination = static_cast<uint32_t>(encoded_destinations[route_index]);
+        const uint32_t encoded_bits = static_cast<uint32_t>(encoded_destinations[route_index]);
+        const uint32_t sign_mask = 0U - (encoded_bits >> 31U);
+        const uint32_t flat_destination = encoded_bits ^ sign_mask;
         uint32_t destination_rank = 0;
         uint32_t destination_local_offset = 0;
         if (route_count_is_power_of_two != 0U) {
@@ -867,6 +899,154 @@ __aicore__ inline void DispatchScatterWeightsSimt(GM_ADDR weights_gm, GM_ADDR ds
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
+// Double-buffer primary rows in UB while expanding duplicates in the local symmetric window.
+template <bool Mxfp8>
+__aicore__ inline void DispatchEpilogue(GM_ADDR hidden_buf_gm, GM_ADDR dup_groups_gm,
+    GM_ADDR dup_loffs_gm, GM_ADDR dup_counts_gm, int64_t route_count, int64_t hidden_dim,
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> &mte_buffer,
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> &local_copy_buffer,
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> &slot_select_buffer)
+{
+    const int64_t hidden_row_bytes = hidden_dim * sizeof(DataType);
+    using namespace ascend_moonep::mxfp8;
+    static_assert(kMaxPacketBytes <= kDuplicateHiddenStageBytes);
+    const uint32_t scale_bytes = static_cast<uint32_t>(hidden_row_bytes) / kGroup;
+    GM_ADDR scales = Mxfp8 ? ScalePlane(hidden_buf_gm, route_count, hidden_row_bytes) : nullptr;
+    const int64_t aiv_index = AscendC::GetBlockIdx();
+    const int64_t aiv_count = AscendC::GetBlockNum();
+    __gm__ int32_t *duplicate_groups = reinterpret_cast<__gm__ int32_t *>(dup_groups_gm);
+    __gm__ int32_t *duplicate_local_offsets = reinterpret_cast<__gm__ int32_t *>(dup_loffs_gm);
+    __gm__ int32_t *duplicate_counts = reinterpret_cast<__gm__ int32_t *>(dup_counts_gm);
+    int64_t number_of_groups = duplicate_counts[0];
+    int64_t number_of_duplicate_offsets = duplicate_counts[1];
+    if (number_of_groups <= 0 || number_of_duplicate_offsets <= 0) {
+        return;
+    }
+    if (number_of_groups > route_count) {
+        number_of_groups = route_count;
+    }
+    if (number_of_duplicate_offsets > route_count) {
+        number_of_duplicate_offsets = route_count;
+    }
+
+    int64_t group_begin = 0;
+    int64_t group_end = 0;
+    DispatchSplitRange(number_of_groups, aiv_count, aiv_index, group_begin, group_end);
+    if (group_begin >= group_end) {
+        return;
+    }
+
+    AscendC::LocalTensor<int32_t> group_stage = mte_buffer.Get<int32_t>();
+    AscendC::LocalTensor<int32_t> loff_stage = local_copy_buffer.Get<int32_t>();
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t hidden_stage_index = 0;
+
+    for (int64_t tile_begin = group_begin; tile_begin < group_end;) {
+        int64_t tile_count = group_end - tile_begin;
+        if (tile_count > static_cast<int64_t>(kDuplicateGroupsPerTile)) {
+            tile_count = kDuplicateGroupsPerTile;
+        }
+        CopyGmInt32ToUb(group_stage,
+            duplicate_groups + tile_begin * kDuplicateGroupFields,
+            static_cast<uint32_t>(tile_count * kDuplicateGroupFields));
+
+        int64_t loff_span_begin = number_of_duplicate_offsets;
+        int64_t loff_span_end = 0;
+        for (int64_t local_group_index = 0; local_group_index < tile_count; ++local_group_index) {
+            const uint32_t group_offset = static_cast<uint32_t>(local_group_index * kDuplicateGroupFields);
+            const int32_t primary_local_offset = group_stage.GetValue(group_offset);
+            const int32_t duplicate_list_begin = group_stage.GetValue(group_offset + 1);
+            int64_t duplicate_count = group_stage.GetValue(group_offset + 2);
+            if (primary_local_offset < 0 || duplicate_list_begin < 0 || duplicate_count <= 0 ||
+                primary_local_offset >= route_count || duplicate_list_begin >= number_of_duplicate_offsets) {
+                continue;
+            }
+            const int64_t available_duplicates = number_of_duplicate_offsets - duplicate_list_begin;
+            if (duplicate_count > available_duplicates) {
+                duplicate_count = available_duplicates;
+            }
+            if (duplicate_list_begin < loff_span_begin) {
+                loff_span_begin = duplicate_list_begin;
+            }
+            const int64_t duplicate_list_end = duplicate_list_begin + duplicate_count;
+            if (duplicate_list_end > loff_span_end) {
+                loff_span_end = duplicate_list_end;
+            }
+        }
+
+        const int64_t loff_span = loff_span_end > loff_span_begin ?
+            loff_span_end - loff_span_begin : 0;
+        const bool stage_duplicate_offsets = loff_span > 0 &&
+            loff_span <= static_cast<int64_t>(kDuplicateLoffStagingBytes / sizeof(int32_t));
+        if (stage_duplicate_offsets) {
+            CopyGmInt32ToUb(loff_stage, duplicate_local_offsets + loff_span_begin,
+                static_cast<uint32_t>(loff_span));
+        }
+
+        for (int64_t local_group_index = 0; local_group_index < tile_count; ++local_group_index) {
+            const uint32_t group_offset = static_cast<uint32_t>(local_group_index * kDuplicateGroupFields);
+            const int32_t primary_local_offset = group_stage.GetValue(group_offset);
+            const int32_t duplicate_list_begin = group_stage.GetValue(group_offset + 1);
+            int64_t duplicate_count = group_stage.GetValue(group_offset + 2);
+            if (primary_local_offset < 0 || duplicate_list_begin < 0 || duplicate_count <= 0 ||
+                primary_local_offset >= route_count || duplicate_list_begin >= number_of_duplicate_offsets) {
+                continue;
+            }
+            const int64_t available_duplicates = number_of_duplicate_offsets - duplicate_list_begin;
+            if (duplicate_count > available_duplicates) {
+                duplicate_count = available_duplicates;
+            }
+
+            GM_ADDR primary_hidden_row =
+                hidden_buf_gm + static_cast<int64_t>(primary_local_offset) * hidden_row_bytes;
+            for (int64_t hidden_offset_bytes = 0; hidden_offset_bytes < hidden_row_bytes;
+                hidden_offset_bytes += kDuplicateHiddenStageBytes) {
+                int64_t current_hidden_bytes = hidden_row_bytes - hidden_offset_bytes;
+                if (current_hidden_bytes > static_cast<int64_t>(kDuplicateHiddenStageBytes)) {
+                    current_hidden_bytes = kDuplicateHiddenStageBytes;
+                }
+                const AscendC::TEventID event_id = hidden_stage_index == 0 ? EVENT_ID0 : EVENT_ID1;
+                AscendC::LocalTensor<uint8_t> hidden_stage = slot_select_buffer.GetWithOffset<uint8_t>(
+                    kDuplicateHiddenStageBytes, hidden_stage_index * kDuplicateHiddenStageBytes);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                CopyGmBytesToUb(hidden_stage, primary_hidden_row + hidden_offset_bytes,
+                    static_cast<uint32_t>(current_hidden_bytes), event_id);
+
+                if constexpr (Mxfp8) {
+                    CopyGmBytesToUb(hidden_stage[hidden_row_bytes],
+                        scales + static_cast<int64_t>(primary_local_offset) * scale_bytes, scale_bytes, event_id);
+                }
+                for (int64_t duplicate_index = 0; duplicate_index < duplicate_count; ++duplicate_index) {
+                    const int64_t loff_index = duplicate_list_begin + duplicate_index;
+                    const int32_t duplicate_local_offset = stage_duplicate_offsets ?
+                        loff_stage.GetValue(static_cast<uint32_t>(loff_index - loff_span_begin)) :
+                        duplicate_local_offsets[loff_index];
+                    if (duplicate_local_offset < 0 || duplicate_local_offset >= route_count) {
+                        continue;
+                    }
+                    GM_ADDR duplicate_hidden_chunk = hidden_buf_gm +
+                        static_cast<int64_t>(duplicate_local_offset) * hidden_row_bytes + hidden_offset_bytes;
+                    IssueUbBytesToGm(duplicate_hidden_chunk, hidden_stage,
+                        static_cast<uint32_t>(current_hidden_bytes));
+                    if constexpr (Mxfp8) {
+                        IssueUbBytesToGm(scales + static_cast<int64_t>(duplicate_local_offset) * scale_bytes,
+                            hidden_stage[hidden_row_bytes], scale_bytes);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                hidden_stage_index ^= 1U;
+            }
+        }
+
+        tile_begin += tile_count;
+    }
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
 } // namespace DispatchMoonep
 
 // ============================================================
@@ -878,6 +1058,9 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
     GM_ADDR hidden_gm,
     GM_ADDR weights_gm,
     GM_ADDR dst_gm,
+    GM_ADDR dup_groups_gm,
+    GM_ADDR dup_loffs_gm,
+    GM_ADDR dup_counts_gm,
     GM_ADDR hidden_buf_gm,
     GM_ADDR weights_buf_gm,
     GM_ADDR sync_buffer_gm,
@@ -891,6 +1074,7 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
 {
     if constexpr (g_coreType == AscendC::AIV) {
         if (hidden_gm == nullptr || weights_gm == nullptr || dst_gm == nullptr ||
+            (!FusedMxfp8 && (dup_groups_gm == nullptr || dup_loffs_gm == nullptr || dup_counts_gm == nullptr)) ||
             hidden_buf_gm == nullptr || weights_buf_gm == nullptr ||
             sync_buffer_gm == nullptr) {
             return;
@@ -989,6 +1173,17 @@ __forceinline__ __aicore__ void MoonEPDispatchUdmaKernelImpl(
                 route_count, nvs_slots, auxiliary_index, auxiliary_count);
         }
 
+        // Duplicate expansion requires every local and remote primary to be visible.
+        aclshmemx_sync_vec_all();
+
+        if (!FusedMxfp8 || (dup_groups_gm != nullptr && dup_loffs_gm != nullptr && dup_counts_gm != nullptr)) {
+            DispatchMoonep::DispatchEpilogue<FusedMxfp8>(
+                hidden_buf_gm, dup_groups_gm, dup_loffs_gm, dup_counts_gm,
+                nvs_slots, FusedMxfp8 ? logical_hidden / sizeof(DispatchMoonep::DataType) : hidden_dim,
+                mte_buffer, local_copy_buffer, slot_select_buffer);
+        }
+
+        // Finish duplicate expansion on all ranks before consuming the output.
         aclshmemx_sync_vec_all();
         if constexpr (FusedMxfp8) {
             CopySeparateOutputs(slot_select_buffer.Get<uint8_t>(), mxfp8_output, mxfp8_output_scales,
@@ -1007,6 +1202,9 @@ moonep_dispatch_udma_kernel(
     GM_ADDR hidden_gm,
     GM_ADDR weights_gm,
     GM_ADDR dst_gm,
+    GM_ADDR dup_groups_gm,
+    GM_ADDR dup_loffs_gm,
+    GM_ADDR dup_counts_gm,
     GM_ADDR hidden_buf_gm,
     GM_ADDR weights_buf_gm,
     GM_ADDR sync_buffer_gm,
@@ -1015,6 +1213,7 @@ moonep_dispatch_udma_kernel(
 {
     MoonEPDispatchUdmaKernelImpl<false>(
         hidden_gm, weights_gm, dst_gm,
+        dup_groups_gm, dup_loffs_gm, dup_counts_gm,
         hidden_buf_gm, weights_buf_gm, sync_buffer_gm,
         tiling, magic);
 }
@@ -1022,9 +1221,11 @@ moonep_dispatch_udma_kernel(
 __aicore__ inline void
 moonep_dispatch_mxfp8_udma_kernel(
     GM_ADDR input, GM_ADDR input_scales, GM_ADDR output, GM_ADDR output_scales, GM_ADDR row_bound,
-    GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR hidden_buf, GM_ADDR weights_buf,
+    GM_ADDR packed_input, GM_ADDR weights, GM_ADDR dst, GM_ADDR dup_groups, GM_ADDR dup_loffs,
+    GM_ADDR dup_counts, GM_ADDR hidden_buf, GM_ADDR weights_buf,
     GM_ADDR sync_buffer, ascend_moonep::MoonEPDispatchTilingData tiling, uint64_t magic) {
     MoonEPDispatchUdmaKernelImpl<true>(
-        packed_input, weights, dst, hidden_buf, weights_buf, sync_buffer, tiling, magic,
+        packed_input, weights, dst, dup_groups, dup_loffs, dup_counts,
+        hidden_buf, weights_buf, sync_buffer, tiling, magic,
         input, input_scales, output, output_scales, row_bound);
 }

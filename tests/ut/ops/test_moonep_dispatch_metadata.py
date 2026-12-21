@@ -14,7 +14,9 @@ from vllm_ascend.ops.fused_moe import moonep_comm, moonep_weight_manager
 
 
 @pytest.mark.parametrize("use_mxfp8", [False, True], ids=["bf16", "mxfp8"])
-def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8):
+@pytest.mark.parametrize("send_weights", [False, True], ids=["no-dedup", "dedup"])
+def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, send_weights):
+    capabilities = {"config": MoonEPConfig(enable_source_deduplication=send_weights)}
     expected_counts = torch.tensor([3, 0, 4], dtype=torch.int64)
     cu = torch.tensor([0, 0, 3, 3, 7], dtype=torch.int32)
     plan = SimpleNamespace(local_counts=expected_counts)
@@ -24,6 +26,7 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8):
     dispatch_mxfp8 = Mock(return_value=(rows, scales, None, cu, plan))
     combine = Mock(return_value=(rows, None, None))
     buffer = SimpleNamespace(
+        _require_ctx=lambda: capabilities,
         dispatch=dispatch,
         dispatch_mxfp8=dispatch_mxfp8,
         combine_weighted=combine,
@@ -62,8 +65,11 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8):
     skipped.assert_not_called()
     _, dispatched_weights, expert_ids = selected.call_args.args
     torch.testing.assert_close(expert_ids[:2], topk.to(torch.int32))
-    assert dispatched_weights is None
-    assert "route" not in pads
+    if send_weights:
+        torch.testing.assert_close(dispatched_weights[:2], original_weights)
+    else:
+        assert dispatched_weights is None
+        assert "route" not in pads
 
     torch.testing.assert_close(out.group_list, expected_counts)
     assert out.group_list is expected_counts
@@ -281,7 +287,7 @@ def test_cache_reuses_slots_only_within_configured_capacity():
 def test_moonep_checks_configuration_before_shmem(monkeypatch):
     group = SimpleNamespace(world_size=2, cpu_group=object())
     config = MoonEPConfig(enable_moonep=True)
-    peer = MoonEPConfig(enable_moonep=True, cached_expert_count=1)
+    peer = MoonEPConfig(enable_moonep=True, enable_source_deduplication=True)
 
     def gather(result, local, *, group):
         result[:] = [local, peer]

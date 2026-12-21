@@ -19,6 +19,9 @@ void LaunchPlanningKernel(
     torch::Tensor dst,
     torch::Tensor cu_seqlens,
     torch::Tensor experts_to_copy,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor tpe_all,
     torch::Tensor tpe_prefix,
     torch::Tensor balance,
@@ -27,6 +30,8 @@ void LaunchPlanningKernel(
     torch::Tensor alloc_cumsum,
     torch::Tensor expert_offsets,
     torch::Tensor core_expert_counts,
+    torch::Tensor dup_workspace,
+    torch::Tensor dup_key_workspace,
     const ascend_moonep::PlanningTilingData& tiling,
     void* symmetric_buffer,
     int64_t symmetric_buffer_bytes,
@@ -40,6 +45,9 @@ void LaunchPlanningKernel(
     auto buf_dst = ByteView(dst);
     auto buf_cu_seqlens = ByteView(cu_seqlens);
     auto buf_experts_to_copy = ByteView(experts_to_copy);
+    auto buf_dup_groups = ByteView(dup_groups);
+    auto buf_dup_loffs = ByteView(dup_loffs);
+    auto buf_dup_counts = ByteView(dup_counts);
     auto buf_tpe_all = ByteView(tpe_all);
     auto buf_tpe_prefix = ByteView(tpe_prefix);
     auto buf_balance = ByteView(balance);
@@ -48,18 +56,20 @@ void LaunchPlanningKernel(
     auto buf_alloc_cumsum = ByteView(alloc_cumsum);
     auto buf_expert_offsets = ByteView(expert_offsets);
     auto buf_core_expert_counts = ByteView(core_expert_counts);
-    const std::array<int64_t, 13> config = {
+    auto buf_dup_workspace = ByteView(dup_workspace);
+    auto buf_dup_key_workspace = ByteView(dup_key_workspace);
+    const std::array<int64_t, 16> config = {
         tiling.rank, tiling.world_size, tiling.num_tokens, tiling.num_topk,
         tiling.num_experts, tiling.num_max_tokens_per_rank, tiling.num_prefetch_slots, tiling.block_dim,
-        tiling.symmetric_tpe_offset, tiling.owner_reduce_tile_elems,
-        tiling.num_valid_tokens, static_cast<int64_t>(tiling.load_stats_barrier_mode), static_cast<int64_t>(ffts_addr)
+        tiling.symmetric_tpe_offset, tiling.symmetric_dup_rank_counts_offset, tiling.source_dup_tokens_per_tile, tiling.owner_reduce_tile_elems,
+        tiling.num_valid_tokens, tiling.skip_source_dup, static_cast<int64_t>(tiling.load_stats_barrier_mode), static_cast<int64_t>(ffts_addr)
     };
     at::IntArrayRef launch_config(config);
     EXEC_NPU_CMD(aclnnMoonepPlanning,
         buf_topk_idx, buf_local_counts, launch_config, buf_symmetric_buffer, buf_dst,
-        buf_cu_seqlens, buf_experts_to_copy,
+        buf_cu_seqlens, buf_experts_to_copy, buf_dup_groups, buf_dup_loffs, buf_dup_counts,
         buf_tpe_all, buf_tpe_prefix, buf_balance, buf_z_tensor, buf_alloc_tensor,
-        buf_alloc_cumsum, buf_expert_offsets, buf_core_expert_counts);
+        buf_alloc_cumsum, buf_expert_offsets, buf_core_expert_counts, buf_dup_workspace, buf_dup_key_workspace);
 }
 
 constexpr int64_t kMinPlanningCores = 8;
@@ -68,10 +78,20 @@ constexpr int64_t kMaxPlanningRanks = 1024;
 constexpr int64_t kInt32Bytes = 4;
 constexpr int64_t kUbAlignBytes = 32;
 constexpr int64_t kAlignElems = kUbAlignBytes / kInt32Bytes;
+constexpr int64_t kDupSrcTileElems = 1024;
 constexpr int64_t kDstTileElems = 1024;
 constexpr int64_t kRouteHistogramTileElems = 4096;
 constexpr int64_t kDstSimtContextBytes = 64;
+constexpr int64_t kSourceDupSimtMaxThreads = 1024;
+constexpr int64_t kSourceDupInboxSlotElems = kAlignElems;
 constexpr int64_t kPrefetchSimtMaxThreads = 1024;
+constexpr int64_t kSourceDupPreferredTokens = 256;
+constexpr int64_t kSourceDupThreadAlign = 32;
+constexpr int64_t kSourceDupPackTinyChunkGroups = 16;
+constexpr int64_t kSourceDupPackSmallChunkGroups = 32;
+constexpr int64_t kSourceDupPackMediumChunkGroups = 64;
+constexpr int64_t kSourceDupPackLargeChunkGroups = 128;
+constexpr int64_t kSourceDupPackXLargeChunkGroups = 256;
 constexpr int64_t kOwnerReduceMaxExperts = 64;
 constexpr int64_t kOwnerReduceTotalBytes = kUbAlignBytes;
 constexpr uint64_t kPlanningUbSizeBytes = 216 * 1024;
@@ -91,6 +111,8 @@ struct PlanningWorkspaceLayout {
     WorkspaceSlice alloc_cumsum;
     WorkspaceSlice expert_offsets;
     WorkspaceSlice core_expert_counts;
+    WorkspaceSlice dup_workspace;
+    WorkspaceSlice dup_key_workspace;
     int64_t total_elems;
 };
 
@@ -146,6 +168,95 @@ int64_t SelectOwnerReduceTileElems(
         kOwnerReduceMaxExperts,
         experts_per_rank,
         row_budget_bytes / kInt32Bytes});
+}
+
+int64_t SourceDupPackChunkGroups(int64_t world_size, int64_t num_topk) {
+    if (world_size <= 32 && num_topk <= 8) {
+        return kSourceDupPackTinyChunkGroups;
+    }
+    if (world_size <= 32) {
+        return kSourceDupPackSmallChunkGroups;
+    }
+    if (world_size <= 128) {
+        return kSourceDupPackMediumChunkGroups;
+    }
+    if (world_size <= 256) {
+        return kSourceDupPackLargeChunkGroups;
+    }
+    return kSourceDupPackXLargeChunkGroups;
+}
+
+int64_t SourceDupUbBytes(
+    int64_t world_size,
+    int64_t num_topk,
+    int64_t tokens_per_tile) {
+    const int64_t route_tile_elems = CheckedMul(tokens_per_tile, num_topk, "route tile");
+    const int64_t staging_elems = std::max(route_tile_elems + world_size * 7, world_size * 2);
+    const int64_t prefix_bytes =
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(staging_elems * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes);
+
+    const int64_t max_group_count = route_tile_elems / 2;
+    const int64_t group_send_elems = std::max(max_group_count * 3 + world_size * 7, world_size * 2);
+    const int64_t raw_group_tile_elems = std::max(max_group_count * 4, group_send_elems);
+    const int64_t raw_loff_tile_elems = route_tile_elems + world_size * 7;
+    const int64_t pack_chunk_groups =
+        SourceDupPackChunkGroups(world_size, num_topk);
+    const int64_t pack_chunk_count =
+        (max_group_count + pack_chunk_groups - 1) / pack_chunk_groups;
+    const int64_t pack_hist_row_bytes =
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes);
+    const int64_t pack_hist_bytes =
+        CheckedMul(pack_chunk_count, pack_hist_row_bytes, "source dup pack histogram");
+    const int64_t group_bytes =
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(staging_elems * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(world_size * 5 * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(raw_group_tile_elems * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(raw_loff_tile_elems * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(group_send_elems * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes) +
+        4 * AlignUp(tokens_per_tile * kInt32Bytes, kUbAlignBytes) +
+        AlignUp(route_tile_elems * kInt32Bytes, kUbAlignBytes) +
+        pack_hist_bytes;
+    const int64_t materialize_bytes =
+        AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes) +
+        2 * AlignUp(kDupSrcTileElems * kInt32Bytes, kUbAlignBytes);
+    return std::max({prefix_bytes, group_bytes, materialize_bytes});
+}
+
+uint32_t SelectSourceDupTokensPerTile(
+    int64_t world_size,
+    int64_t num_topk,
+    uint64_t ub_size) {
+    int64_t preferred_tokens = std::max(kSourceDupPreferredTokens, kDupSrcTileElems / num_topk);
+    preferred_tokens = std::min(preferred_tokens, kSourceDupSimtMaxThreads);
+    if (preferred_tokens >= kSourceDupThreadAlign) {
+        preferred_tokens = AlignDown(preferred_tokens, kSourceDupThreadAlign);
+    }
+    for (int64_t tokens = preferred_tokens;
+         tokens >= kSourceDupThreadAlign;
+         tokens -= kSourceDupThreadAlign) {
+        if (SourceDupUbBytes(world_size, num_topk, tokens) <= static_cast<int64_t>(ub_size)) {
+            return static_cast<uint32_t>(tokens);
+        }
+    }
+    for (int64_t tokens = std::min(preferred_tokens, kSourceDupThreadAlign - 1);
+         tokens > 0;
+         --tokens) {
+        if (SourceDupUbBytes(world_size, num_topk, tokens) <= static_cast<int64_t>(ub_size)) {
+            return static_cast<uint32_t>(tokens);
+        }
+    }
+    TORCH_CHECK(
+        false,
+        "planning source duplicate UB workspace cannot hold one token when world_size=",
+        world_size,
+        ", num_topk=",
+        num_topk);
+    return 0;
 }
 
 PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
@@ -239,6 +350,37 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
         epn,
         core_num,
         static_cast<int64_t>(kPlanningUbSizeBytes));
+    const int64_t source_dup_tokens_per_tile =
+        SelectSourceDupTokensPerTile(world_size, num_topk, kPlanningUbSizeBytes);
+    const int64_t max_tokens_per_core = (num_tokens + core_num - 1) / core_num;
+    const int64_t max_tiles_per_core =
+        (max_tokens_per_core + source_dup_tokens_per_tile - 1) /
+        source_dup_tokens_per_tile;
+    const int64_t dup_count_elems = kMaxPlanningCores * world_size * 2;
+    const int64_t tile_count_row_elems = AlignUp(world_size * 2, kAlignElems);
+    const int64_t source_dup_workspace_elems =
+        dup_count_elems + core_num * max_tiles_per_core * tile_count_row_elems;
+    const int64_t dup_workspace_elems = source_dup_workspace_elems;
+
+    const int64_t max_routes_per_core = CheckedMul(max_tokens_per_core, num_topk, "routes per core");
+    const int64_t payload_prefix_elems = kMaxPlanningCores * world_size * 2;
+    const int64_t group_workspace_stride = (max_routes_per_core / 2) * 3;
+    const int64_t loff_workspace_stride = max_routes_per_core;
+    const int64_t payload_workspace_elems =
+        payload_prefix_elems + core_num * (group_workspace_stride + loff_workspace_stride);
+    const int64_t route_tile_elems = source_dup_tokens_per_tile * num_topk;
+    const int64_t prebuilt_group_stride =
+        AlignUp((route_tile_elems / 2) * 3 + world_size * 7, kAlignElems);
+    const int64_t prebuilt_loff_stride =
+        AlignUp(route_tile_elems + world_size * 7, kAlignElems);
+    const int64_t prebuilt_group_off = AlignUp(payload_workspace_elems, kAlignElems);
+    const int64_t prebuilt_tile_slots = core_num * max_tiles_per_core;
+    const int64_t prebuilt_loff_off =
+        prebuilt_group_off + prebuilt_tile_slots * prebuilt_group_stride;
+    const int64_t source_dup_key_workspace_elems =
+        prebuilt_loff_off + prebuilt_tile_slots * prebuilt_loff_stride;
+    const int64_t dup_key_workspace_elems = source_dup_key_workspace_elems;
+
     PlanningWorkspaceLayout layout{};
     int64_t cursor = 0;
     auto add = [&](WorkspaceSlice& slice, int64_t size) {
@@ -268,10 +410,13 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
         core_expert_count_elems <=
             std::numeric_limits<int64_t>::max() - cursor_worker_scratch_elems,
         "core expert count workspace size overflow");
-    // The tail stores one private 32-byte total per cursor worker.
+    // The tail stores one private 32-byte total per cursor worker. Keeping it
+    // with the cursor table avoids reusing source-dup workspace across stages.
     add(
         layout.core_expert_counts,
         core_expert_count_elems + cursor_worker_scratch_elems);
+    add(layout.dup_workspace, dup_workspace_elems);
+    add(layout.dup_key_workspace, dup_key_workspace_elems);
     layout.total_elems = AlignUp(cursor, kAlignElems);
     TORCH_CHECK(
         layout.total_elems <= std::numeric_limits<int32_t>::max(),
@@ -313,7 +458,19 @@ int64_t PlanningSymmetricWorkspaceBytes(
     TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     TORCH_CHECK(num_max_tokens_per_rank > 0, "num_max_tokens_per_rank must be positive");
     TORCH_CHECK(world_size > 0, "world_size must be positive");
-    return CheckedMul(AlignUp(num_experts, kAlignElems), kInt32Bytes, "planning symmetric workspace");
+    const int64_t dup_rank_counts_off = AlignUp(num_experts, kAlignElems);
+    const int64_t dup_payload_done_off = dup_rank_counts_off +
+        CheckedMul(
+            CheckedMul(world_size, kSourceDupInboxSlotElems, "source dup count inbox"),
+            2,
+            "source dup exchange inboxes");
+    const int64_t dup_groups_off =
+        dup_payload_done_off + AlignUp(world_size, kAlignElems);
+    const int64_t dup_loffs_off =
+        dup_groups_off + AlignUp(num_max_tokens_per_rank * 3, kAlignElems);
+    const int64_t required_ints =
+        dup_loffs_off + AlignUp(num_max_tokens_per_rank, kAlignElems);
+    return CheckedMul(required_ints, kInt32Bytes, "planning symmetric workspace");
 }
 
 int64_t PlanningLocalWorkspaceElements(
@@ -331,6 +488,9 @@ void Planning(
     torch::Tensor dst,
     torch::Tensor cu_seqlens,
     torch::Tensor experts_to_copy,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor local_workspace,
     int64_t symmetric_workspace_addr,
     int64_t symmetric_workspace_bytes,
@@ -343,6 +503,7 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
+    bool enable_source_deduplication,
     int64_t load_stats_barrier_mode,
     const c10::optional<torch::Tensor>& local_counts) {
     TORCH_CHECK(rank == ReadRuntimeState().rank, "rank does not match the active CANN-SHMEM PE");
@@ -350,9 +511,13 @@ void Planning(
     CheckNpuInt32(dst, "dst");
     CheckNpuInt32(cu_seqlens, "cu_seqlens");
     CheckNpuInt32(experts_to_copy, "experts_to_copy");
+    CheckNpuInt32(dup_groups, "dup_groups");
+    CheckNpuInt32(dup_loffs, "dup_loffs");
+    CheckNpuInt32(dup_counts, "dup_counts");
     CheckNpuInt32(local_workspace, "local_workspace");
     for (const auto* entry : {
-             &dst, &cu_seqlens, &experts_to_copy, &local_workspace}) {
+             &dst, &cu_seqlens, &experts_to_copy, &dup_groups,
+             &dup_loffs, &dup_counts, &local_workspace}) {
         CheckSameDevice(*entry, topk_idx, "planning tensor");
     }
 
@@ -404,6 +569,11 @@ void Planning(
     }
     TORCH_CHECK(experts_to_copy.numel() == world_size * num_prefetch_slots,
                 "experts_to_copy shape mismatch");
+    TORCH_CHECK(dup_groups.numel() == num_max_tokens_per_rank * 3,
+                "dup_groups shape mismatch");
+    TORCH_CHECK(dup_loffs.numel() == num_max_tokens_per_rank,
+                "dup_loffs shape mismatch");
+    TORCH_CHECK(dup_counts.numel() == 2, "dup_counts shape mismatch");
     TORCH_CHECK(symmetric_workspace_addr != 0,
                 "planning symmetric workspace address must not be zero");
     TORCH_CHECK(
@@ -432,12 +602,18 @@ void Planning(
     tiling.num_prefetch_slots = static_cast<uint32_t>(num_prefetch_slots);
     tiling.block_dim = static_cast<uint32_t>(core_num);
     tiling.symmetric_tpe_offset = 0;
+    tiling.symmetric_dup_rank_counts_offset =
+        static_cast<uint32_t>(AlignUp(num_experts, kAlignElems));
+    tiling.source_dup_tokens_per_tile =
+        SelectSourceDupTokensPerTile(world_size, num_topk, kPlanningUbSizeBytes);
     tiling.owner_reduce_tile_elems = static_cast<uint32_t>(
         SelectOwnerReduceTileElems(
             world_size,
             num_experts / world_size,
             core_num,
             static_cast<int64_t>(kPlanningUbSizeBytes)));
+    // All EP ranks must agree on whether to exchange duplicate-route metadata.
+    tiling.skip_source_dup = static_cast<uint8_t>(!enable_source_deduplication);
     using BarrierMode = ascend_moonep::PlanningLoadStatsBarrierMode;
     TORCH_CHECK(load_stats_barrier_mode == static_cast<int64_t>(BarrierMode::kAuto) ||
                 load_stats_barrier_mode == static_cast<int64_t>(BarrierMode::kPush) ||
@@ -453,12 +629,17 @@ void Planning(
     auto alloc_cumsum = SliceWorkspace(local_workspace, layout.alloc_cumsum);
     auto expert_offsets = SliceWorkspace(local_workspace, layout.expert_offsets);
     auto core_expert_counts = SliceWorkspace(local_workspace, layout.core_expert_counts);
+    auto dup_workspace = SliceWorkspace(local_workspace, layout.dup_workspace);
+    auto dup_key_workspace = SliceWorkspace(local_workspace, layout.dup_key_workspace);
 
     LaunchPlanningKernel(
         topk_idx,
         dst,
         cu_seqlens,
         experts_to_copy,
+        dup_groups,
+        dup_loffs,
+        dup_counts,
         tpe_all,
         tpe_prefix,
         balance,
@@ -467,6 +648,8 @@ void Planning(
         alloc_cumsum,
         expert_offsets,
         core_expert_counts,
+        dup_workspace,
+        dup_key_workspace,
         tiling,
         reinterpret_cast<void*>(static_cast<uintptr_t>(symmetric_workspace_addr)),
         symmetric_workspace_bytes,

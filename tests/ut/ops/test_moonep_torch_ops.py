@@ -125,11 +125,13 @@ def test_planning_workspace_lifetime(native_ops, monkeypatch):
         planning_num_sms=8,
         planning_workspace=torch.zeros(1, dtype=torch.int32),
     )
-    plan = SimpleNamespace(dst=None, experts_to_copy=None, local_counts=None)
+    plan = SimpleNamespace(
+        dst=None, experts_to_copy=None, dup_groups=None, dup_loffs=None, dup_counts=None, local_counts=None
+    )
     for _ in range(2):
         planning.compute(ctx, None, None, plan)
     translate.assert_called_once_with(8192, "planning_workspace")
-    assert launch.call_args.args[5:7] == (12288, 128)
+    assert launch.call_args.args[8:10] == (12288, 128)
     planning.destroy()
     planning.destroy()
     allocation.destroy.assert_called_once_with()
@@ -193,6 +195,9 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
                 "dst",
                 "cu_seqlens",
                 "experts_to_copy",
+                "dup_groups",
+                "dup_loffs",
+                "dup_counts",
                 "local_workspace",
                 "local_counts",
             },
@@ -228,13 +233,14 @@ class CaptureMoonEPOps(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("udma", [False, True])
-def test_launchers_use_registered_schemas(native_ops, udma):
+@pytest.mark.parametrize("dedup", [False, True])
+def test_launchers_use_registered_schemas(native_ops, udma, dedup):
     from vllm_ascend.moonep.ops import DispatchOp, PrefetchOp
 
     ids = torch.zeros(1, dtype=torch.int32)
     hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
     sync = torch.zeros(8, dtype=torch.uint8)
-    plan = SimpleNamespace(dst=ids)
+    plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
     ctx = dict(
         hidden_buf=hidden,
         dispatch_sync_buffer=sync,
@@ -246,13 +252,16 @@ def test_launchers_use_registered_schemas(native_ops, udma):
         B=1,
         rank=0,
         num_valid_tokens=1,
-        config=MoonEPConfig(),
+        config=MoonEPConfig(enable_source_deduplication=dedup),
         use_udma=udma,
     )
     home = hidden.reshape(1, 1, 1)
     slots = torch.empty_like(home)
     with CaptureMoonEPOps() as capture:
         launchers.launch_planning_op(
+            ids,
+            ids,
+            ids,
             ids,
             ids,
             ids,
@@ -269,6 +278,7 @@ def test_launchers_use_registered_schemas(native_ops, udma):
             8,
             0,
             1,
+            enable_source_deduplication=dedup,
             load_stats_barrier_mode=2,
             local_counts=None,
         )
@@ -281,11 +291,13 @@ def test_launchers_use_registered_schemas(native_ops, udma):
         native_ops.moonep_dispatch.mxfp8,
         native_ops.moonep_prefetch.default,
     ]
-    assert [arg.name for arg in native_ops.moonep_planning.default._schema.arguments][-2:] == [
+    assert [arg.name for arg in native_ops.moonep_planning.default._schema.arguments][-3:] == [
+        "enable_source_deduplication",
         "load_stats_barrier_mode",
         "local_counts",
     ]
-    assert capture.calls[0][1][16] == 2
+    assert capture.calls[0][1][19:21] == (dedup, 2)
+    assert capture.calls[2][1][-2] is dedup
     assert all(args[-1] is udma for _, args in capture.calls[1:])
 
 
@@ -297,7 +309,7 @@ def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
     ids = torch.zeros(8, dtype=torch.int32)
     weights = torch.ones(8, dtype=torch.float32)
     sync = torch.empty(32, dtype=torch.uint8)
-    plan = SimpleNamespace(dst=ids)
+    plan = SimpleNamespace(dst=ids, dup_groups=ids, dup_loffs=ids, dup_counts=ids)
     ctx = dict(hidden_buf=hidden, combine_sync_buffer=sync, S=4, K=1, H=32, R=1, rank=0, num_valid_tokens=4)
     stream = Mock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda device: stream)
@@ -312,7 +324,7 @@ def test_weighted_combine_reuses_growing_workspace(native_ops, monkeypatch):
     assert all(op == native_ops.moonep_combine_weighted.default for op, _ in capture.calls)
     args4, args8, args4_again = [args for _, args in capture.calls[1:]]
     assert all(args[-2] is sync for args in (args4, args8, args4_again))
-    bytes_per_route = hidden.size(1) * hidden.element_size()
+    bytes_per_route = hidden.size(1) * hidden.element_size() + ids.element_size()
     assert args4[-1].numel() == 4 * bytes_per_route
     assert args8[-1].numel() == 8 * bytes_per_route
     assert args4_again[-1] is args8[-1]

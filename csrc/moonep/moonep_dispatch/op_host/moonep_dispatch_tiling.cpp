@@ -29,6 +29,9 @@ ge::graphStatus Tile(gert::TilingContext* context)
                   context->GetOutputShape(0) == nullptr || context->GetOutputShape(1) == nullptr)) {
         return ge::GRAPH_FAILED;
     }
+    if (!mxfp8 && context->GetOptionalInputShape(7) == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     if (udma && (context->GetOutputShape(5) == nullptr ||
                  (mxfp8 && context->GetOutputShape(2) == nullptr))) {
         return ge::GRAPH_FAILED;

@@ -558,6 +558,11 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         hidden_c = pads["hidden"][:capacity]
         topk_c = pads["topk"][:capacity]
         dispatch_route_weights = None
+        if buffer._require_ctx()["config"].enable_source_deduplication:
+            if "route" not in pads:
+                pads["route"] = torch.zeros_like(pads["topk"], dtype=torch.float32)
+            dispatch_route_weights = pads["route"][:capacity]
+            dispatch_route_weights[:T].copy_(topk_weights)
         if hidden_states.dtype != torch.bfloat16:
             hidden_states = hidden_states.to(torch.bfloat16)
         if not use_mxfp8:

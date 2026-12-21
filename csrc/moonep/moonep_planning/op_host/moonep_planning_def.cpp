@@ -18,6 +18,12 @@ public:
             .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("experts_to_copy").ParamType(OPTIONAL)
             .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("dup_groups").ParamType(OPTIONAL)
+            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("dup_loffs").ParamType(OPTIONAL)
+            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("dup_counts").ParamType(REQUIRED)
+            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("tpe_all").ParamType(REQUIRED)
             .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("tpe_prefix").ParamType(REQUIRED)
@@ -33,6 +39,10 @@ public:
         this->Output("expert_offsets").ParamType(REQUIRED)
             .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("core_expert_counts").ParamType(REQUIRED)
+            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("dup_workspace").ParamType(OPTIONAL)
+            .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("dup_key_workspace").ParamType(OPTIONAL)
             .DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Attr("launch_config").AttrType(REQUIRED).ListInt();
         OpAICoreConfig config;

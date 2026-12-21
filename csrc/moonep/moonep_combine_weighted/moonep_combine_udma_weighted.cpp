@@ -16,28 +16,38 @@ void LaunchMoonEPUdmaWeightedCombineKernel(
     torch::Tensor hidden_nvsh,
     torch::Tensor sync_buffer,
     torch::Tensor dst,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor output_sh,
     const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     void* local_workspace,
     int64_t local_workspace_bytes,
     uint64_t invocation_magic,
-    torch::Tensor source_topk_weights_sk) {
+    torch::Tensor source_topk_weights_sk,
+    void* normalized_dst,
+    int64_t normalized_dst_bytes) {
     TORCH_CHECK(local_workspace != nullptr, "local_workspace must not be null");
 
     auto buf_hidden_nvsh = ByteView(hidden_nvsh);
     auto buf_dst = ByteView(dst);
+    auto buf_dup_groups = ByteView(dup_groups);
+    auto buf_dup_loffs = ByteView(dup_loffs);
+    auto buf_dup_counts = ByteView(dup_counts);
     auto buf_source_topk_weights_sk = ByteView(source_topk_weights_sk);
     auto buf_output_sh = ByteView(output_sh);
     auto buf_sync_buffer = ByteView(sync_buffer);
     auto buf_local_workspace = ByteView(local_workspace, local_workspace_bytes);
+    auto buf_normalized_dst = ByteView(normalized_dst, normalized_dst_bytes);
     const std::array<int64_t, 7> config = {
         tiling.rank, tiling.R, tiling.S, tiling.H, tiling.K,
         tiling.num_valid_tokens, static_cast<int64_t>(invocation_magic),
     };
     at::IntArrayRef launch_config(config);
     EXEC_NPU_CMD(aclnnMoonepCombineWeighted,
-        buf_hidden_nvsh, buf_source_topk_weights_sk, buf_dst, launch_config, buf_output_sh, buf_sync_buffer,
-        buf_local_workspace);
+        buf_hidden_nvsh, buf_source_topk_weights_sk, buf_dst, buf_dup_groups, buf_dup_loffs,
+        buf_dup_counts, launch_config, buf_output_sh, buf_sync_buffer,
+        buf_local_workspace, buf_normalized_dst);
 }
 
 void CheckSameDevice(
@@ -75,20 +85,32 @@ UdmaCombineWorkspaceLayout GetUdmaCombineWorkspaceLayout(
     TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / h / sizeof(c10::BFloat16),
                 "MoonEP UDMA combine hidden workspace size overflows uint64_t");
     const uint64_t hidden_bytes = slots * h * sizeof(c10::BFloat16);
-    TORCH_CHECK(hidden_bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+    TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / sizeof(int32_t),
+                "MoonEP UDMA combine routing workspace size overflows uint64_t");
+    const uint64_t routing_bytes = slots * sizeof(int32_t);
+    TORCH_CHECK(
+        hidden_bytes <=
+            std::numeric_limits<uint64_t>::max() - routing_bytes,
+        "MoonEP UDMA combine gathered hidden workspace size overflows uint64_t");
+    const uint64_t bytes = hidden_bytes + routing_bytes;
+    TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                 "MoonEP UDMA combine workspace size overflows int64_t");
-    return {hidden_bytes};
+    return {hidden_bytes, routing_bytes, bytes};
 }
 
 void MoonEPUdmaCombineWeighted(
     torch::Tensor hidden_nvsh, torch::Tensor source_topk_weights_sk,
     torch::Tensor sync_buffer, torch::Tensor dst,
+    torch::Tensor dup_groups, torch::Tensor dup_loffs, torch::Tensor dup_counts,
     torch::Tensor output_sh, int64_t S, int64_t num_valid_tokens,
     int64_t H, int64_t K, int64_t R, int64_t rank,
     torch::Tensor local_workspace, const UdmaCombineWorkspaceLayout& workspace) {
     CheckNpuContiguous(hidden_nvsh, "hidden_nvsh");
     CheckNpuContiguous(sync_buffer, "sync_buffer");
     CheckNpuContiguous(dst, "dst");
+    CheckNpuContiguous(dup_groups, "dup_groups");
+    CheckNpuContiguous(dup_loffs, "dup_loffs");
+    CheckNpuContiguous(dup_counts, "dup_counts");
 
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
                 "S/H/K/R must be positive");
@@ -118,6 +140,8 @@ void MoonEPUdmaCombineWeighted(
         static_cast<uint64_t>(S) * static_cast<uint64_t>(K);
     TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max(),
                 "S*K must fit in uint32");
+    TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max() / 3,
+                "S*K is too large for dup_groups indexing");
     TORCH_CHECK(static_cast<uint64_t>(R) * num_output_slots_u64 < (1ull << 31),
                 "MoonEP combine requires R*NvS to fit in positive int32 encoding");
     const int64_t NvS = static_cast<int64_t>(num_output_slots_u64);
@@ -135,6 +159,9 @@ void MoonEPUdmaCombineWeighted(
     TORCH_CHECK(static_cast<uint64_t>(sync_buffer.numel()) >=
                     static_cast<uint64_t>(R) * kGroupSyncBytesPerRank,
                 "sync_buffer is too small for grouped combine");
+    CheckSameDevice(dup_groups, hidden_nvsh, "dup_groups");
+    CheckSameDevice(dup_loffs, hidden_nvsh, "dup_loffs");
+    CheckSameDevice(dup_counts, hidden_nvsh, "dup_counts");
     CheckNpuContiguous(output_sh, "output_sh");
     CheckSameDevice(output_sh, hidden_nvsh, "output_sh");
     TORCH_CHECK(output_sh.scalar_type() == torch::kBFloat16 &&
@@ -148,7 +175,7 @@ void MoonEPUdmaCombineWeighted(
                 source_topk_weights_sk.dim() == 2 && source_topk_weights_sk.size(0) == S &&
                 source_topk_weights_sk.size(1) == ((K + 7) / 8) * 8,
                 "source_topk_weights_sk must be FP32 [S,align8(K)]");
-    CheckRoutingTableShapes(dst, NvS);
+    CheckRoutingTableShapes(dst, dup_groups, dup_loffs, dup_counts, NvS);
     TORCH_CHECK(H % 8 == 0, "H must be multiple of 8");
     CheckNpuContiguous(local_workspace, "local_workspace");
     CheckSameDevice(local_workspace, hidden_nvsh, "local_workspace");
@@ -167,10 +194,11 @@ void MoonEPUdmaCombineWeighted(
     tiling.num_valid_tokens = static_cast<uint32_t>(num_valid_tokens);
 
     auto* workspace_ptr = static_cast<uint8_t*>(local_workspace.data_ptr());
+    void* normalized_dst = workspace_ptr + workspace.hidden_bytes;
     LaunchMoonEPUdmaWeightedCombineKernel(
-        hidden_nvsh, sync_buffer, dst, output_sh,
-        tiling, workspace_ptr, static_cast<int64_t>(workspace.total_bytes),
-        NextCombineSyncEpoch(), source_topk_weights_sk);
+        hidden_nvsh, sync_buffer, dst, dup_groups, dup_loffs, dup_counts, output_sh,
+        tiling, workspace_ptr, static_cast<int64_t>(workspace.hidden_bytes),
+        NextCombineSyncEpoch(), source_topk_weights_sk, normalized_dst, static_cast<int64_t>(workspace.routing_bytes));
 }
 
 }  // namespace ascend_moonep::ops

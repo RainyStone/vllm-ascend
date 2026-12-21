@@ -675,6 +675,7 @@ class TestAscendConfig(TestBase):
         settings = {
             "enable_moonep": True,
             "transport_type": "udma",
+            "enable_source_deduplication": True,
             "prefetch_overlap": "none",
             "cached_expert_count": 2,
             "shmem_bootstrap_type": "uid",

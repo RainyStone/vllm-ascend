@@ -684,6 +684,7 @@ class MoonEPConfig:
 
     enable_moonep: bool = Field(default=False, strict=True)
     transport_type: Literal["mte", "udma"] = "mte"
+    enable_source_deduplication: bool = Field(default=False, strict=True)
     prefetch_overlap: Literal["none", "dispatch"] = "dispatch"
     cached_expert_count: int = Field(default=0, ge=0, strict=True)
     shmem_bootstrap_type: Literal["ipport", "uid"] = "ipport"

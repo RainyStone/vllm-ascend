@@ -20,6 +20,9 @@ public:
         this->Input("dst").ParamType(REQUIRED)
             .DataType({ge::DT_INT32, ge::DT_UINT8, ge::DT_INT32, ge::DT_UINT8})
             .Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_groups").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_loffs").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_counts").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("output").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("output_scales").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("packed_input").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);

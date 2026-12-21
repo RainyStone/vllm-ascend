@@ -26,7 +26,9 @@ constexpr int32_t kCoreCursorThreadPrefixBytes =
     kCoreCursorSimtMaxThreads * kInt32Bytes;
 constexpr int32_t kCoreCursorCarryBytes = 32;
 constexpr int32_t kCursorWorkerScratchRowElems = 32 / kInt32Bytes;
-constexpr int32_t kPlanningSimtMaxThreads = 1024;
+constexpr int32_t kDupSrcTileElems = 1024;
+constexpr int32_t kSourceDupSimtMaxThreads = 1024;
+constexpr int32_t kSourceDupInboxSlotElems = 8;
 constexpr int32_t kPrefetchSimtMaxThreads = 1024;
 constexpr int32_t kPrefetchSimtItemsPerThread = 32;
 constexpr int32_t kRouteHistogramTileElems = 4096;
@@ -34,6 +36,11 @@ constexpr int32_t kTpeReduceExpertsPerCore = 64;
 constexpr int32_t kOwnerReduceTotalBytes = 32;
 constexpr int32_t kTpeReduceRegRowBytes =
     kTpeReduceExpertsPerCore * kInt32Bytes;
+constexpr int32_t kSourceDupPackTinyChunkGroups = 16;
+constexpr int32_t kSourceDupPackSmallChunkGroups = 32;
+constexpr int32_t kSourceDupPackMediumChunkGroups = 64;
+constexpr int32_t kSourceDupPackLargeChunkGroups = 128;
+constexpr int32_t kSourceDupPackXLargeChunkGroups = 256;
 constexpr int32_t kDstSimtMaxThreads = 1024;
 constexpr int32_t kDstSimtMinChunkElems = 32;
 constexpr int32_t kDstSimtMaxChunkElems = 128;
@@ -42,6 +49,7 @@ constexpr int32_t kDstSimtContextBytes = kDstSimtContextElems * kInt32Bytes;
 constexpr int32_t kMaxDuplicateInt32Elems =
     kPlanningUbSizeBytes / kInt32Bytes;
 static_assert(kPlanningUbSizeBytes <= kAscend950MixedUbSizeBytes);
+static_assert((kDupSrcTileElems * kInt32Bytes) % 32 == 0);
 static_assert(
     (kPrefetchSimtMaxThreads & (kPrefetchSimtMaxThreads - 1)) == 0);
 static_assert(kDstSimtContextBytes % 32 == 0);
@@ -60,6 +68,10 @@ static_assert(
 static_assert(kCoreCursorThreadPrefixBytes % 32 == 0);
 static_assert(kCoreCursorCarryBytes % 32 == 0);
 static_assert(kCursorWorkerScratchRowElems * kInt32Bytes == 32);
+static_assert(kSourceDupInboxSlotElems * kInt32Bytes == 32);
+static_assert(
+    kMaxPlanningRanks * kSourceDupInboxSlotElems * kInt32Bytes + 32 <=
+    kPlanningUbSizeBytes);
 
 // Pointer fields are int32 element offsets from the single UB workspace base.
 enum DstSimtContextIndex : int32_t {
@@ -95,6 +107,67 @@ struct PlanningAscend950 : Catlass::Arch::Ascend950 {
 };
 
 using PlanningResource = Catlass::Arch::Resource<PlanningAscend950>;
+
+struct SourceDupConfig {
+    int32_t rank;
+    int32_t rank_count;
+    int32_t token_count;
+    int32_t topk;
+    int32_t max_tokens_per_rank;
+    int32_t core_idx;
+    int32_t core_num;
+    int32_t tokens_per_tile;
+};
+
+struct SourceDupPartition {
+    int32_t token_begin;
+    int32_t token_end;
+    int32_t max_tokens_per_core;
+    int32_t max_tiles_per_core;
+};
+
+struct SourceDupUbLayout {
+    int32_t route_tile_elems;
+    int32_t count_bytes;
+    int32_t staging_bytes;
+    int32_t prefix_offset;
+    int32_t meta_offset;
+    int32_t raw_group_offset;
+    int32_t raw_loff_offset;
+    int32_t group_send_offset;
+    int32_t tile_count_offset;
+    int32_t tile_count_row_elems;
+    int32_t token_group_count_offset;
+    int32_t token_loff_count_offset;
+    int32_t token_group_prefix_offset;
+    int32_t token_loff_prefix_offset;
+    int32_t compact_loff_offset;
+    int32_t pack_hist_offset;
+    int32_t pack_hist_row_elems;
+    int32_t pack_chunk_groups;
+    int32_t total_bytes;
+};
+
+struct SourceDupWorkspaceLayout {
+    int32_t tile_count_offset;
+    int32_t group_stride;
+    int32_t loff_stride;
+    int32_t group_offset;
+    int32_t loff_offset;
+    int32_t prebuilt_group_stride;
+    int32_t prebuilt_loff_stride;
+    int32_t prebuilt_group_offset;
+    int32_t prebuilt_loff_offset;
+};
+
+struct SourceDupCountTileLayout {
+    int32_t max_ranks_per_core;
+    int32_t row_elems;
+    int32_t core_counts_offset;
+    int32_t slots_offset;
+    int32_t result_offset;
+    int32_t total_bytes;
+};
 
 struct PrefetchUbLayout {
     int32_t group_counts_offset;
@@ -151,19 +224,19 @@ __simd_vf__ inline void ReduceTpeOwnerRowsReg(
     AscendC::Reg::StoreAlign(total_dst, total_value, total_mask);
 }
 
-__simt_vf__ __launch_bounds__(kPlanningSimtMaxThreads) inline void BuildRouteHistogramSimt(
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildRouteHistogramSimt(
     __ubuf__ int32_t* routes,
     __ubuf__ int32_t* expert_counts,
     int32_t route_count) {
     for (int32_t route = static_cast<int32_t>(threadIdx.x);
          route < route_count;
-         route += kPlanningSimtMaxThreads) {
+         route += kSourceDupSimtMaxThreads) {
         const int32_t expert = routes[route];
         asc_atomic_add(expert_counts + expert, 1);
     }
 }
 
-__simt_vf__ __launch_bounds__(kPlanningSimtMaxThreads) inline void BuildAllocCumsumSimt(
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCumsumSimt(
     __ubuf__ int32_t* alloc,
     __gm__ int32_t* alloc_cumsum,
     int32_t rank_count,
@@ -426,6 +499,307 @@ ConvertGroupPrefixToExpertOffsetsSimt(
     asc_syncthreads();
 }
 
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTileSimt(
+    __ubuf__ int32_t* dst,
+    __ubuf__ int32_t* token_groups,
+    __ubuf__ int32_t* token_loffs,
+    __ubuf__ int32_t* token_group_counts,
+    __ubuf__ int32_t* token_loff_counts,
+    __ubuf__ int32_t* tile_counts,
+    int32_t tile_tokens,
+    int32_t topk,
+    int32_t max_tokens_per_rank) {
+    const int32_t token = static_cast<int32_t>(threadIdx.x);
+    if (token >= tile_tokens) {
+        return;
+    }
+
+    const int32_t route_base = token * topk;
+    const int32_t group_base = token * (topk / 2) * 4;
+    const int32_t loff_base = token * topk;
+    int32_t group_count = 0;
+    int32_t loff_count = 0;
+
+    for (int32_t kidx = 0; kidx < topk; ++kidx) {
+        const int32_t raw = dst[route_base + kidx];
+        if (raw < 0) {
+            continue;
+        }
+
+        const int32_t dest = raw / max_tokens_per_rank;
+        const int32_t dest_base = dest * max_tokens_per_rank;
+        const int32_t dest_end = dest_base + max_tokens_per_rank;
+        const int32_t group_loff_start = loff_count;
+        int32_t duplicate_count = 0;
+        for (int32_t next_kidx = kidx + 1; next_kidx < topk; ++next_kidx) {
+            const int32_t next_raw = dst[route_base + next_kidx];
+            if (next_raw < dest_base || next_raw >= dest_end) {
+                continue;
+            }
+            token_loffs[loff_base + loff_count] = next_raw - dest_base;
+            ++loff_count;
+            ++duplicate_count;
+            dst[route_base + next_kidx] = -next_raw - 1;
+        }
+
+        if (duplicate_count > 0) {
+            const int32_t group_pos = group_base + group_count * 4;
+            token_groups[group_pos] = dest;
+            token_groups[group_pos + 1] = raw - dest_base;
+            token_groups[group_pos + 2] = loff_base + group_loff_start;
+            token_groups[group_pos + 3] = duplicate_count;
+            asc_atomic_add(tile_counts + dest * 2, 1);
+            asc_atomic_add(tile_counts + dest * 2 + 1, duplicate_count);
+            ++group_count;
+        }
+    }
+
+    token_group_counts[token] = group_count;
+    token_loff_counts[token] = loff_count;
+}
+
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void CompactRouteTileSimt(
+    __ubuf__ int32_t* token_groups,
+    __ubuf__ int32_t* token_loffs,
+    __ubuf__ int32_t* token_group_counts,
+    __ubuf__ int32_t* token_loff_counts,
+    __ubuf__ int32_t* token_group_prefix,
+    __ubuf__ int32_t* token_loff_prefix,
+    __ubuf__ int32_t* compact_groups,
+    __ubuf__ int32_t* compact_loffs,
+    int32_t tile_tokens,
+    int32_t topk) {
+    const int32_t token = static_cast<int32_t>(threadIdx.x);
+    if (token >= tile_tokens) {
+        return;
+    }
+
+    const int32_t group_count = token_group_counts[token];
+    const int32_t loff_count = token_loff_counts[token];
+    const int32_t source_group_base = token * (topk / 2) * 4;
+    const int32_t source_loff_base = token * topk;
+    const int32_t compact_group_base = token_group_prefix[token] * 3;
+    const int32_t compact_loff_base = token_loff_prefix[token];
+
+    for (int32_t group = 0; group < group_count; ++group) {
+        const int32_t source_group_pos = source_group_base + group * 4;
+        const int32_t compact_group_pos = compact_group_base + group * 3;
+        const int32_t source_loff_start = token_groups[source_group_pos + 2];
+        compact_groups[compact_group_pos] = token_groups[source_group_pos];
+        compact_groups[compact_group_pos + 1] = token_groups[source_group_pos + 1];
+        compact_groups[compact_group_pos + 2] =
+            compact_loff_base + source_loff_start - source_loff_base;
+    }
+    for (int32_t i = 0; i < loff_count; ++i) {
+        compact_loffs[compact_loff_base + i] = token_loffs[source_loff_base + i];
+    }
+}
+
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void
+PackSourceDupByDestSimt(
+    __ubuf__ int32_t* compact_groups,
+    __ubuf__ int32_t* compact_loffs,
+    __ubuf__ int32_t* dest_meta,
+    __ubuf__ int32_t* packed_groups,
+    __ubuf__ int32_t* packed_loffs,
+    __ubuf__ int32_t* chunk_hist,
+    int32_t group_count,
+    int32_t loff_count,
+    int32_t rank_count,
+    int32_t groups_per_chunk,
+    int32_t hist_row_elems,
+    int32_t thread_count) {
+    const int32_t thread = static_cast<int32_t>(threadIdx.x);
+    const int32_t chunk_count =
+        (group_count + groups_per_chunk - 1) / groups_per_chunk;
+
+    // One thread owns each chunk, so its histogram and the later cursor
+    // updates are deterministic without atomics.
+    for (int32_t chunk = thread; chunk < chunk_count; chunk += thread_count) {
+        __ubuf__ int32_t* hist_row = chunk_hist + chunk * hist_row_elems;
+        const int32_t group_begin = chunk * groups_per_chunk;
+        const int32_t group_end =
+            group_begin + groups_per_chunk < group_count
+                ? group_begin + groups_per_chunk
+                : group_count;
+        for (int32_t group = group_begin; group < group_end; ++group) {
+            const int32_t compact_pos = group * 3;
+            const int32_t dest = compact_groups[compact_pos];
+            const int32_t raw_loff_start = compact_groups[compact_pos + 2];
+            const int32_t next_raw_loff_start =
+                group + 1 < group_count
+                    ? compact_groups[compact_pos + 5]
+                    : loff_count;
+            const int32_t hist_pos = dest * 2;
+            hist_row[hist_pos] = hist_row[hist_pos] + 1;
+            hist_row[hist_pos + 1] = hist_row[hist_pos + 1] +
+                next_raw_loff_start - raw_loff_start;
+        }
+    }
+    asc_syncthreads();
+
+    // Convert every destination's chunk histogram to exclusive chunk bases.
+    for (int32_t dest = thread; dest < rank_count; dest += thread_count) {
+        int32_t group_prefix = 0;
+        int32_t loff_prefix = 0;
+        const int32_t hist_pos = dest * 2;
+        for (int32_t chunk = 0; chunk < chunk_count; ++chunk) {
+            __ubuf__ int32_t* hist_row = chunk_hist + chunk * hist_row_elems;
+            const int32_t chunk_groups = hist_row[hist_pos];
+            const int32_t chunk_loffs = hist_row[hist_pos + 1];
+            hist_row[hist_pos] = group_prefix;
+            hist_row[hist_pos + 1] = loff_prefix;
+            group_prefix += chunk_groups;
+            loff_prefix += chunk_loffs;
+        }
+    }
+    asc_syncthreads();
+
+    // Re-scan each chunk in source order. The exclusive bases above place
+    // chunks in order, while this serial per-chunk scan preserves group order.
+    for (int32_t chunk = thread; chunk < chunk_count; chunk += thread_count) {
+        __ubuf__ int32_t* cursor_row = chunk_hist + chunk * hist_row_elems;
+        const int32_t group_begin = chunk * groups_per_chunk;
+        const int32_t group_end =
+            group_begin + groups_per_chunk < group_count
+                ? group_begin + groups_per_chunk
+                : group_count;
+        for (int32_t group = group_begin; group < group_end; ++group) {
+            const int32_t compact_pos = group * 3;
+            const int32_t dest = compact_groups[compact_pos];
+            const int32_t primary_loff = compact_groups[compact_pos + 1];
+            const int32_t raw_loff_start = compact_groups[compact_pos + 2];
+            const int32_t next_raw_loff_start =
+                group + 1 < group_count
+                    ? compact_groups[compact_pos + 5]
+                    : loff_count;
+            const int32_t duplicate_count =
+                next_raw_loff_start - raw_loff_start;
+            const int32_t hist_pos = dest * 2;
+            const int32_t group_ordinal = cursor_row[hist_pos];
+            cursor_row[hist_pos] = group_ordinal + 1;
+            const int32_t loff_ordinal = cursor_row[hist_pos + 1];
+            cursor_row[hist_pos + 1] = loff_ordinal + duplicate_count;
+
+            const int32_t meta_pos = dest * 5;
+            const int32_t group_pos =
+                dest_meta[meta_pos] + group_ordinal * 3;
+            const int32_t loff_base = dest_meta[meta_pos + 3];
+            const int32_t loff_pos = loff_base + loff_ordinal;
+            packed_groups[group_pos] = primary_loff;
+            packed_groups[group_pos + 1] = loff_ordinal;
+            packed_groups[group_pos + 2] = duplicate_count;
+            for (int32_t i = 0; i < duplicate_count; ++i) {
+                packed_loffs[loff_pos + i] =
+                    compact_loffs[raw_loff_start + i];
+            }
+        }
+    }
+}
+
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void
+AdjustSourceDupGroupLoffsSimt(
+    __ubuf__ int32_t* groups,
+    __ubuf__ int32_t* tile_counts,
+    __ubuf__ int32_t* dest_meta,
+    int32_t rank_count,
+    int32_t threads_per_dest) {
+    const int32_t thread = static_cast<int32_t>(threadIdx.x);
+    const int32_t logical_thread_count = rank_count * threads_per_dest;
+    for (int32_t logical_thread = thread;
+         logical_thread < logical_thread_count;
+         logical_thread += kSourceDupSimtMaxThreads) {
+        const int32_t dest = logical_thread / threads_per_dest;
+        const int32_t dest_lane =
+            logical_thread - dest * threads_per_dest;
+        const int32_t group_count = tile_counts[dest * 2];
+        const int32_t meta_pos = dest * 5;
+        const int32_t group_start = dest_meta[meta_pos];
+        const int32_t global_loff_base = dest_meta[meta_pos + 1];
+        for (int32_t group = dest_lane;
+             group < group_count;
+             group += threads_per_dest) {
+            const int32_t loff_field = group_start + group * 3 + 1;
+            groups[loff_field] = global_loff_base + groups[loff_field];
+        }
+    }
+}
+
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void
+PackSourceDupCountSlotsSimt(
+    __ubuf__ int32_t* core_counts,
+    __ubuf__ int32_t* count_slots,
+    int32_t core_count,
+    int32_t dest_count,
+    int32_t core_row_elems) {
+    const int32_t slot_element = static_cast<int32_t>(threadIdx.x);
+    const int32_t slot_elems = dest_count * kSourceDupInboxSlotElems;
+    if (slot_element >= slot_elems) {
+        return;
+    }
+
+    const int32_t slot_lane = slot_element % kSourceDupInboxSlotElems;
+    if (slot_lane >= 2) {
+        count_slots[slot_element] = 0;
+        return;
+    }
+
+    const int32_t local_dest = slot_element / kSourceDupInboxSlotElems;
+    const int32_t count_element = local_dest * 2 + slot_lane;
+    int32_t total = 0;
+    for (int32_t source_core = 0; source_core < core_count; ++source_core) {
+        total += core_counts[source_core * core_row_elems + count_element];
+    }
+    count_slots[slot_element] = total;
+}
+
+__simt_vf__ __launch_bounds__(32) inline void
+BuildSourceDupDestinationPrefixesSimt(
+    __ubuf__ int32_t* count_slots,
+    __ubuf__ int32_t* totals,
+    int32_t rank_count) {
+    const int32_t count_lane = static_cast<int32_t>(threadIdx.x);
+    if (count_lane >= 2) {
+        return;
+    }
+
+    int32_t prefix = 0;
+    for (int32_t source_rank = 0; source_rank < rank_count; ++source_rank) {
+        const int32_t offset =
+            source_rank * kSourceDupInboxSlotElems + count_lane;
+        const int32_t count = count_slots[offset];
+        count_slots[offset] = prefix;
+        prefix += count;
+    }
+    totals[count_lane] = prefix;
+}
+
+__simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void
+BuildSourceDupCorePrefixesSimt(
+    __ubuf__ int32_t* core_counts,
+    __ubuf__ int32_t* rank_prefix_slots,
+    int32_t core_count,
+    int32_t dest_count,
+    int32_t core_row_elems) {
+    const int32_t count_element = static_cast<int32_t>(threadIdx.x);
+    const int32_t count_elems = dest_count * 2;
+    if (count_element >= count_elems) {
+        return;
+    }
+
+    const int32_t local_dest = count_element / 2;
+    const int32_t count_lane = count_element - local_dest * 2;
+    int32_t prefix = rank_prefix_slots[
+        local_dest * kSourceDupInboxSlotElems + count_lane];
+    for (int32_t source_core = 0; source_core < core_count; ++source_core) {
+        const int32_t offset =
+            source_core * core_row_elems + count_element;
+        const int32_t count = core_counts[offset];
+        core_counts[offset] = prefix;
+        prefix += count;
+    }
+}
+
 __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
     __ubuf__ int32_t* workspace,
     int32_t context_offset,
@@ -664,6 +1038,220 @@ __aicore__ inline void InitPrefetchUbLayout(
         layout.scratch_experts_offset + layout.scratch_row_bytes;
 }
 
+__aicore__ inline void InitSourceDupCountTileLayout(
+    const SourceDupConfig& config,
+    SourceDupCountTileLayout& layout) {
+    layout.max_ranks_per_core =
+        (config.rank_count + config.core_num - 1) / config.core_num;
+    layout.row_elems = AlignUpInt32(layout.max_ranks_per_core * 2);
+    layout.core_counts_offset = 0;
+    layout.slots_offset =
+        config.core_num * layout.row_elems * kInt32Bytes;
+    layout.result_offset = layout.slots_offset + AlignUpBytes(
+        layout.max_ranks_per_core * kSourceDupInboxSlotElems * kInt32Bytes,
+        32);
+    layout.total_bytes = layout.result_offset + 32;
+}
+
+__aicore__ inline void GetSourceDupRankPartition(
+    const SourceDupConfig& config,
+    int32_t& rank_begin,
+    int32_t& rank_count) {
+    const int32_t ranks_per_core = config.rank_count / config.core_num;
+    const int32_t tail_cores =
+        config.rank_count - ranks_per_core * config.core_num;
+    rank_begin =
+        config.core_idx * ranks_per_core + IntMin(config.core_idx, tail_cores);
+    rank_count = ranks_per_core + (config.core_idx < tail_cores ? 1 : 0);
+}
+
+__aicore__ inline void LoadSourceDupCoreCountTile(
+    const SourceDupConfig& config,
+    const SourceDupCountTileLayout& layout,
+    int32_t dest_begin,
+    int32_t dest_count,
+    AscendC::LocalTensor<int32_t>& core_counts_ub,
+    AscendC::GlobalTensor<int32_t>& core_counts_gm) {
+    const int32_t active_elems = dest_count * 2;
+    AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+    AscendC::DataCopyExtParams copy_params(
+        1,
+        static_cast<uint32_t>(active_elems * kInt32Bytes),
+        0,
+        0,
+        0);
+    for (int32_t source_core = 0;
+         source_core < config.core_num;
+         ++source_core) {
+        AscendC::DataCopyPad(
+            core_counts_ub[source_core * layout.row_elems],
+            core_counts_gm[
+                (source_core * config.rank_count + dest_begin) * 2],
+            copy_params,
+            pad_params);
+    }
+}
+
+__aicore__ inline void StoreSourceDupCoreCountTile(
+    const SourceDupConfig& config,
+    const SourceDupCountTileLayout& layout,
+    int32_t dest_begin,
+    int32_t dest_count,
+    AscendC::GlobalTensor<int32_t>& core_counts_gm,
+    AscendC::LocalTensor<int32_t>& core_counts_ub) {
+    const int32_t active_elems = dest_count * 2;
+    AscendC::DataCopyExtParams copy_params(
+        1,
+        static_cast<uint32_t>(active_elems * kInt32Bytes),
+        0,
+        0,
+        0);
+    for (int32_t source_core = 0;
+         source_core < config.core_num;
+         ++source_core) {
+        AscendC::DataCopyPad(
+            core_counts_gm[
+                (source_core * config.rank_count + dest_begin) * 2],
+            core_counts_ub[source_core * layout.row_elems],
+            copy_params);
+    }
+}
+
+__aicore__ inline int32_t SelectSourceDupPackChunkGroups(
+    int32_t rank_count,
+    int32_t topk) {
+    if (rank_count <= 32 && topk <= 8) {
+        return kSourceDupPackTinyChunkGroups;
+    }
+    if (rank_count <= 32) {
+        return kSourceDupPackSmallChunkGroups;
+    }
+    if (rank_count <= 128) {
+        return kSourceDupPackMediumChunkGroups;
+    }
+    if (rank_count <= 256) {
+        return kSourceDupPackLargeChunkGroups;
+    }
+    return kSourceDupPackXLargeChunkGroups;
+}
+
+__aicore__ inline void InitSourceDupPartition(
+    const SourceDupConfig& config,
+    SourceDupPartition& partition) {
+    const int32_t tokens_per_core = config.token_count / config.core_num;
+    const int32_t token_tail_cores =
+        config.token_count - tokens_per_core * config.core_num;
+    partition.token_begin =
+        config.core_idx * tokens_per_core + IntMin(config.core_idx, token_tail_cores);
+    const int32_t token_assigned =
+        tokens_per_core + (config.core_idx < token_tail_cores ? 1 : 0);
+    partition.token_end = partition.token_begin + token_assigned;
+    partition.max_tokens_per_core =
+        (config.token_count + config.core_num - 1) / config.core_num;
+    partition.max_tiles_per_core =
+        (partition.max_tokens_per_core + config.tokens_per_tile - 1) /
+        config.tokens_per_tile;
+
+}
+
+__aicore__ inline void InitSourceDupUbLayout(
+    const SourceDupConfig& config,
+    SourceDupUbLayout& layout) {
+    const int32_t rank_count = config.rank_count;
+    const int32_t tokens_per_tile = config.tokens_per_tile;
+    layout.route_tile_elems = tokens_per_tile * config.topk;
+    layout.count_bytes = AlignUpBytes(rank_count * 2 * kInt32Bytes, 32);
+
+    const int32_t staging_elems =
+        layout.route_tile_elems + rank_count * 7 > rank_count * 2
+            ? layout.route_tile_elems + rank_count * 7
+            : rank_count * 2;
+    layout.staging_bytes = AlignUpBytes(staging_elems * kInt32Bytes, 32);
+    layout.prefix_offset = layout.count_bytes + layout.staging_bytes;
+
+    const int32_t prefix_bytes =
+        AlignUpBytes(rank_count * 2 * kInt32Bytes, 32);
+    layout.meta_offset = layout.prefix_offset + prefix_bytes;
+    const int32_t meta_bytes =
+        AlignUpBytes(rank_count * 5 * kInt32Bytes, 32);
+    layout.raw_group_offset = layout.meta_offset + meta_bytes;
+
+    const int32_t max_group_count = layout.route_tile_elems / 2;
+    const int32_t group_send_elems =
+        max_group_count * 3 + rank_count * 7 > rank_count * 2
+            ? max_group_count * 3 + rank_count * 7
+            : rank_count * 2;
+    const int32_t raw_group_elems =
+        max_group_count * 4 > group_send_elems
+            ? max_group_count * 4
+            : group_send_elems;
+    const int32_t raw_group_bytes =
+        AlignUpBytes(raw_group_elems * kInt32Bytes, 32);
+    layout.raw_loff_offset = layout.raw_group_offset + raw_group_bytes;
+    const int32_t raw_loff_elems = layout.route_tile_elems + rank_count * 7;
+    const int32_t raw_loff_bytes =
+        AlignUpBytes(raw_loff_elems * kInt32Bytes, 32);
+    layout.group_send_offset = layout.raw_loff_offset + raw_loff_bytes;
+    const int32_t group_send_bytes =
+        AlignUpBytes(group_send_elems * kInt32Bytes, 32);
+    layout.tile_count_offset = layout.group_send_offset + group_send_bytes;
+    layout.tile_count_row_elems = AlignUpInt32(rank_count * 2);
+    const int32_t tile_count_bytes =
+        layout.tile_count_row_elems * kInt32Bytes;
+    layout.token_group_count_offset = layout.tile_count_offset + tile_count_bytes;
+
+    const int32_t token_row_bytes =
+        AlignUpBytes(tokens_per_tile * kInt32Bytes, 32);
+    layout.token_loff_count_offset =
+        layout.token_group_count_offset + token_row_bytes;
+    layout.token_group_prefix_offset =
+        layout.token_loff_count_offset + token_row_bytes;
+    layout.token_loff_prefix_offset =
+        layout.token_group_prefix_offset + token_row_bytes;
+    layout.compact_loff_offset =
+        layout.token_loff_prefix_offset + token_row_bytes;
+    layout.pack_hist_offset =
+        layout.compact_loff_offset +
+        AlignUpBytes(layout.route_tile_elems * kInt32Bytes, 32);
+    layout.pack_hist_row_elems = AlignUpInt32(rank_count * 2);
+    layout.pack_chunk_groups =
+        SelectSourceDupPackChunkGroups(rank_count, config.topk);
+    const int32_t max_pack_chunk_count =
+        (max_group_count + layout.pack_chunk_groups - 1) /
+        layout.pack_chunk_groups;
+    layout.total_bytes =
+        layout.pack_hist_offset +
+        max_pack_chunk_count * layout.pack_hist_row_elems * kInt32Bytes;
+}
+
+__aicore__ inline void InitSourceDupWorkspaceLayout(
+    const SourceDupConfig& config,
+    const SourceDupPartition& partition,
+    const SourceDupUbLayout& ub_layout,
+    SourceDupWorkspaceLayout& layout) {
+    layout.tile_count_offset = kMaxPlanningCores * config.rank_count * 2;
+    const int32_t max_routes_per_core =
+        partition.max_tokens_per_core * config.topk;
+    layout.group_stride = (max_routes_per_core / 2) * 3;
+    layout.loff_stride = max_routes_per_core;
+    const int32_t prefix_elems = kMaxPlanningCores * config.rank_count * 2;
+    layout.group_offset = prefix_elems;
+    layout.loff_offset =
+        layout.group_offset + config.core_num * layout.group_stride;
+    const int32_t payload_elems =
+        layout.loff_offset + config.core_num * layout.loff_stride;
+    layout.prebuilt_group_stride = AlignUpInt32(
+        (ub_layout.route_tile_elems / 2) * 3 + config.rank_count * 7);
+    layout.prebuilt_loff_stride =
+        AlignUpInt32(ub_layout.route_tile_elems + config.rank_count * 7);
+    layout.prebuilt_group_offset = AlignUpInt32(payload_elems);
+    const int32_t tile_slots =
+        config.core_num * partition.max_tiles_per_core;
+    layout.prebuilt_loff_offset =
+        layout.prebuilt_group_offset +
+        tile_slots * layout.prebuilt_group_stride;
+}
+
 __aicore__ inline void CleanInvalidDataCache() {
     AscendC::GlobalTensor<uint8_t> global;
     __asm__ __volatile__("");
@@ -732,6 +1320,993 @@ __aicore__ inline void FillContiguousGm(
     }
 }
 
+__aicore__ inline void WaitForSourceDupInbox(
+    AscendC::GlobalTensor<int32_t>& local_shmem_gm,
+    AscendC::LocalTensor<int32_t>& inbox_ub,
+    AscendC::LocalTensor<int32_t>& result_ub,
+    int32_t inbox_offset,
+    int32_t slot_count) {
+    if (slot_count <= 0) {
+        return;
+    }
+
+    const int32_t inbox_elems = slot_count * kSourceDupInboxSlotElems;
+    AscendC::DataCopyExtParams copy_params(
+        1,
+        static_cast<uint32_t>(inbox_elems * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+    while (true) {
+        AscendC::DataCopyPad(
+            inbox_ub,
+            local_shmem_gm[inbox_offset],
+            copy_params,
+            pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::ReduceMin<int32_t>(
+            result_ub,
+            inbox_ub,
+            inbox_ub,
+            inbox_elems,
+            false);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        if (result_ub.GetValue(0) >= 0) {
+            break;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    }
+}
+
+__aicore__ inline void PublishSourceDupPayloadDoneFlags(
+    const SourceDupConfig& config,
+    __gm__ int32_t* shmem_base,
+    AscendC::LocalTensor<int32_t>& signal_ub,
+    int32_t payload_done_flag_off) {
+    signal_ub.SetValue(0, 1);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+
+    int32_t dest_begin = 0;
+    int32_t dest_count = 0;
+    GetSourceDupRankPartition(config, dest_begin, dest_count);
+    if (dest_count <= 0) {
+        return;
+    }
+
+    AscendC::DataCopyExtParams flag_store_params(
+        1,
+        static_cast<uint32_t>(kInt32Bytes),
+        0,
+        0,
+        0);
+    for (int32_t local_dest = 0; local_dest < dest_count; ++local_dest) {
+        const int32_t dest = dest_begin + local_dest;
+        AscendC::GlobalTensor<int32_t> remote_shmem_gm;
+        remote_shmem_gm.SetGlobalBuffer(
+            static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, dest)));
+        AscendC::DataCopyPad(
+            remote_shmem_gm[payload_done_flag_off + config.rank],
+            signal_ub,
+            flag_store_params);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void WaitForSourceDupPayloadDoneFlags(
+    const SourceDupConfig& config,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& local_shmem_gm,
+    int32_t payload_done_flag_off) {
+    const int32_t ranks_per_core = config.rank_count / config.core_num;
+    const int32_t tail_cores =
+        config.rank_count - ranks_per_core * config.core_num;
+    const int32_t rank_begin =
+        config.core_idx * ranks_per_core + IntMin(config.core_idx, tail_cores);
+    const int32_t rank_count =
+        ranks_per_core + (config.core_idx < tail_cores ? 1 : 0);
+    if (rank_count <= 0) {
+        return;
+    }
+
+    const int32_t flag_bytes = AlignUpBytes(rank_count * kInt32Bytes, 32);
+    AscendC::LocalTensor<int32_t> flag_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::LocalTensor<int32_t> result_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(flag_bytes));
+    AscendC::DataCopyExtParams flag_load_params(
+        1,
+        static_cast<uint32_t>(rank_count * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> flag_pad_params{false, 0, 0, 0};
+    while (true) {
+        AscendC::DataCopyPad(
+            flag_ub,
+            local_shmem_gm[payload_done_flag_off + rank_begin],
+            flag_load_params,
+            flag_pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::ReduceMin<int32_t>(
+            result_ub,
+            flag_ub,
+            flag_ub,
+            rank_count,
+            false);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        if (result_ub.GetValue(0) >= 1) {
+            break;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    }
+}
+
+__aicore__ inline void PublishSourceDupCounts(
+    const SourceDupConfig& config,
+    PlanningResource& resource,
+    __gm__ int32_t* shmem_base,
+    AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
+    int32_t count_inbox_off) {
+    SourceDupCountTileLayout layout{};
+    InitSourceDupCountTileLayout(config, layout);
+    AscendC::LocalTensor<int32_t> core_counts_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(layout.core_counts_offset));
+    AscendC::LocalTensor<int32_t> count_slots_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(layout.slots_offset));
+
+    int32_t dest_begin = 0;
+    int32_t dest_count = 0;
+    GetSourceDupRankPartition(config, dest_begin, dest_count);
+    if (dest_count <= 0) {
+        return;
+    }
+
+    LoadSourceDupCoreCountTile(
+        config,
+        layout,
+        dest_begin,
+        dest_count,
+        core_counts_ub,
+        dup_workspace_gm);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    const int32_t slot_elems = dest_count * kSourceDupInboxSlotElems;
+    const uint32_t thread_count = static_cast<uint32_t>(
+        ((slot_elems + 31) / 32) * 32);
+    asc_vf_call<PackSourceDupCountSlotsSimt>(
+        dim3(thread_count),
+        (__ubuf__ int32_t*)core_counts_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)count_slots_ub.GetPhyAddr(),
+        config.core_num,
+        dest_count,
+        layout.row_elems);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+
+    AscendC::DataCopyExtParams slot_copy_params(
+        1,
+        static_cast<uint32_t>(kSourceDupInboxSlotElems * kInt32Bytes),
+        0,
+        0,
+        0);
+    for (int32_t local_dest = 0; local_dest < dest_count; ++local_dest) {
+        const int32_t dest = dest_begin + local_dest;
+        AscendC::GlobalTensor<int32_t> remote_shmem_gm;
+        remote_shmem_gm.SetGlobalBuffer(
+            static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, dest)));
+        AscendC::DataCopyPad(
+            remote_shmem_gm[
+                count_inbox_off +
+                config.rank * kSourceDupInboxSlotElems],
+            count_slots_ub[local_dest * kSourceDupInboxSlotElems],
+            slot_copy_params);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void BuildSourceDupDestinationPrefixes(
+    const SourceDupConfig& config,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& local_shmem_gm,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
+    AscendC::GlobalTensor<int32_t>& dup_counts_gm,
+    int32_t count_inbox_off) {
+    const int32_t inbox_elems =
+        config.rank_count * kSourceDupInboxSlotElems;
+    const int32_t inbox_bytes = inbox_elems * kInt32Bytes;
+    AscendC::LocalTensor<int32_t> count_slots_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::LocalTensor<int32_t> totals_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(inbox_bytes));
+    WaitForSourceDupInbox(
+        local_shmem_gm,
+        count_slots_ub,
+        totals_ub,
+        count_inbox_off,
+        config.rank_count);
+
+    asc_vf_call<BuildSourceDupDestinationPrefixesSimt>(
+        dim3(32),
+        (__ubuf__ int32_t*)count_slots_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)totals_ub.GetPhyAddr(),
+        config.rank_count);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::DataCopyExtParams prefix_copy_params(
+        1,
+        static_cast<uint32_t>(inbox_bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPad(
+        dup_key_workspace_gm[0],
+        count_slots_ub,
+        prefix_copy_params);
+    AscendC::DataCopyExtParams total_copy_params(
+        1,
+        static_cast<uint32_t>(2 * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPad(dup_counts_gm[0], totals_ub, total_copy_params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void PublishSourceDupPrefixes(
+    const SourceDupConfig& config,
+    PlanningResource& resource,
+    __gm__ int32_t* shmem_base,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
+    int32_t prefix_inbox_off) {
+    int32_t source_begin = 0;
+    int32_t source_count = 0;
+    GetSourceDupRankPartition(config, source_begin, source_count);
+    if (source_count <= 0) {
+        return;
+    }
+
+    const int32_t slot_elems = source_count * kSourceDupInboxSlotElems;
+    AscendC::LocalTensor<int32_t> prefix_slots_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::DataCopyExtParams load_params(
+        1,
+        static_cast<uint32_t>(slot_elems * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+    AscendC::DataCopyPad(
+        prefix_slots_ub,
+        dup_key_workspace_gm[
+            source_begin * kSourceDupInboxSlotElems],
+        load_params,
+        pad_params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+
+    AscendC::DataCopyExtParams slot_copy_params(
+        1,
+        static_cast<uint32_t>(kSourceDupInboxSlotElems * kInt32Bytes),
+        0,
+        0,
+        0);
+    for (int32_t local_source = 0;
+         local_source < source_count;
+         ++local_source) {
+        const int32_t source = source_begin + local_source;
+        AscendC::GlobalTensor<int32_t> remote_shmem_gm;
+        remote_shmem_gm.SetGlobalBuffer(
+            static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source)));
+        AscendC::DataCopyPad(
+            remote_shmem_gm[
+                prefix_inbox_off +
+                config.rank * kSourceDupInboxSlotElems],
+            prefix_slots_ub[local_source * kSourceDupInboxSlotElems],
+            slot_copy_params);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void BuildSourceDupCorePrefixes(
+    const SourceDupConfig& config,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& local_shmem_gm,
+    AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
+    int32_t prefix_inbox_off) {
+    SourceDupCountTileLayout layout{};
+    InitSourceDupCountTileLayout(config, layout);
+    AscendC::LocalTensor<int32_t> core_counts_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(layout.core_counts_offset));
+    AscendC::LocalTensor<int32_t> prefix_slots_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(layout.slots_offset));
+    AscendC::LocalTensor<int32_t> result_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(layout.result_offset));
+
+    int32_t dest_begin = 0;
+    int32_t dest_count = 0;
+    GetSourceDupRankPartition(config, dest_begin, dest_count);
+    if (dest_count <= 0) {
+        return;
+    }
+
+    WaitForSourceDupInbox(
+        local_shmem_gm,
+        prefix_slots_ub,
+        result_ub,
+        prefix_inbox_off + dest_begin * kSourceDupInboxSlotElems,
+        dest_count);
+    LoadSourceDupCoreCountTile(
+        config,
+        layout,
+        dest_begin,
+        dest_count,
+        core_counts_ub,
+        dup_workspace_gm);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    const int32_t count_elems = dest_count * 2;
+    const uint32_t thread_count = static_cast<uint32_t>(
+        ((count_elems + 31) / 32) * 32);
+    asc_vf_call<BuildSourceDupCorePrefixesSimt>(
+        dim3(thread_count),
+        (__ubuf__ int32_t*)core_counts_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)prefix_slots_ub.GetPhyAddr(),
+        config.core_num,
+        dest_count,
+        layout.row_elems);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    StoreSourceDupCoreCountTile(
+        config,
+        layout,
+        dest_begin,
+        dest_count,
+        dup_key_workspace_gm,
+        core_counts_ub);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void MaterializeSourceDupOutputs(
+    const SourceDupConfig& config,
+    const SourceDupUbLayout& ub_layout,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& local_shmem_gm,
+    AscendC::GlobalTensor<int32_t>& dup_counts_gm,
+    AscendC::GlobalTensor<int32_t>& dup_groups_gm,
+    AscendC::GlobalTensor<int32_t>& dup_loffs_gm,
+    int32_t dup_groups_scratch_off,
+    int32_t dup_loffs_scratch_off) {
+    AscendC::LocalTensor<int32_t> count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::LocalTensor<int32_t> transfer_pingpong_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.count_bytes));
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::DataCopyExtParams count_copy_params(
+        1,
+        static_cast<uint32_t>(2 * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> count_pad_params{false, 0, 0, 0};
+    AscendC::DataCopyPad(
+        count_ub,
+        dup_counts_gm[0],
+        count_copy_params,
+        count_pad_params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+    const int32_t total_group_elems = count_ub.GetValue(0) * 3;
+    const int32_t group_elems_per_core = total_group_elems / config.core_num;
+    const int32_t group_tail_cores =
+        total_group_elems - group_elems_per_core * config.core_num;
+    const int32_t group_begin =
+        config.core_idx * group_elems_per_core +
+        IntMin(config.core_idx, group_tail_cores);
+    const int32_t group_assigned =
+        group_elems_per_core + (config.core_idx < group_tail_cores ? 1 : 0);
+    const int32_t group_end = group_begin + group_assigned;
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    int32_t group_tile_idx = 0;
+    for (int32_t base = group_begin;
+         base < group_end;
+         base += kDupSrcTileElems, ++group_tile_idx) {
+        const int32_t len = IntMin(kDupSrcTileElems, group_end - base);
+        const int32_t buffer_idx = group_tile_idx & 1;
+        const auto event_id = buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
+        AscendC::LocalTensor<int32_t> transfer_ub =
+            transfer_pingpong_ub[buffer_idx * kDupSrcTileElems];
+        AscendC::DataCopyExtParams copy_params(
+            1,
+            static_cast<uint32_t>(len * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+        AscendC::DataCopyPad(
+            transfer_ub,
+            local_shmem_gm[dup_groups_scratch_off + base],
+            copy_params,
+            pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+        AscendC::DataCopyPad(dup_groups_gm[base], transfer_ub, copy_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+    }
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+
+    const int32_t total_loffs = count_ub.GetValue(1);
+    const int32_t loffs_per_core = total_loffs / config.core_num;
+    const int32_t loff_tail_cores = total_loffs - loffs_per_core * config.core_num;
+    const int32_t loff_begin =
+        config.core_idx * loffs_per_core + IntMin(config.core_idx, loff_tail_cores);
+    const int32_t loff_assigned =
+        loffs_per_core + (config.core_idx < loff_tail_cores ? 1 : 0);
+    const int32_t loff_end = loff_begin + loff_assigned;
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    int32_t loff_tile_idx = 0;
+    for (int32_t base = loff_begin;
+         base < loff_end;
+         base += kDupSrcTileElems, ++loff_tile_idx) {
+        const int32_t len = IntMin(kDupSrcTileElems, loff_end - base);
+        const int32_t buffer_idx = loff_tile_idx & 1;
+        const auto event_id = buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
+        AscendC::LocalTensor<int32_t> transfer_ub =
+            transfer_pingpong_ub[buffer_idx * kDupSrcTileElems];
+        AscendC::DataCopyExtParams copy_params(
+            1,
+            static_cast<uint32_t>(len * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+        AscendC::DataCopyPad(
+            transfer_ub,
+            local_shmem_gm[dup_loffs_scratch_off + base],
+            copy_params,
+            pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event_id);
+        AscendC::DataCopyPad(dup_loffs_gm[base], transfer_ub, copy_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+    }
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+}
+
+__aicore__ inline void ProcessSourceDupTile(
+    const SourceDupConfig& config,
+    const SourceDupPartition& partition,
+    const SourceDupUbLayout& ub_layout,
+    const SourceDupWorkspaceLayout& workspace_layout,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& dst_gm,
+    AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
+    int32_t token_base,
+    int32_t tile_idx) {
+    AscendC::LocalTensor<int32_t> count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::LocalTensor<int32_t> dst_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.count_bytes));
+    AscendC::LocalTensor<int32_t> meta_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.meta_offset));
+    AscendC::LocalTensor<int32_t> raw_group_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.raw_group_offset));
+    AscendC::LocalTensor<int32_t> raw_loff_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.raw_loff_offset));
+    AscendC::LocalTensor<int32_t> group_send_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.group_send_offset));
+    AscendC::LocalTensor<int32_t> tile_count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.tile_count_offset));
+    AscendC::LocalTensor<int32_t> token_group_count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.token_group_count_offset));
+    AscendC::LocalTensor<int32_t> token_loff_count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.token_loff_count_offset));
+    AscendC::LocalTensor<int32_t> token_group_prefix_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.token_group_prefix_offset));
+    AscendC::LocalTensor<int32_t> token_loff_prefix_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.token_loff_prefix_offset));
+    AscendC::LocalTensor<int32_t> compact_loff_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.compact_loff_offset));
+    AscendC::LocalTensor<int32_t> pack_hist_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.pack_hist_offset));
+    const int32_t tile_tokens = IntMin(config.tokens_per_tile, partition.token_end - token_base);
+    const int32_t tile_routes = tile_tokens * config.topk;
+    AscendC::Duplicate(tile_count_ub, static_cast<int32_t>(0), ub_layout.tile_count_row_elems);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::DataCopyExtParams copy_params(
+        1,
+        static_cast<uint32_t>(tile_routes * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+    AscendC::DataCopyPad(
+        dst_ub,
+        dst_gm[token_base * config.topk],
+        copy_params,
+        pad_params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    const uint32_t simt_thread_count = static_cast<uint32_t>(
+        ((tile_tokens + 31) / 32) * 32);
+    asc_vf_call<DedupRouteTileSimt>(
+        dim3(simt_thread_count),
+        (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)raw_loff_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)token_group_count_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)token_loff_count_ub.GetPhyAddr(),
+        (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
+        tile_tokens,
+        config.topk,
+        config.max_tokens_per_rank);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    int32_t raw_group_count = 0;
+    int32_t raw_loff_count = 0;
+    for (int32_t local_token = 0; local_token < tile_tokens; ++local_token) {
+        const int32_t token_group_count =
+            token_group_count_ub.GetValue(local_token);
+        const int32_t token_loff_count =
+            token_loff_count_ub.GetValue(local_token);
+        token_group_prefix_ub.SetValue(local_token, raw_group_count);
+        token_loff_prefix_ub.SetValue(local_token, raw_loff_count);
+        raw_group_count += token_group_count;
+        raw_loff_count += token_loff_count;
+    }
+
+    const bool tile_has_duplicates = raw_group_count > 0;
+    if (tile_has_duplicates) {
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        asc_vf_call<CompactRouteTileSimt>(
+            dim3(simt_thread_count),
+            (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)raw_loff_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)token_group_count_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)token_loff_count_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)token_group_prefix_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)token_loff_prefix_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
+            tile_tokens,
+            config.topk);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    }
+    if (tile_has_duplicates) {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopyExtParams dst_copy_params(
+            1,
+            static_cast<uint32_t>(tile_routes * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPad(
+            dst_gm[token_base * config.topk],
+            dst_ub,
+            dst_copy_params);
+    }
+    int32_t group_tile_prefix = 0;
+    int32_t loff_tile_prefix = 0;
+    for (int32_t dest = 0; dest < config.rank_count; ++dest) {
+        const int32_t meta_offset = dest * 5;
+        const int32_t count_offset = dest * 2;
+        const int32_t group_count = tile_count_ub.GetValue(count_offset);
+        const int32_t loff_count = tile_count_ub.GetValue(count_offset + 1);
+        if (group_count > 0) {
+            group_tile_prefix = AlignUpInt32(group_tile_prefix);
+            loff_tile_prefix = AlignUpInt32(loff_tile_prefix);
+        }
+        meta_ub.SetValue(meta_offset, group_tile_prefix);
+        meta_ub.SetValue(meta_offset + 1, group_tile_prefix);
+        meta_ub.SetValue(meta_offset + 3, loff_tile_prefix);
+        meta_ub.SetValue(meta_offset + 4, loff_tile_prefix);
+        group_tile_prefix += group_count * 3;
+        loff_tile_prefix += loff_count;
+    }
+    if (tile_has_duplicates) {
+        const int32_t pack_chunk_count =
+            (raw_group_count + ub_layout.pack_chunk_groups - 1) /
+            ub_layout.pack_chunk_groups;
+        const int32_t pack_hist_elems =
+            pack_chunk_count * ub_layout.pack_hist_row_elems;
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::Duplicate(pack_hist_ub, static_cast<int32_t>(0), pack_hist_elems);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        const int32_t pack_work_items =
+            pack_chunk_count > config.rank_count
+                ? pack_chunk_count
+                : config.rank_count;
+        const uint32_t pack_thread_count = static_cast<uint32_t>(IntMin(
+            kSourceDupSimtMaxThreads, ((pack_work_items + 31) / 32) * 32));
+        asc_vf_call<PackSourceDupByDestSimt>(
+            dim3(pack_thread_count),
+            (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)meta_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)raw_loff_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)pack_hist_ub.GetPhyAddr(),
+            raw_group_count,
+            raw_loff_count,
+            config.rank_count,
+            ub_layout.pack_chunk_groups,
+            ub_layout.pack_hist_row_elems,
+            static_cast<int32_t>(pack_thread_count));
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    }
+    for (int32_t i = 0; i < config.rank_count * 2; ++i) {
+        count_ub.SetValue(
+            i,
+            count_ub.GetValue(i) + tile_count_ub.GetValue(i));
+    }
+    const int32_t tile_count_gm_offset =
+        workspace_layout.tile_count_offset +
+        (config.core_idx * partition.max_tiles_per_core + tile_idx) *
+            ub_layout.tile_count_row_elems;
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::DataCopyExtParams tile_count_copy_params(
+        1,
+        static_cast<uint32_t>(config.rank_count * 2 * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPad(
+        dup_workspace_gm[tile_count_gm_offset],
+        tile_count_ub,
+        tile_count_copy_params);
+
+    if (tile_has_duplicates) {
+        const int32_t tile_slot =
+            config.core_idx * partition.max_tiles_per_core + tile_idx;
+        AscendC::DataCopyExtParams group_copy_params(
+            1,
+            static_cast<uint32_t>(group_tile_prefix * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPad(
+            dup_key_workspace_gm[
+                workspace_layout.prebuilt_group_offset +
+                tile_slot * workspace_layout.prebuilt_group_stride],
+            raw_group_ub,
+            group_copy_params);
+        AscendC::DataCopyExtParams loff_copy_params(
+            1,
+            static_cast<uint32_t>(loff_tile_prefix * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPad(
+            dup_key_workspace_gm[
+                workspace_layout.prebuilt_loff_offset +
+                tile_slot * workspace_layout.prebuilt_loff_stride],
+            raw_loff_ub,
+            loff_copy_params);
+    }
+    // The following tile reuses these UB regions from both V and MTE2. Wait
+    // until all count, payload, and dst writebacks have consumed their input.
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+}
+
+__aicore__ inline void CountAndPrebuildSourceDupTiles(
+    const SourceDupConfig& config,
+    const SourceDupPartition& partition,
+    const SourceDupUbLayout& ub_layout,
+    const SourceDupWorkspaceLayout& workspace_layout,
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& dst_gm,
+    AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm) {
+    AscendC::LocalTensor<int32_t> count_ub = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::Duplicate(
+        count_ub,
+        static_cast<int32_t>(0),
+        config.rank_count * 2);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+    int32_t tile_idx = 0;
+    for (int32_t token_base = partition.token_begin;
+         token_base < partition.token_end;
+         token_base += config.tokens_per_tile, ++tile_idx) {
+        ProcessSourceDupTile(
+            config,
+            partition,
+            ub_layout,
+            workspace_layout,
+            resource,
+            dst_gm,
+            dup_workspace_gm,
+            dup_key_workspace_gm,
+            token_base,
+            tile_idx);
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    StoreContiguousGmThroughUb(
+        dup_workspace_gm,
+        count_ub,
+        config.core_idx * config.rank_count * 2,
+        config.rank_count * 2);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void PublishSourceDupPayloads(
+    const SourceDupConfig& config,
+    const SourceDupPartition& partition,
+    const SourceDupUbLayout& ub_layout,
+    const SourceDupWorkspaceLayout& workspace_layout,
+    PlanningResource& resource,
+    __gm__ int32_t* shmem_base,
+    AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
+    AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
+    int32_t payload_done_flag_off,
+    int32_t dup_groups_scratch_off,
+    int32_t dup_loffs_scratch_off) {
+    AscendC::LocalTensor<int32_t> count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    AscendC::LocalTensor<int32_t> staging_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.count_bytes));
+    AscendC::LocalTensor<int32_t> meta_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.meta_offset));
+    AscendC::LocalTensor<int32_t> group_send_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.group_send_offset));
+    AscendC::LocalTensor<int32_t> tile_count_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(
+            static_cast<uint32_t>(ub_layout.tile_count_offset));
+
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    AscendC::DataCopyExtParams count_copy_params(
+        1,
+        static_cast<uint32_t>(config.rank_count * 2 * kInt32Bytes),
+        0,
+        0,
+        0);
+    AscendC::DataCopyPadExtParams<int32_t> count_pad_params{false, 0, 0, 0};
+    AscendC::DataCopyPad(
+        count_ub,
+        dup_key_workspace_gm[config.core_idx * config.rank_count * 2],
+        count_copy_params,
+        count_pad_params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+    int32_t tile_idx = 0;
+    for (int32_t token_base = partition.token_begin;
+         token_base < partition.token_end;
+         token_base += config.tokens_per_tile, ++tile_idx) {
+        const int32_t tile_count_gm_offset =
+            workspace_layout.tile_count_offset +
+            (config.core_idx * partition.max_tiles_per_core + tile_idx) *
+                ub_layout.tile_count_row_elems;
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::DataCopyPad(
+            tile_count_ub,
+            dup_workspace_gm[tile_count_gm_offset],
+            count_copy_params,
+            count_pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+        int32_t group_tile_prefix = 0;
+        int32_t loff_tile_prefix = 0;
+        for (int32_t dest = 0; dest < config.rank_count; ++dest) {
+            const int32_t meta_offset = dest * 5;
+            const int32_t count_offset = dest * 2;
+            const int32_t group_count = tile_count_ub.GetValue(count_offset);
+            const int32_t loff_count = tile_count_ub.GetValue(count_offset + 1);
+            if (group_count > 0) {
+                group_tile_prefix = AlignUpInt32(group_tile_prefix);
+                loff_tile_prefix = AlignUpInt32(loff_tile_prefix);
+            }
+            meta_ub.SetValue(meta_offset, group_tile_prefix);
+            meta_ub.SetValue(meta_offset + 1, group_tile_prefix);
+            meta_ub.SetValue(meta_offset + 3, loff_tile_prefix);
+            meta_ub.SetValue(meta_offset + 4, loff_tile_prefix);
+            group_tile_prefix += group_count * 3;
+            loff_tile_prefix += loff_count;
+        }
+
+        const int32_t tile_slot =
+            config.core_idx * partition.max_tiles_per_core + tile_idx;
+        if (group_tile_prefix <= 0) {
+            continue;
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::DataCopyExtParams group_load_params(
+            1,
+            static_cast<uint32_t>(group_tile_prefix * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPadExtParams<int32_t> group_pad_params{false, 0, 0, 0};
+        AscendC::DataCopyPad(
+            group_send_ub,
+            dup_key_workspace_gm[
+                workspace_layout.prebuilt_group_offset +
+                tile_slot * workspace_layout.prebuilt_group_stride],
+            group_load_params,
+            group_pad_params);
+        AscendC::DataCopyExtParams loff_load_params(
+            1,
+            static_cast<uint32_t>(loff_tile_prefix * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPadExtParams<int32_t> loff_pad_params{false, 0, 0, 0};
+        AscendC::DataCopyPad(
+            staging_ub,
+            dup_key_workspace_gm[
+                workspace_layout.prebuilt_loff_offset +
+                tile_slot * workspace_layout.prebuilt_loff_stride],
+            loff_load_params,
+            loff_pad_params);
+
+        for (int32_t dest = 0; dest < config.rank_count; ++dest) {
+            const int32_t meta_offset = dest * 5;
+            const int32_t count_offset = dest * 2;
+            const int32_t group_count = tile_count_ub.GetValue(count_offset);
+            if (group_count <= 0) {
+                continue;
+            }
+            const int32_t global_loff_base =
+                count_ub.GetValue(count_offset + 1);
+            meta_ub.SetValue(meta_offset + 1, global_loff_base);
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        const int32_t threads_per_dest = IntMin(
+            32,
+            config.rank_count < kSourceDupSimtMaxThreads
+                ? kSourceDupSimtMaxThreads / config.rank_count
+                : 1);
+        const int32_t logical_adjust_threads =
+            config.rank_count * threads_per_dest;
+        const uint32_t adjust_thread_count = static_cast<uint32_t>(IntMin(
+            kSourceDupSimtMaxThreads,
+            ((logical_adjust_threads + 31) / 32) * 32));
+        asc_vf_call<AdjustSourceDupGroupLoffsSimt>(
+            dim3(adjust_thread_count),
+            (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
+            (__ubuf__ int32_t*)meta_ub.GetPhyAddr(),
+            config.rank_count,
+            threads_per_dest);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+
+        for (int32_t dest = 0; dest < config.rank_count; ++dest) {
+            const int32_t meta_offset = dest * 5;
+            const int32_t group_start = meta_ub.GetValue(meta_offset);
+            const int32_t count_offset = dest * 2;
+            const int32_t group_count = tile_count_ub.GetValue(count_offset);
+            if (group_count <= 0) {
+                continue;
+            }
+
+            const int32_t group_elems = group_count * 3;
+            const int32_t global_group_pos =
+                count_ub.GetValue(count_offset);
+            AscendC::DataCopyExtParams group_store_params(
+                1,
+                static_cast<uint32_t>(group_elems * kInt32Bytes),
+                0,
+                0,
+                0);
+            AscendC::GlobalTensor<int32_t> remote_shmem_gm;
+            remote_shmem_gm.SetGlobalBuffer(
+                static_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(shmem_base, dest)));
+            AscendC::DataCopyPad(
+                remote_shmem_gm[
+                    dup_groups_scratch_off + global_group_pos * 3],
+                group_send_ub[group_start],
+                group_store_params);
+            count_ub.SetValue(
+                count_offset,
+                global_group_pos + group_count);
+
+            const int32_t loff_start = meta_ub.GetValue(meta_offset + 3);
+            const int32_t loff_count = tile_count_ub.GetValue(count_offset + 1);
+            const int32_t global_loff_pos =
+                count_ub.GetValue(count_offset + 1);
+            AscendC::DataCopyExtParams loff_copy_params(
+                1,
+                static_cast<uint32_t>(loff_count * kInt32Bytes),
+                0,
+                0,
+                0);
+            AscendC::DataCopyPad(
+                remote_shmem_gm[dup_loffs_scratch_off + global_loff_pos],
+                staging_ub[loff_start],
+                loff_copy_params);
+            count_ub.SetValue(
+                count_offset + 1,
+                global_loff_pos + loff_count);
+        }
+        // The next tile reloads the payload into the same UB regions.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SyncAll<true>();
+    PublishSourceDupPayloadDoneFlags(
+        config,
+        shmem_base,
+        count_ub,
+        payload_done_flag_off);
+}
+
 }  // namespace
 
 __aicore__ inline void
@@ -741,6 +2316,9 @@ planning_kernel(
     GM_ADDR dst,
     GM_ADDR cu_seqlens,
     GM_ADDR experts_to_copy,
+    GM_ADDR dup_groups,
+    GM_ADDR dup_loffs,
+    GM_ADDR dup_counts,
     GM_ADDR tpe_all,
     GM_ADDR tpe_prefix,
     GM_ADDR balance,
@@ -749,6 +2327,8 @@ planning_kernel(
     GM_ADDR alloc_cumsum,
     GM_ADDR expert_offsets,
     GM_ADDR core_expert_counts,
+    GM_ADDR dup_workspace,
+    GM_ADDR dup_key_workspace,
     ascend_moonep::PlanningTilingData tiling,
     uint64_t ffts_addr,
     GM_ADDR local_counts) {
@@ -774,6 +2354,18 @@ planning_kernel(
     const int32_t N = T * K;
     const int32_t tpe_off =
         static_cast<int32_t>(tiling.symmetric_tpe_offset);
+    const int32_t dup_count_inbox_off =
+        static_cast<int32_t>(tiling.symmetric_dup_rank_counts_offset);
+    const int32_t dup_prefix_inbox_off =
+        dup_count_inbox_off + R * kSourceDupInboxSlotElems;
+    const int32_t dup_payload_done_flag_off =
+        dup_prefix_inbox_off + R * kSourceDupInboxSlotElems;
+    const int32_t dup_groups_scratch_off =
+        dup_payload_done_flag_off + ((R + 7) / 8) * 8;
+    const int32_t dup_loffs_scratch_off =
+        dup_groups_scratch_off + ((NvS * 3 + 7) / 8) * 8;
+    const int32_t source_dup_tokens_per_tile =
+        static_cast<int32_t>(tiling.source_dup_tokens_per_tile);
     const int32_t owner_reduce_tile_elems =
         static_cast<int32_t>(tiling.owner_reduce_tile_elems);
     const int32_t route_core_num = IntMin(core_num, kMaxPlanningCores);
@@ -785,6 +2377,9 @@ planning_kernel(
     AscendC::GlobalTensor<int32_t> dst_gm;
     AscendC::GlobalTensor<int32_t> cu_gm;
     AscendC::GlobalTensor<int32_t> experts_to_copy_gm;
+    AscendC::GlobalTensor<int32_t> dup_groups_gm;
+    AscendC::GlobalTensor<int32_t> dup_loffs_gm;
+    AscendC::GlobalTensor<int32_t> dup_counts_gm;
     AscendC::GlobalTensor<int32_t> tpe_all_gm;
     AscendC::GlobalTensor<int32_t> tpe_prefix_gm;
     AscendC::GlobalTensor<int32_t> balance_gm;
@@ -794,12 +2389,17 @@ planning_kernel(
     AscendC::GlobalTensor<int32_t> expert_offsets_gm;
     AscendC::GlobalTensor<int32_t> core_expert_counts_gm;
     AscendC::GlobalTensor<int32_t> cursor_worker_scratch_gm;
+    AscendC::GlobalTensor<int32_t> dup_workspace_gm;
+    AscendC::GlobalTensor<int32_t> dup_key_workspace_gm;
     AscendC::GlobalTensor<int32_t> local_shmem_gm;
 
     topk_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_idx));
     dst_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dst));
     cu_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(cu_seqlens));
     experts_to_copy_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(experts_to_copy));
+    dup_groups_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_groups));
+    dup_loffs_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_loffs));
+    dup_counts_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_counts));
     tpe_all_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tpe_all));
     tpe_gm.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(tpe_all) + rank * E);
@@ -814,6 +2414,8 @@ planning_kernel(
     cursor_worker_scratch_gm.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(core_expert_counts) +
         kMaxPlanningCores * E);
+    dup_workspace_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_workspace));
+    dup_key_workspace_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_key_workspace));
 
     __gm__ int32_t* shmem_base = reinterpret_cast<__gm__ int32_t*>(symmetric_buffer);
     local_shmem_gm.SetGlobalBuffer(shmem_base);
@@ -822,6 +2424,26 @@ planning_kernel(
     Catlass::Arch::Resource<ArchTag> resource;
     AscendC::LocalTensor<int32_t> work_ub =
         resource.ubBuf.template GetBufferByByte<int32_t>(0);
+
+    // The first cross-rank barrier also publishes the mailbox initialization.
+    // Count and prefix messages each own one 32-byte slot per peer; payload
+    // completion uses one flag per source rank after all local cores finish.
+    FillContiguousGm(
+        local_shmem_gm,
+        work_ub,
+        dup_count_inbox_off,
+        R * kSourceDupInboxSlotElems * 2,
+        -1,
+        core_idx,
+        core_num);
+    FillContiguousGm(
+        local_shmem_gm,
+        work_ub,
+        dup_payload_done_flag_off,
+        R,
+        0,
+        core_idx,
+        core_num);
 
     int32_t tpe_elems_per_core = E / core_num;
     int32_t tpe_tail_cores = E - tpe_elems_per_core * core_num;
@@ -858,7 +2480,7 @@ planning_kernel(
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             const uint32_t thread_count = static_cast<uint32_t>(IntMin(
                 ((len + 31) / 32) * 32,
-                kPlanningSimtMaxThreads));
+                kSourceDupSimtMaxThreads));
             asc_vf_call<BuildRouteHistogramSimt>(
                 dim3(thread_count),
                 (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(),
@@ -1279,7 +2901,7 @@ planning_kernel(
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             const uint32_t cumsum_thread_count = static_cast<uint32_t>(
-                IntMin(((E + 31) / 32) * 32, kPlanningSimtMaxThreads));
+                IntMin(((E + 31) / 32) * 32, kSourceDupSimtMaxThreads));
             asc_vf_call<BuildAllocCumsumSimt>(
                 dim3(cumsum_thread_count),
                 (__ubuf__ int32_t*)s_alloc_ub.GetPhyAddr(),
@@ -1531,6 +3153,8 @@ planning_kernel(
         cursor_expert_end - cursor_expert_begin;
 
     // Publish one total per worker into a dedicated, 32-byte-strided GM row.
+    // This scratch is outside the source-dup workspace and is fully overwritten
+    // on every launch before any worker reads it.
     if (core_idx < cursor_worker_num) {
         constexpr int32_t kTotalTileBytes =
             kFillTileElems * kInt32Bytes;
@@ -2021,5 +3645,143 @@ planning_kernel(
         }
     }
     AscendC::PipeBarrier<PIPE_ALL>();
+
+    // Source-dup immediately reads back dst through MTE2. In the aligned
+    // partition case each core consumes only the slice it produced, so a DDR
+    // visibility barrier is sufficient and avoids an unnecessary grid sync.
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+
+    // When tokens divide evenly across cores, dst production and source-dup
+    // consumption use the same per-core route interval. Each core can consume
+    // its own completed dst slice immediately; uneven partitions retain the
+    // grid barrier because their route and token boundaries may differ.
+    // Both intervals are bounded by the real token count T, so the alignment
+    // condition uses T as well.
+    const bool source_dup_is_core_local = (T % core_num) == 0;
+    if (!source_dup_is_core_local) {
+        AscendC::SyncAll<true>();
+    }
+    // Source-side duplicate stages use one shared layout. Cross-core and
+    // cross-rank synchronization remains explicit between the phase calls.
+    if (tiling.skip_source_dup != 0) {
+        // Without deduplication every route keeps its destination. Clear both counts
+        // in the uninitialized output so Dispatch skips duplicate expansion and
+        // weighted Combine reads each route directly.
+        if (core_idx == 0) {
+            AscendC::LocalTensor<int32_t> dup_counts_ub =
+                resource.ubBuf.template GetBufferByByte<int32_t>(0);
+            dup_counts_ub.SetValue(0, 0);
+            dup_counts_ub.SetValue(1, 0);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            StoreContiguousGmThroughUb(dup_counts_gm, dup_counts_ub, 0, 2);
+        }
+    } else {
+    {
+        const SourceDupConfig source_dup_config{
+            rank,
+            R,
+            T,
+            K,
+            NvS,
+            core_idx,
+            core_num,
+            source_dup_tokens_per_tile};
+        SourceDupPartition source_dup_partition{};
+        SourceDupUbLayout source_dup_ub_layout{};
+        SourceDupWorkspaceLayout source_dup_workspace_layout{};
+        InitSourceDupPartition(source_dup_config, source_dup_partition);
+        InitSourceDupUbLayout(source_dup_config, source_dup_ub_layout);
+        InitSourceDupWorkspaceLayout(
+            source_dup_config,
+            source_dup_partition,
+            source_dup_ub_layout,
+            source_dup_workspace_layout);
+
+        CountAndPrebuildSourceDupTiles(
+            source_dup_config,
+            source_dup_partition,
+            source_dup_ub_layout,
+            source_dup_workspace_layout,
+            resource,
+            dst_gm,
+            dup_workspace_gm,
+            dup_key_workspace_gm);
+
+        // Per-core counts are local. Finish all rows before reducing and
+        // actively publishing one compact count slot to each destination.
+        AscendC::SyncAll<true>();
+        PublishSourceDupCounts(
+            source_dup_config,
+            resource,
+            shmem_base,
+            dup_workspace_gm,
+            dup_count_inbox_off);
+
+        // Each destination waits on its local inbox, computes source-rank
+        // prefixes, and stages them for a parallel return to the sources.
+        if (core_idx == 0) {
+            BuildSourceDupDestinationPrefixes(
+                source_dup_config,
+                resource,
+                local_shmem_gm,
+                dup_key_workspace_gm,
+                dup_counts_gm,
+                dup_count_inbox_off);
+        }
+        AscendC::SyncAll<true>();
+        PublishSourceDupPrefixes(
+            source_dup_config,
+            resource,
+            shmem_base,
+            dup_key_workspace_gm,
+            dup_prefix_inbox_off);
+
+        // Prefix senders read the staging table above. Do not reuse it for the
+        // per-core prefix table until every local sender has completed MTE3.
+        AscendC::SyncAll<true>();
+        BuildSourceDupCorePrefixes(
+            source_dup_config,
+            resource,
+            local_shmem_gm,
+            dup_workspace_gm,
+            dup_key_workspace_gm,
+            dup_prefix_inbox_off);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        AscendC::SyncAll<true>();
+
+        PublishSourceDupPayloads(
+            source_dup_config,
+            source_dup_partition,
+            source_dup_ub_layout,
+            source_dup_workspace_layout,
+            resource,
+            shmem_base,
+            dup_workspace_gm,
+            dup_key_workspace_gm,
+            dup_payload_done_flag_off,
+            dup_groups_scratch_off,
+            dup_loffs_scratch_off);
+
+        WaitForSourceDupPayloadDoneFlags(
+            source_dup_config,
+            resource,
+            local_shmem_gm,
+            dup_payload_done_flag_off);
+        AscendC::SyncAll<true>();
+
+        MaterializeSourceDupOutputs(
+            source_dup_config,
+            source_dup_ub_layout,
+            resource,
+            local_shmem_gm,
+            dup_counts_gm,
+            dup_groups_gm,
+            dup_loffs_gm,
+            dup_groups_scratch_off,
+            dup_loffs_scratch_off);
+    }
+    }  // end else (tiling.skip_source_dup == 0)
+
 }

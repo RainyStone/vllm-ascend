@@ -3369,21 +3369,21 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("moonep_planning_symmetric_workspace_bytes(int experts, int routes, int ranks) -> int",
                 &ascend_moonep::ops::PlanningSymmetricWorkspaceBytes);
     ops.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
-                "Tensor(d!) local_workspace, "
+                "Tensor(d!) dup_groups, Tensor(e!) dup_loffs, Tensor(f!) dup_counts, Tensor(g!) local_workspace, "
                 "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
                 "int experts, int max_routes, int slots, int cores, int rank, int ranks, "
-                "int load_stats_barrier_mode, Tensor(e!)? local_counts=None) -> ()");
+                "bool enable_source_deduplication, int load_stats_barrier_mode, Tensor(h!)? local_counts=None) -> ()");
     ops.impl("moonep_planning", torch::kPrivateUse1, &ascend_moonep::ops::Planning);
 
-    ops.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, "
-                "Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, Tensor(c!) sync, "
+    ops.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, Tensor dup_groups, Tensor dup_loffs, "
+                "Tensor dup_counts, Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, Tensor(c!) sync, "
                 "int tokens, int valid_tokens, int hidden, int topk, int ranks, int rank, bool use_udma) -> ()");
     ops.impl("moonep_dispatch", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPDispatch);
     ops.def("moonep_dispatch.mxfp8(Tensor input, Tensor scales, Tensor(a!) output, Tensor(b!) output_scales, "
-                "Tensor row_bound, Tensor(c!)? packed_input, Tensor? weights, Tensor dst, "
-                "Tensor(d!) hidden_buf, Tensor(e!)? weights_buf, Tensor(f!) sync, "
+                "Tensor row_bound, Tensor(c!)? packed_input, Tensor? weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(d!) hidden_buf, Tensor(e!)? weights_buf, Tensor(f!) sync, "
                 "int tokens, int valid_tokens, int topk, int ranks, int rank, "
-                "bool use_udma) -> ()");
+                "bool enable_source_deduplication, bool use_udma) -> ()");
     ops.impl("moonep_dispatch.mxfp8", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPMxfp8Dispatch);
 
     ops.def("moonep_prefetch(Tensor home, Tensor(a!) slots, Tensor experts_to_copy, bool use_udma) -> Tensor(a!)");
@@ -3394,8 +3394,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("moonep_combine_workspace_bytes(int tokens, int hidden, int topk, int ranks) -> int",
                 &ascend_moonep::ops::CombineWorkspaceBytes);
-    ops.def("moonep_combine_weighted(Tensor hidden_buf, Tensor weights, Tensor dst, "
-                "Tensor(a!) output, int tokens, int valid_tokens, int hidden, "
+    ops.def("moonep_combine_weighted(Tensor hidden_buf, Tensor weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(a!) output, int tokens, int valid_tokens, int hidden, "
                 "int topk, int ranks, int rank, Tensor(b!)? sync=None, Tensor(c!)? scratch=None) -> ()");
     ops.impl("moonep_combine_weighted", torch::kPrivateUse1, &ascend_moonep::ops::CombineWeighted);
 

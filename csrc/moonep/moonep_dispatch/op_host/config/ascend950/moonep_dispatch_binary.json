@@ -58,6 +58,39 @@
             -2
           ],
           "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
         }
       ],
       "outputs": [
@@ -189,6 +222,39 @@
           "dtype": "uint8",
           "format": "ND",
           "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
           "shape": [
             -2
           ],
@@ -328,6 +394,39 @@
             -2
           ],
           "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
         }
       ],
       "outputs": [
@@ -459,6 +558,39 @@
           "dtype": "uint8",
           "format": "ND",
           "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_groups",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_loffs",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "dup_counts",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
           "shape": [
             -2
           ],

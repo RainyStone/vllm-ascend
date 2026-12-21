@@ -20,6 +20,9 @@ void LaunchMoonEPDispatchKernel(
     const torch::Tensor& row_bound,
     const torch::Tensor& weights,
     const torch::Tensor& dst,
+    const torch::Tensor& dup_groups,
+    const torch::Tensor& dup_loffs,
+    const torch::Tensor& dup_counts,
     const torch::Tensor& output,
     const torch::Tensor& output_scales,
     const torch::Tensor& packed_input,
@@ -33,6 +36,9 @@ void LaunchMoonEPDispatchKernel(
     const auto row_bound_desc = ByteView(row_bound);
     const auto weights_desc = ByteView(weights);
     const auto dst_desc = use_udma ? ByteView(dst) : dst;
+    const auto dup_groups_desc = ByteView(dup_groups);
+    const auto dup_loffs_desc = ByteView(dup_loffs);
+    const auto dup_counts_desc = ByteView(dup_counts);
     const auto output_desc = ByteView(output);
     const auto output_scales_desc = ByteView(output_scales);
     const auto packed_input_desc = ByteView(packed_input);
@@ -47,7 +53,7 @@ void LaunchMoonEPDispatchKernel(
     at::IntArrayRef launch_config(config);
     EXEC_NPU_CMD(aclnnMoonepDispatch,
         input, input_scales_desc, row_bound_desc, weights_desc, dst_desc,
-        launch_config,
+        dup_groups_desc, dup_loffs_desc, dup_counts_desc, launch_config,
         output_desc, output_scales_desc, packed_input_desc, hidden_buf_desc, weights_buf_desc, sync_desc);
 }
 
@@ -75,6 +81,9 @@ CheckedDispatchArgs CheckDispatchArgs(
     torch::Tensor hidden_sh,
     c10::optional<torch::Tensor> route_weights,
     torch::Tensor dst,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor hidden_buf,
     c10::optional<torch::Tensor> route_weights_buf,
     int64_t S,
@@ -90,6 +99,9 @@ CheckedDispatchArgs CheckDispatchArgs(
     TORCH_CHECK(rank == runtime.rank, "rank does not match the active CANN-SHMEM PE");
     CheckNpuContiguous(hidden_sh, "hidden_sh");
     CheckNpuContiguous(dst, "dst");
+    CheckNpuContiguous(dup_groups, "dup_groups");
+    CheckNpuContiguous(dup_loffs, "dup_loffs");
+    CheckNpuContiguous(dup_counts, "dup_counts");
     CheckNpuContiguous(hidden_buf, "hidden_buf");
 
     TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
@@ -106,6 +118,8 @@ CheckedDispatchArgs CheckDispatchArgs(
         static_cast<uint64_t>(S) * static_cast<uint64_t>(K);
     TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max(),
                 "S*K must fit in uint32");
+    TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max() / 3,
+                "S*K is too large for dup_groups indexing");
     TORCH_CHECK(static_cast<uint64_t>(R) * num_output_slots_u64 < (1ull << 31),
                 "MoonEP dispatch requires R*NvS to fit in positive int32 encoding");
     const int64_t NvS = static_cast<int64_t>(num_output_slots_u64);
@@ -118,6 +132,9 @@ CheckedDispatchArgs CheckDispatchArgs(
                     "hidden_sh shape mismatch");
     }
     CheckSameDevice(dst, hidden_sh, "dst");
+    CheckSameDevice(dup_groups, hidden_sh, "dup_groups");
+    CheckSameDevice(dup_loffs, hidden_sh, "dup_loffs");
+    CheckSameDevice(dup_counts, hidden_sh, "dup_counts");
     const bool with_weights = route_weights.has_value();
     if (with_weights) {
         CheckNpuContiguous(*route_weights, "route_weights");
@@ -145,7 +162,7 @@ CheckedDispatchArgs CheckDispatchArgs(
                     route_weights_buf->size(0) >= NvS,
                     "route_weights_buf must be fp32 [>=S*K]");
     }
-    CheckRoutingTableShapes(dst, NvS);
+    CheckRoutingTableShapes(dst, dup_groups, dup_loffs, dup_counts, NvS);
     TORCH_CHECK(H % 8 == 0, "H must be multiple of 8");
     TORCH_CHECK(static_cast<uint64_t>(H) * 2 <= 128ull * 1024ull,
                 "H row bytes exceed MoonEP dispatch UB row capacity");
@@ -180,6 +197,9 @@ void MoonEPDispatch(
     torch::Tensor hidden_sh,
     c10::optional<torch::Tensor> route_weights,
     torch::Tensor dst,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
     torch::Tensor hidden_buf,
     c10::optional<torch::Tensor> route_weights_buf,
     torch::Tensor sync_buffer,
@@ -192,10 +212,12 @@ void MoonEPDispatch(
     bool use_udma) {
 
     auto args = CheckDispatchArgs(
-        hidden_sh, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank, use_udma);
+        hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
+        hidden_buf, route_weights_buf, S, num_valid_tokens, H, K, R, rank, use_udma);
 
     LaunchMoonEPDispatchKernel(
-        hidden_sh, {}, {}, args.route_weights, dst, {}, {}, {}, hidden_buf, args.route_weights_buf, sync_buffer,
+        hidden_sh, {}, {}, args.route_weights, dst, dup_groups, dup_loffs, dup_counts,
+        {}, {}, {}, hidden_buf, args.route_weights_buf, sync_buffer,
         args.tiling, use_udma, use_udma ? NextDispatchMagic() : 0);
 }
 
@@ -208,6 +230,9 @@ void MoonEPMxfp8Dispatch(
     const c10::optional<torch::Tensor>& packed_input,
     const c10::optional<torch::Tensor>& route_weights,
     const torch::Tensor& dst,
+    const torch::Tensor& dup_groups,
+    const torch::Tensor& dup_loffs,
+    const torch::Tensor& dup_counts,
     const torch::Tensor& hidden_buf,
     const c10::optional<torch::Tensor>& route_weights_buf,
     const torch::Tensor& sync_buffer,
@@ -216,6 +241,7 @@ void MoonEPMxfp8Dispatch(
     int64_t K,
     int64_t R,
     int64_t rank,
+    bool use_source_dedup,
     bool use_udma) {
     constexpr int64_t group_size = 32;
     constexpr int64_t hidden_alignment = 1024;
@@ -232,7 +258,8 @@ void MoonEPMxfp8Dispatch(
     const auto groups = H / group_size;
     const auto carrier_width = (H + groups) / 2;
     auto args = CheckDispatchArgs(
-        input, route_weights, dst, hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, use_udma, true);
+        input, route_weights, dst, dup_groups, dup_loffs, dup_counts,
+        hidden_buf, route_weights_buf, S, num_valid_tokens, carrier_width, K, R, rank, use_udma, true);
 
     CheckNpuContiguous(input_scales, "input_scales");
     CheckNpuContiguous(output, "output");
@@ -262,6 +289,9 @@ void MoonEPMxfp8Dispatch(
     }
     LaunchMoonEPDispatchKernel(
         input, input_scales, row_bound, args.route_weights, dst,
+        use_source_dedup ? dup_groups : at::Tensor{},
+        use_source_dedup ? dup_loffs : at::Tensor{},
+        use_source_dedup ? dup_counts : at::Tensor{},
         output, output_scales, packed_input.value_or(at::Tensor{}),
         hidden_buf, args.route_weights_buf, sync_buffer, args.tiling,
         use_udma, use_udma ? NextDispatchMagic() : 0);

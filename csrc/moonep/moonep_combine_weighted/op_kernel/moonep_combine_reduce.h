@@ -127,7 +127,7 @@ private:
         const auto event = bank == 0 ? EVENT_ID0 : EVENT_ID1;
         for (uint32_t i = 0; i < rows_per_bank_ && first + i < routes; ++i) {
             const int32_t encoded = Dst().GetValue(first + i);
-            const uint32_t dst = static_cast<uint32_t>(encoded);
+            const uint32_t dst = encoded < 0 ? ~static_cast<uint32_t>(encoded) : static_cast<uint32_t>(encoded);
             const uint32_t peer = dst / shard_rows_;
             if (peer >= world_size_) {
                 continue;

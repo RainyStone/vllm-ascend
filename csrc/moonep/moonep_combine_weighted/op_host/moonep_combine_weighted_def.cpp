@@ -14,9 +14,13 @@ public:
             .DataType({ge::DT_BF16, ge::DT_UINT8}).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Input("source_topk_weights_sk").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Input("dst").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_groups").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_loffs").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dup_counts").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("output_sh").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("sync_buffer").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Output("local_workspace").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Output("normalized_dst").ParamType(OPTIONAL).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
         this->Attr("launch_config").AttrType(REQUIRED).ListInt();
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicRankSupportFlag(true).DynamicShapeSupportFlag(true);

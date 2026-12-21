@@ -1,7 +1,7 @@
 #pragma once
 
 // Ascend950 UDMA weighted Combine gathers BF16 expert outputs via two QPs.
-// The kernel stages remote rows in local memory,
+// The kernel normalizes alias destinations, stages remote rows in local memory,
 // and applies source-rank FP32 route weights before writing BF16 token outputs.
 
 #include "kernel_operator.h"
@@ -19,6 +19,7 @@ static constexpr uint32_t kCombineUdmaQpNum =
     ascend_moonep::kMoonEPUdmaCombineQpCount;
 static_assert(kCombineUdmaQpNum == 2,
               "MoonEP weighted UDMA GET assignment requires exactly two QPs");
+static constexpr uint32_t kCombineMaxDataCopyPadBytes = 65504;
 // Group credit caps the readers admitted by each source, so restore dispatch's
 // 128-WQE doorbell batch without recreating the unbounded cross-node fan-in.
 static constexpr uint32_t kCombineUdmaWqeBatchSize = 128;
@@ -223,11 +224,73 @@ __forceinline__ __aicore__ void CombineWaitGroupSignal(
         token);
 }
 
+template <typename T>
+__forceinline__ __aicore__ void CombineCopyGmToUb(
+    LocalTensor<T> ub,
+    const __gm__ T* gm,
+    uint32_t elements) {
+    uint32_t total_bytes = elements * sizeof(T);
+    if (total_bytes != 0 &&
+        total_bytes <= kCombineMaxDataCopyPadBytes &&
+        total_bytes % 32U == 0) {
+        GlobalTensor<T> srcGM;
+        srcGM.SetGlobalBuffer(const_cast<__gm__ T*>(gm), elements);
+        DataCopy(ub, srcGM, elements);
+        return;
+    }
+
+    uint32_t copied = 0;
+    while (copied < elements) {
+        uint32_t chunk_elements = elements - copied;
+        uint32_t max_chunk_elements = kCombineMaxDataCopyPadBytes / sizeof(T);
+        if (chunk_elements > max_chunk_elements) {
+            chunk_elements = max_chunk_elements;
+        }
+        uint32_t chunk_bytes = chunk_elements * sizeof(T);
+        GlobalTensor<T> srcGM;
+        srcGM.SetGlobalBuffer(const_cast<__gm__ T*>(gm) + copied, chunk_elements);
+        DataCopyParams cp {1, static_cast<uint16_t>(chunk_bytes), 0, 0};
+        DataCopyPad(ub[copied], srcGM, cp, DataCopyPadParams{});
+        copied += chunk_elements;
+    }
+}
+
 __forceinline__ __aicore__ void CombineLocalAivBarrier() {
     // SHMEM's internal core barrier selects hardware SyncAll for MIX builds
     // and its soft AIV barrier otherwise.  Unlike barrier_all_vec this never
     // waits for a peer rank.
     aclshmemi_sync_core<true>();
+}
+
+template <typename T>
+__forceinline__ __aicore__ void CombineIssueUbToGm(
+    __gm__ T* gm,
+    LocalTensor<T> ub,
+    uint32_t elements) {
+    uint32_t total_bytes = elements * sizeof(T);
+    if (total_bytes != 0 &&
+        total_bytes <= kCombineMaxDataCopyPadBytes &&
+        total_bytes % 32U == 0) {
+        GlobalTensor<T> dstGM;
+        dstGM.SetGlobalBuffer(gm, elements);
+        DataCopy(dstGM, ub, elements);
+        return;
+    }
+
+    uint32_t copied = 0;
+    while (copied < elements) {
+        uint32_t chunk_elements = elements - copied;
+        uint32_t max_chunk_elements = kCombineMaxDataCopyPadBytes / sizeof(T);
+        if (chunk_elements > max_chunk_elements) {
+            chunk_elements = max_chunk_elements;
+        }
+        uint32_t chunk_bytes = chunk_elements * sizeof(T);
+        GlobalTensor<T> dstGM;
+        dstGM.SetGlobalBuffer(gm + copied, chunk_elements);
+        DataCopyParams cp {1, static_cast<uint16_t>(chunk_bytes), 0, 0};
+        DataCopyPad(dstGM, ub[copied], cp);
+        copied += chunk_elements;
+    }
 }
 
 __forceinline__ __aicore__ bool CombineGetSlotShift(
@@ -429,7 +492,7 @@ __aicore__ void GatherToStagingPhase(
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
 
-                // Destinations belonging to this peer occupy one closed
+                // Normalized destinations belonging to this peer occupy one closed
                 // interval. Reuse rank scratch for the upper-bound mask when
                 // the per-peer shard size cannot be decoded with a shift.
                 auto upper_mask = dstRankLocal.ReinterpretCast<uint8_t>();
@@ -547,10 +610,50 @@ __aicore__ void GatherToStagingPhase(
     CombineLocalAivBarrier();
 }
 
+// Queue selection operates on positive destinations. Decode the negative
+// dedup markers in workspace so each original top-k weight is still applied.
+__aicore__ inline void NormalizeWeightedDestinations(
+    LocalTensor<uint8_t> ub_base, const __gm__ int32_t* source,
+    __gm__ int32_t* normalized, uint32_t count, uint32_t core_idx) {
+    uint32_t start_block = 0, end_block = 0;
+    CombineSplitRange((count + 7U) / 8U, kCombineAivNum, core_idx,
+                      start_block, end_block);
+    const uint32_t start = start_block * 8U;
+    const uint32_t end = end_block * 8U < count ? end_block * 8U : count;
+    LocalTensor<int32_t> window = CombineMakeUbTensor<int32_t>(
+        ub_base, 0, kCombineSlotChunkCount);
+    for (uint32_t base = start; base < end; base += kCombineSlotChunkCount) {
+        const uint32_t n = end - base < kCombineSlotChunkCount
+            ? end - base : kCombineSlotChunkCount;
+        CombineCopyGmToUb(window, source + base, n);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        auto* slots = reinterpret_cast<__ubuf__ int32_t*>(window.GetPhyAddr());
+        __VEC_SCOPE__ {
+            uint32_t left = n;
+            MicroAPI::RegTensor<int32_t> encoded, sign;
+            for (uint16_t i = 0; i < static_cast<uint16_t>((n + 63U) / 64U); ++i) {
+                auto mask = MicroAPI::UpdateMask<int32_t>(left);
+                MicroAPI::LoadAlign(encoded, slots + 64U * i);
+                // XOR with the arithmetic sign mask decodes ~slot, including INT_MIN.
+                MicroAPI::ShiftRights(sign, encoded, static_cast<int16_t>(31), mask);
+                MicroAPI::Xor(encoded, encoded, sign, mask);
+                MicroAPI::StoreAlign(slots + 64U * i, encoded, mask);
+            }
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        CombineIssueUbToGm(normalized + base, window, n);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
 __aicore__ inline void moonep_udma_combine_weighted_kernel(
     GM_ADDR hidden_gm, GM_ADDR weights_gm, GM_ADDR dst_gm, GM_ADDR output_gm,
     GM_ADDR sync_buffer_gm, GM_ADDR workspace_gm,
-    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
+    GM_ADDR normalized_dst_gm, const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     uint64_t invocation_magic) {
     uint32_t S = tiling.S;
     uint32_t H = tiling.H;
@@ -570,8 +673,10 @@ __aicore__ inline void moonep_udma_combine_weighted_kernel(
     ub_base.address_.dataLen = kCombineUbBytes;
 
     auto* published_hidden = reinterpret_cast<__gm__ bf16_t*>(hidden_gm);
-    auto* dst_ptr = reinterpret_cast<__gm__ int32_t*>(dst_gm);
+    auto* dst_ptr = reinterpret_cast<__gm__ int32_t*>(normalized_dst_gm);
     auto* output_sh = reinterpret_cast<__gm__ bf16_t*>(output_gm);
+    NormalizeWeightedDestinations(
+        ub_base, reinterpret_cast<__gm__ int32_t*>(dst_gm), dst_ptr, route_count, core_idx);
     // All ranks must publish their expert outputs before submitting remote reads.
     aclshmemx_sync_vec_all();
 

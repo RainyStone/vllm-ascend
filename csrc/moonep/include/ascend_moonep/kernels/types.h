@@ -62,14 +62,18 @@ struct alignas(8) PlanningTilingData {
     uint32_t num_prefetch_slots;
     uint32_t block_dim;
     uint32_t symmetric_tpe_offset;
+    uint32_t symmetric_dup_rank_counts_offset;
+    uint32_t source_dup_tokens_per_tile;
     uint32_t owner_reduce_tile_elems;
     // Zero selects all rows. Workspace sizes always use num_tokens.
     uint32_t num_valid_tokens;
+    // Skip the duplicate exchange and clear both counts when set.
+    uint8_t skip_source_dup;
     // All EP ranks must use the same barrier before gathering expert counts.
     PlanningLoadStatsBarrierMode load_stats_barrier_mode;
 };
 
-static_assert(sizeof(PlanningTilingData) == 48,
-              "PlanningTilingData ABI must remain 48 bytes");
+static_assert(sizeof(PlanningTilingData) == 56,
+              "PlanningTilingData ABI must remain 56 bytes");
 
 }  // namespace ascend_moonep

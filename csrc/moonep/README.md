@@ -30,6 +30,11 @@ contiguous planes of the symmetric receive window. Inference passes views of
 both planes to GMM. UDMA sends dense activations from its registered workspace
 and overlaps the MTE transfer of the scales.
 
+Both MXFP8 Dispatch variants accept source-side deduplication with
+`moonep_config.enable_source_deduplication` set to `true`. Start all EP ranks
+with the same setting. Dispatch expands duplicate rows in both receive planes,
+and weighted Combine applies the original weight to each expert output.
+
 BF16 and W4A8MXFP inference supply the local SHMEM shard as the output of the
 CANN grouped matmul down projection. Other output tensors use the prefix
 publish operation. In both cases, ranks synchronize before weighted Combine.
