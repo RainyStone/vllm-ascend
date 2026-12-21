@@ -38,6 +38,11 @@
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
 #include "moonep/moonep_planning/moonep_planning_torch_adpt.h"
+#include "moonep/moonep_dispatch/moonep_dispatch_torch_adpt.h"
+#include "moonep/moonep_prefetch/moonep_prefetch_torch_adpt.h"
+#include "moonep/moonep_combine_publish/moonep_combine_publish_torch_adpt.h"
+#include "moonep/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.h"
+#include "moonep/moonep_home_gmm/moonep_home_gmm_torch_adpt.h"
 #endif
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -3369,6 +3374,31 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
                 "int experts, int max_routes, int slots, int cores, int rank, int ranks, "
                 "int load_stats_barrier_mode, Tensor(e!)? local_counts=None) -> ()");
     ops.impl("moonep_planning", torch::kPrivateUse1, &ascend_moonep::ops::Planning);
+
+    ops.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, "
+                "Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, "
+                "int tokens, int valid_tokens, int hidden, int topk, int ranks, int rank) -> ()");
+    ops.impl("moonep_dispatch", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPDispatch);
+    ops.def("moonep_dispatch.mxfp8(Tensor input, Tensor scales, Tensor(a!) output, Tensor(b!) output_scales, "
+                "Tensor row_bound, Tensor? weights, Tensor dst, "
+                "Tensor(c!) hidden_buf, Tensor(d!)? weights_buf, "
+                "int tokens, int valid_tokens, int topk, int ranks, int rank) -> ()");
+    ops.impl("moonep_dispatch.mxfp8", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPMxfp8Dispatch);
+
+    ops.def("moonep_prefetch(Tensor home, Tensor(a!) slots, Tensor experts_to_copy) -> Tensor(a!)");
+    ops.impl("moonep_prefetch", torch::kPrivateUse1, &ascend_moonep::ops::LaunchPrefetch);
+
+    ops.def("moonep_combine_publish(Tensor source, Tensor? counts, bool clear_tail, Tensor(a!) destination) -> ()");
+    ops.impl("moonep_combine_publish", torch::kPrivateUse1, &ascend_moonep::ops::CombinePublish);
+
+    ops.def("moonep_combine_weighted(Tensor hidden_buf, Tensor weights, Tensor dst, "
+                "Tensor(a!) output, int tokens, int valid_tokens, int hidden, "
+                "int topk, int ranks, int rank) -> ()");
+    ops.impl("moonep_combine_weighted", torch::kPrivateUse1, &ascend_moonep::ops::CombineWeighted);
+
+    ops.def("moonep_gmm2_out(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
+            "Tensor? bias, Tensor counts, Tensor(a!) out) -> ()");
+    ops.impl("moonep_gmm2_out", torch::kPrivateUse1, &ascend_moonep::ops::GroupedMatmulOut);
 #endif
 
     ops.def(

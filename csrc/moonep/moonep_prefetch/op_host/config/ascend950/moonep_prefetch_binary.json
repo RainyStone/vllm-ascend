@@ -1,0 +1,52 @@
+{
+  "op_type": "MoonepPrefetch",
+  "op_list": [
+    {
+      "bin_filename": "MoonepPrefetch_mte",
+      "inputs": [
+        {
+          "name": "remote_expert",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "experts_to_copy",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "prefetch_buffers",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "blocks",
+          "dtype": "int",
+          "value": null
+        }
+      ]
+    }
+  ]
+}

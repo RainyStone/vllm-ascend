@@ -7,6 +7,31 @@ namespace ascend_moonep {
 // Shared host/device launch width. Lives here so unity builds of multiple
 // kernels do not redefine a file-local kMoonEPAivNum.
 inline constexpr uint32_t kMoonEPAivNum = 32;
+
+struct alignas(8) MoonEPCombineTilingData {
+    uint32_t rank;              // current rank
+    uint32_t world_size;        // EP size
+    uint32_t num_tokens;        // S (capacity: tensor sizes / chunk geometry)
+    uint32_t hidden;            // H
+    uint32_t num_topk;          // K
+    uint32_t block_dim;         // fixed 32 AIV (host always writes 32)
+    // Weighted Combine receives weights separately. Keep the valid-token field at byte 32.
+    uint32_t reserved[2];
+    // Zero selects all rows. The symmetric stride stays at num_tokens * num_topk.
+    uint32_t num_valid_tokens;
+};
+
+struct alignas(8) MoonEPDispatchTilingData {
+    uint32_t S;
+    uint32_t H;
+    uint32_t K;
+    uint32_t R;
+    uint32_t rank;
+    uint32_t with_weights;
+    // Zero selects all S rows. Destination offsets always use the S*K stride.
+    uint32_t num_valid_tokens;
+};
+
 enum class PlanningLoadStatsBarrierMode : uint8_t {
     kAuto = 0,
     kPush = 1,

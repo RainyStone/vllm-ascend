@@ -123,7 +123,8 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
         before = shmem_paths()
         from vllm_ascend import vllm_ascend_C
 
-        for op in ("planning",):
+        for op in ("planning", "dispatch", "dispatch.mxfp8", "prefetch", "combine_publish",
+                   "combine_weighted", "gmm2_out"):
             assert torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::moonep_" + op, "PrivateUse1"), op
         assert "vllm_ascend.moonep._C" not in sys.modules
         assert shmem_paths() == before
@@ -155,6 +156,12 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
                 "local_counts",
             },
         ),
+        ("moonep_dispatch", {"hidden_buf", "weights_buf"}),
+        ("moonep_dispatch.mxfp8", {"output", "output_scales", "hidden_buf", "weights_buf"}),
+        ("moonep_prefetch", {"slots"}),
+        ("moonep_combine_weighted", {"output"}),
+        ("moonep_gmm2_out", {"out"}),
+        ("moonep_combine_publish", {"destination"}),
     ],
 )
 def test_native_registration(native_ops, name, written):

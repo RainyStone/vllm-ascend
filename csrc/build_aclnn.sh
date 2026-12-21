@@ -226,7 +226,11 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "moonep_combine_publish"
+        "moonep_prefetch"
         "moonep_planning"
+        "moonep_dispatch"
+        "moonep_combine_weighted"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

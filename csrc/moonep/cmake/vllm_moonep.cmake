@@ -8,8 +8,18 @@ endif()
 
 target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MOONEP_OPS)
 target_sources(vllm_ascend_C PRIVATE
+  "${MOONEP_ROOT}/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_out.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
   "${MOONEP_ROOT}/moonep_planning/moonep_planning_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_prefetch/moonep_prefetch_torch_adpt.cpp"
 )
+# torch_npu's op-plugin selects the named tensor API using CURRENT_VERSION.
+set_property(SOURCE "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
+  APPEND PROPERTY COMPILE_DEFINITIONS "CURRENT_VERSION=V${Torch_VERSION_MAJOR}R${Torch_VERSION_MINOR}")
+
 target_include_directories(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${TORCH_NPU_PATH}/.."
   "${TORCH_NPU_PATH}/include/third_party/op-plugin")

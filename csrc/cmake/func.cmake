@@ -689,6 +689,7 @@ function(add_bin_compile_target)
                 # per-operator source directory.
                 foreach(_moon_header_dir
                         moonep/include
+                        moonep/moonep_dispatch/op_kernel
                         third_party/shmem/install/shmem/include
                         third_party/shmem/install/shmem/src)
                     if (IS_DIRECTORY "${CMAKE_SOURCE_DIR}/${_moon_header_dir}")

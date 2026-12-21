@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "register/op_def_registry.h"
+
+namespace ops {
+class MoonepCombineWeighted : public OpDef {
+public:
+    explicit MoonepCombineWeighted(const char* name) : OpDef(name)
+    {
+        const std::initializer_list<ge::DataType> bytes{ge::DT_UINT8};
+        const std::initializer_list<ge::Format> ndFormats{ge::FORMAT_ND};
+        this->Input("hidden_buf").ParamType(REQUIRED)
+            .DataType({ge::DT_BF16}).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("source_topk_weights_sk").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Input("dst").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Output("output_sh").ParamType(REQUIRED).DataType(bytes).Format(ndFormats).UnknownShapeFormat(ndFormats);
+        this->Attr("launch_config").AttrType(REQUIRED).ListInt();
+        OpAICoreConfig config;
+        config.DynamicCompileStaticFlag(true).DynamicRankSupportFlag(true).DynamicShapeSupportFlag(true);
+        this->AICore().AddConfig("ascend950", config);
+    }
+};
+OP_ADD(MoonepCombineWeighted);
+}  // namespace ops
