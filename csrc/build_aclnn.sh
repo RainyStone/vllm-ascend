@@ -37,6 +37,7 @@ resolve_op_dir() {
     local candidate_dir
     for candidate_dir in \
         "${ROOT_DIR}/csrc/moe/${op_name}" \
+        "${ROOT_DIR}/csrc/moonep/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
         "${ROOT_DIR}/csrc/attention/fused_sparse_attention_overlap/arch35/${op_name}" \
@@ -225,6 +226,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "moonep_planning"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

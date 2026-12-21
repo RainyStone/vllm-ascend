@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import subprocess
+import sys
+import textwrap
 from unittest.mock import Mock
 
 import pytest
@@ -101,3 +103,62 @@ def test_shmem_keeps_cpp_symbols_private(native_ops):
     assert {"aclshmemx_init_attr_with_buffers", "aclshmem_finalize"} <= exports
     # Both SHMEM and MemFabric instantiate std::vector for incompatible hybm_exchange_info types.
     assert not {name for name in exports if name.startswith("_Z")}
+
+
+def test_public_extension_registers_moonep_without_shmem(native_ops):
+    # Test import order in a fresh interpreter. The parent has already loaded MoonEP.
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+
+        import torch
+        import torch_npu
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        def shmem_paths():
+            return {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if "/libshmem.so" in line}
+
+        bootstrap_custom_op_env()
+        before = shmem_paths()
+        from vllm_ascend import vllm_ascend_C
+
+        for op in ("planning",):
+            assert torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::moonep_" + op, "PrivateUse1"), op
+        assert "vllm_ascend.moonep._C" not in sys.modules
+        assert shmem_paths() == before
+        assert not hasattr(torch.ops._moonep_runtime, "communication_state")
+
+        from vllm_ascend import moonep
+        assert moonep.ShmemRuntime is not None
+        assert len(shmem_paths()) == 1
+        try:
+            torch.ops._moonep_runtime.communication_state()
+        except RuntimeError as exc:
+            assert "Initialize MoonEP SHMEM" in str(exc), str(exc)
+        else:
+            raise AssertionError("A fresh process unexpectedly has an initialized SHMEM group")
+    """)
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        (
+            "moonep_planning",
+            {
+                "dst",
+                "cu_seqlens",
+                "experts_to_copy",
+                "local_workspace",
+                "local_counts",
+            },
+        ),
+    ],
+)
+def test_native_registration(native_ops, name, written):
+    packet, _, overload = name.partition(".")
+    op = getattr(getattr(native_ops, packet), overload or "default")
+    assert op.has_kernel_for_dispatch_key(torch._C.DispatchKey.PrivateUse1)
+    assert {arg.name for arg in op._schema.arguments if arg.alias_info and arg.alias_info.is_write} == written

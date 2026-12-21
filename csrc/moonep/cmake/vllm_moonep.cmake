@@ -6,6 +6,14 @@ if(NOT EXISTS "${MOONEP_SHMEM_DIR}/lib/libshmem.so")
   message(FATAL_ERROR "Build MoonEP SHMEM before configuring with csrc/moonep/build_shmem.sh ${SOC_VERSION}")
 endif()
 
+target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MOONEP_OPS)
+target_sources(vllm_ascend_C PRIVATE
+  "${MOONEP_ROOT}/moonep_planning/moonep_planning_torch_adpt.cpp"
+)
+target_include_directories(vllm_ascend_C PRIVATE
+  "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${TORCH_NPU_PATH}/.."
+  "${TORCH_NPU_PATH}/include/third_party/op-plugin")
+
 pybind11_add_module(vllm_moonep_C NO_EXTRAS
   "${MOONEP_ROOT}/runtime/acl_shared_buffer.cpp"
   "${MOONEP_ROOT}/runtime/pybind.cpp"

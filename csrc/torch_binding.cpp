@@ -36,6 +36,9 @@
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
+#ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
+#include "moonep/moonep_planning/moonep_planning_torch_adpt.h"
+#endif
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
@@ -3355,6 +3358,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                     Tensor? x_active_mask=None, float swiglu_limit=1000000.0, int world_size=0) -> ()"
     );
     ops.impl("dispatch_ffn_combine", torch::kPrivateUse1, &vllm_ascend::dispatch_ffn_combine);
+#ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
+    ops.def("moonep_planning_local_workspace_elements(int tokens, int topk, int experts, int ranks, int cores) -> int",
+                &ascend_moonep::ops::PlanningLocalWorkspaceElements);
+    ops.def("moonep_planning_symmetric_workspace_bytes(int experts, int routes, int ranks) -> int",
+                &ascend_moonep::ops::PlanningSymmetricWorkspaceBytes);
+    ops.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
+                "Tensor(d!) local_workspace, "
+                "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
+                "int experts, int max_routes, int slots, int cores, int rank, int ranks, "
+                "int load_stats_barrier_mode, Tensor(e!)? local_counts=None) -> ()");
+    ops.impl("moonep_planning", torch::kPrivateUse1, &ascend_moonep::ops::Planning);
+#endif
 
     ops.def(
         "npu_add_rms_norm_bias(Tensor x1, "
