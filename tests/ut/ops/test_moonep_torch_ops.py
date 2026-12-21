@@ -2,17 +2,20 @@
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from vllm_ascend.moonep.config import MoonEPConfig
+
+from vllm_ascend.moonep import launchers
 
 
 @pytest.fixture
 def native_ops():
-    from vllm_ascend.moonep import _C
-
-    if _C is None:
+    if not hasattr(torch.ops._C_ascend, "moonep_planning"):
         pytest.skip("requires the compiled A5 MoonEP extension")
     return torch.ops._C_ascend
 
@@ -94,6 +97,44 @@ def test_shmem_bootstrap_protects_registered_buffers(native_ops, monkeypatch, ip
     assert not buffer_c._SHMEM_BACKING_LOCKED
 
 
+def test_planning_workspace_lifetime(native_ops, monkeypatch):
+    from vllm_ascend.moonep import ops
+
+    allocation = SimpleNamespace(size=4096, destroy=Mock())
+    workspace = SimpleNamespace(_vmm_allocation=allocation, data_ptr=lambda: 8192)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(ops, "create_vmm_physical", Mock(return_value=workspace))
+    translate = Mock(return_value=12288)
+    monkeypatch.setattr(ops, "map_to_sym_ptr", translate)
+    launch = Mock()
+    monkeypatch.setattr(ops, "launch_planning_op", launch)
+
+    planning = ops.PlanningOp(128)
+    assert planning.allocation_bytes == 4096
+    translate.assert_not_called()
+    ctx = dict(
+        rank=0,
+        R=2,
+        S=1,
+        K=1,
+        E=2,
+        B=1,
+        NvS=1,
+        config=MoonEPConfig(),
+        load_stats_barrier_mode=0,
+        planning_num_sms=8,
+        planning_workspace=torch.zeros(1, dtype=torch.int32),
+    )
+    plan = SimpleNamespace(dst=None, experts_to_copy=None, local_counts=None)
+    for _ in range(2):
+        planning.compute(ctx, None, None, plan)
+    translate.assert_called_once_with(8192, "planning_workspace")
+    assert launch.call_args.args[5:7] == (12288, 128)
+    planning.destroy()
+    planning.destroy()
+    allocation.destroy.assert_called_once_with()
+
+
 def test_shmem_keeps_cpp_symbols_private(native_ops):
     from vllm_ascend.moonep.runtime_audit import audit_loaded_shmem_library
 
@@ -169,3 +210,99 @@ def test_native_registration(native_ops, name, written):
     op = getattr(getattr(native_ops, packet), overload or "default")
     assert op.has_kernel_for_dispatch_key(torch._C.DispatchKey.PrivateUse1)
     assert {arg.name for arg in op._schema.arguments if arg.alias_info and arg.alias_info.is_write} == written
+
+
+class CaptureMoonEPOps(TorchDispatchMode):
+    """Capture the real dispatcher calls with CPU tensors, without submitting work to SHMEM."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.namespace == "_C_ascend" and any(isinstance(arg, torch.Tensor) for arg in args):
+            self.calls.append((func, args))
+            if func == torch.ops._C_ascend.moonep_prefetch.default:
+                return args[1]
+            return None
+        return func(*args, **(kwargs or {}))
+
+
+def test_launchers_use_registered_schemas(native_ops):
+    from vllm_ascend.moonep.ops import DispatchOp, PrefetchOp
+
+    ids = torch.zeros(1, dtype=torch.int32)
+    hidden = torch.zeros(1, 1, dtype=torch.bfloat16)
+    plan = SimpleNamespace(dst=ids)
+    ctx = dict(
+        hidden_buf=hidden,
+        S=1,
+        K=1,
+        H=1,
+        R=1,
+        E=1,
+        B=1,
+        rank=0,
+        num_valid_tokens=1,
+        config=MoonEPConfig(),
+    )
+    home = hidden.reshape(1, 1, 1)
+    slots = torch.empty_like(home)
+    with CaptureMoonEPOps() as capture:
+        launchers.launch_planning_op(
+            ids,
+            ids,
+            ids,
+            ids,
+            ids,
+            128,
+            64,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            8,
+            0,
+            1,
+            load_stats_barrier_mode=2,
+            local_counts=None,
+        )
+        DispatchOp().compute(ctx, hidden, None, plan)
+        launchers.launch_fused_mxfp8_dispatch(ctx, hidden, ids, hidden, ids, ids, None, plan)
+        assert PrefetchOp().compute(ctx, home, slots, ids) is slots
+    assert [call[0] for call in capture.calls] == [
+        native_ops.moonep_planning.default,
+        native_ops.moonep_dispatch.default,
+        native_ops.moonep_dispatch.mxfp8,
+        native_ops.moonep_prefetch.default,
+    ]
+    assert [arg.name for arg in native_ops.moonep_planning.default._schema.arguments][-2:] == [
+        "load_stats_barrier_mode",
+        "local_counts",
+    ]
+    assert capture.calls[0][1][16] == 2
+
+
+@pytest.mark.parametrize("ranks", [2, 8])
+@pytest.mark.parametrize(("barrier", "expected"), [("auto", 0), ("push", 1), ("pull", 2)])
+def test_buffer_transport_and_slots(native_ops, monkeypatch, ranks, barrier, expected):
+    from vllm_ascend.moonep import api
+
+    def allocate(shape, dtype, device):
+        tensor = torch.zeros(shape, dtype=dtype)
+        tensor._vmm_allocation = SimpleNamespace(size=tensor.nbytes)
+        return tensor
+
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(api, "create_vmm_physical", allocate)
+    monkeypatch.setattr(api, "PlanningOp", lambda _: SimpleNamespace(allocation_bytes=128))
+    monkeypatch.setattr(api, "planning_workspace_sizes", lambda *_: (16, 128))
+    monkeypatch.setattr(api, "_log_context_buffer_size", lambda _: None)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda size, dtype, device: empty(size, dtype=dtype))
+    config = MoonEPConfig(planning_num_cores=16, planning_load_stats_barrier_mode=barrier)
+    ctx = api._create_context(32, 128, 2, 256, ranks, num_sms=8, group=None, rank=0, config=config)
+    assert ctx["planning_num_sms"] == 16
+    assert ctx["load_stats_barrier_mode"] == expected
+    assert ctx["B"] == 256 // ranks

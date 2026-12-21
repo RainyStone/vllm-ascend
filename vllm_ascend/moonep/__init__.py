@@ -1,8 +1,14 @@
-"""MoonEP symmetric memory runtime for Ascend950."""
+"""MoonEP expert-parallel communication runtime for Ascend950.
+
+Buffer launches the registered torch.ops._C_ascend operators on VMM-backed
+storage registered collectively by ShmemRuntime.
+"""
 
 import ctypes
 import os
 from pathlib import Path
+
+from .launchers import launch_prefetch
 
 _PKG_DIR = Path(__file__).resolve().parent
 
@@ -59,12 +65,35 @@ else:
     _C = None
 
 
-__all__ = ["ShmemRuntime"]
+def _load_buffer_api():
+    """Load Buffer and SHMEM lifecycle helpers on first access."""
+    from .api import Buffer
+    from .planning import MoonEPCommPlan
+    from .shmem_runtime import ShmemRuntime
+
+    return {
+        "Buffer": Buffer,
+        "MoonEPCommPlan": MoonEPCommPlan,
+        "ShmemRuntime": ShmemRuntime,
+    }
+
+
+_BUFFER_API_NAMES = frozenset({"Buffer", "MoonEPCommPlan", "ShmemRuntime"})
+_BUF_API_CACHE = None
 
 
 def __getattr__(name):
-    if name == "ShmemRuntime":
-        from .shmem_runtime import ShmemRuntime
+    if name in _BUFFER_API_NAMES:
+        global _BUF_API_CACHE
+        if _BUF_API_CACHE is None:
+            _BUF_API_CACHE = _load_buffer_api()
+        return _BUF_API_CACHE[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-        return ShmemRuntime
-    raise AttributeError(name)
+
+__all__ = [
+    "Buffer",
+    "MoonEPCommPlan",
+    "ShmemRuntime",
+    "launch_prefetch",
+]
