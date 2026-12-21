@@ -12,6 +12,7 @@ target_sources(vllm_ascend_C PRIVATE
   "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"
   "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
   "${MOONEP_ROOT}/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_home_gmm_torch_adpt.cpp"
   "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_out.cpp"
   "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
   "${MOONEP_ROOT}/moonep_planning/moonep_planning_torch_adpt.cpp"

@@ -112,7 +112,7 @@ use their defaults. Restart the service to change these settings.
 | `enable_moonep` | `false` | Enable MoonEP on Ascend 950. |
 | `transport_type` | `"mte"` | Select `mte` or `udma` for Dispatch, Combine and Prefetch. Planning always uses MTE. |
 | `enable_source_deduplication` | `false` | Send a token's activation once per destination rank. The receiver expands the rows for expert computation. |
-| `prefetch_overlap` | `"dispatch"` | Use `none` for serial prefetch, or `dispatch` to overlap with Dispatch. |
+| `prefetch_overlap` | `"dispatch"` | Use `none` for serial prefetch, `dispatch` to overlap with Dispatch, or `dispatch\|home_gemm1` to extend overlap through the first Home GEMM. The last mode requires `cached_expert_count=0`. |
 | `cached_expert_count` | `0` | Nonnegative number of remote experts cached per layer and EP rank across steps. Zero disables caching. |
 | `shmem_bootstrap_type` | `"ipport"` | Use the data-parallel master address and a port (`ipport`) or exchange a unique ID (`uid`). |
 | `shmem_bootstrap_port` | `28765` | TCP port from 1 to 65535 for `ipport`. Use a free port on the DP master. For multiple nodes, set `--data-parallel-address` to an address reachable from all nodes. |

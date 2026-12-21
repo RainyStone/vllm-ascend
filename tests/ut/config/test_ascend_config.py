@@ -72,6 +72,7 @@ def test_moonep_config_rejects_invalid_settings():
         {"enable_source_deduplication": "false"},
         {"prefetch_overlap": "unknown"},
         {"cached_expert_count": -1},
+        {"cached_expert_count": 1, "prefetch_overlap": "dispatch|home_gemm1"},
         {"shmem_bootstrap_type": "tcp"},
         {"shmem_bootstrap_port": 0},
         {"shmem_bootstrap_port": 65536},

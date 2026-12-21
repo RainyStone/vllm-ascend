@@ -15,7 +15,7 @@ from vllm_ascend.moonep import launchers
 
 @pytest.fixture
 def native_ops():
-    if not hasattr(torch.ops._C_ascend, "moonep_planning"):
+    if not hasattr(torch.ops._C_ascend, "moonep_home_gmm"):
         pytest.skip("requires the compiled A5 MoonEP extension")
     return torch.ops._C_ascend
 
@@ -167,7 +167,7 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
         from vllm_ascend import vllm_ascend_C
 
         for op in ("planning", "dispatch", "dispatch.mxfp8", "prefetch", "combine_publish",
-                   "combine_weighted", "gmm2_out"):
+                   "combine_weighted", "home_gmm", "gmm2_out"):
             assert torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::moonep_" + op, "PrivateUse1"), op
         assert "vllm_ascend.moonep._C" not in sys.modules
         assert shmem_paths() == before
@@ -208,6 +208,7 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
         ("moonep_combine_weighted", {"output", "sync", "scratch"}),
         ("moonep_gmm2_out", {"out"}),
         ("moonep_combine_publish", {"destination"}),
+        ("moonep_home_gmm", {"output"}),
     ],
 )
 def test_native_registration(native_ops, name, written):

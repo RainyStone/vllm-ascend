@@ -228,6 +228,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "hisparse_resolve_residency"
         "moonep_combine_publish"
         "moonep_prefetch"
+        "moonep_home_gmm"
         "moonep_planning"
         "moonep_dispatch"
         "moonep_combine_weighted"

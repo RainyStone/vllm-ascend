@@ -39,7 +39,7 @@ import torch
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput, MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
-from vllm_ascend.ops.fused_moe.moonep_mlp import SlotMLPLayerView, apply_slot_mlp
+from vllm_ascend.ops.fused_moe.moonep_mlp import SlotMLPLayerView, apply_slot_mlp, home_gemm_apply_mlp
 from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
@@ -377,6 +377,7 @@ class _LayerWeightState:
             w2_scale=self.aliases.get("w2_scale"),
         )
         self._shared = shared
+        self._home_gmm_runner = None
 
     def publish(self) -> None:
         """One-time mirror of the local vllm weight rows into the home chunks.
@@ -493,6 +494,19 @@ class _LayerWeightState:
     def compute_weights(self) -> MoEWeights:
         """Grouped-matmul weights: [epn+B] aliases, scales included."""
         return self._compute_weights
+
+    def home_gmm_runner(self):
+        """Share the native entry points within this existing shape/device pool."""
+        if self._home_gmm_runner is None:
+            from vllm_ascend.moonep.home_gmm import HomeGmmRange
+
+            with _SharedSlots._lock:
+                runner = self._shared.get("home_gmm_range")
+                if runner is None:
+                    runner = HomeGmmRange()
+                    self._shared["home_gmm_range"] = runner
+                self._home_gmm_runner = runner
+        return self._home_gmm_runner
 
     def destroy(self):
         if getattr(self, "_released", False):
@@ -727,6 +741,7 @@ def run_slot_forward(
     """Consume or issue Slot prefetch, then compute on the Home/Slot views.
 
     The ordinary path waits before the quant-method MLP reads the weights.
+    Home overlap runs GEMM1 for Home rows before waiting for the Slot data.
     Return the MLP output in dispatched row order and the optional GEMM2 event.
     """
     try:
@@ -740,6 +755,7 @@ def run_slot_forward(
         )
     ctx = buffer._require_ctx()
     overlap = ctx["config"].prefetch_overlap
+    home_overlap = overlap == "dispatch|home_gemm1"
     plan_use = plan
     # Install before the next dispatch; first use safely takes the main-stream
     # path. When the hook ran, reuse its cache decision and completion event.
@@ -763,7 +779,7 @@ def run_slot_forward(
             plan=plan_use,
             projections=state.prefetch_views(),
         )
-    if pf_ev is not None:
+    if pf_ev is not None and not home_overlap:
         # Side-stream prefetch overlaps dispatch; the main stream proceeds until
         # cache refill / unified GEMM needs Slot weights. Join here before
         # consuming them; actual overlap depends on the current workload.
@@ -786,9 +802,22 @@ def run_slot_forward(
         mlp_compute_input, weights=weights, layer=SlotMLPLayerView(mlp_compute_input.layer, weights)
     )
     combine_output = getattr(buffer, "combine_output", None)
-    rows, before_gmm2_evt = apply_slot_mlp(
-        mlp_compute_input, quant_method, combine_output=combine_output, record_before_gmm2=record_before_gmm2
-    )
+    if home_overlap:
+        runner = state.home_gmm_runner()
+        rows, before_gmm2_evt = home_gemm_apply_mlp(
+            mlp_compute_input=mlp_compute_input,
+            home_experts=state.epn,
+            intermediate_size=state.F,
+            range_kernel=runner,
+            quant_method=quant_method,
+            combine_output=combine_output,
+            prefetch_ready=pf_ev,
+            record_before_gmm2=record_before_gmm2,
+        )
+    else:
+        rows, before_gmm2_evt = apply_slot_mlp(
+            mlp_compute_input, quant_method, combine_output=combine_output, record_before_gmm2=record_before_gmm2
+        )
     return rows, before_gmm2_evt
 
 

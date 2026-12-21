@@ -685,7 +685,7 @@ class MoonEPConfig:
     enable_moonep: bool = Field(default=False, strict=True)
     transport_type: Literal["mte", "udma"] = "mte"
     enable_source_deduplication: bool = Field(default=False, strict=True)
-    prefetch_overlap: Literal["none", "dispatch"] = "dispatch"
+    prefetch_overlap: Literal["none", "dispatch", "dispatch|home_gemm1"] = "dispatch"
     cached_expert_count: int = Field(default=0, ge=0, strict=True)
     shmem_bootstrap_type: Literal["ipport", "uid"] = "ipport"
     shmem_bootstrap_port: int = Field(default=28765, ge=1, le=65535, strict=True)
@@ -699,6 +699,12 @@ class MoonEPConfig:
     @classmethod
     def _normalize_tiers(cls, tiers: tuple[int, ...] | None) -> tuple[int, ...] | None:
         return tuple(sorted(set(tiers))) if tiers else None
+
+    @model_validator(mode="after")
+    def _validate_overlap(self) -> MoonEPConfig:
+        if self.prefetch_overlap == "dispatch|home_gemm1" and self.cached_expert_count:
+            raise ValueError("MoonEP overlap with Home GEMM1 requires cached_expert_count=0.")
+        return self
 
     @property
     def use_udma(self) -> bool:

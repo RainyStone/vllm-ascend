@@ -218,7 +218,7 @@ def test_moonep_rejects_input_weighting_before_planning(monkeypatch):
         dispatcher.token_dispatch(inputs)
 
 
-@pytest.mark.parametrize("mode", ["none", "dispatch"])
+@pytest.mark.parametrize("mode", ["none", "dispatch", "dispatch|home_gemm1"])
 @pytest.mark.parametrize("use_udma", [False, True])
 def test_prefetch_queue_requirement(mode, use_udma):
     config = MoonEPConfig(transport_type="udma" if use_udma else "mte", prefetch_overlap=mode)
