@@ -43,7 +43,7 @@ from vllm_ascend.ops.fused_moe.moonep_mlp import SlotMLPLayerView, apply_slot_ml
 from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
-    from vllm_ascend.moonep.planning import MoonEPCommPlan
+    from vllm_ascend.distributed.moonep.planning import MoonEPCommPlan
 
 # Limit each BF16 carrier row to 64 KiB so it fits in the prefetch UB tile.
 _MAX_CARRIER_ROW_ELEMS = 32768
@@ -72,7 +72,7 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
     _make_spec verifies the dense byte range. Start at the tensor's data pointer
     to respect the storage offset of a rank-local slice.
     """
-    from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
+    from vllm_ascend.distributed.moonep._common import create_sym_tensor_from_ptr
 
     return create_sym_tensor_from_ptr(t.data_ptr(), (int(nbytes),), torch.uint8, t.device)
 
@@ -280,7 +280,7 @@ class _SharedSlots:
             if pool is not None and pool["cache_layers"] != cache_layers:
                 raise RuntimeError("MoonEP Slot cache pool layer count changed after allocation")
             if pool is None:
-                from vllm_ascend.moonep.buffer_c import create_vmm_physical
+                from vllm_ascend.distributed.moonep.buffer_c import create_vmm_physical
 
                 # Weights and scales can have different byte counts per expert.
                 slots = {}
@@ -317,7 +317,7 @@ class _LayerWeightState:
         cache_layer_index: int,
         cache_layer_count: int,
     ):
-        from vllm_ascend.moonep.buffer_c import (
+        from vllm_ascend.distributed.moonep.buffer_c import (
             attach_local_source_addresses,
             create_full_projection_tensor,
             create_vmm_physical,
@@ -435,7 +435,7 @@ class _LayerWeightState:
         """Transfer the four loaded packed-NZ / E8M0 parameters as one layer."""
         import torch_npu
 
-        from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
+        from vllm_ascend.distributed.moonep._common import create_sym_tensor_from_ptr
 
         replacements = []
         for spec in self._specs:
@@ -517,8 +517,8 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     Rebuild packed NZ tensors from their pre-transpose shape and format.
     For ND tensors, reuse the within-row strides and start at the alias base.
     """
-    from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
-    from vllm_ascend.moonep.buffer_c import (
+    from vllm_ascend.distributed.moonep._common import create_sym_tensor_from_ptr
+    from vllm_ascend.distributed.moonep.buffer_c import (
         VmmProjection,
         acl_vmm_granularity,
         acl_vmm_map,
