@@ -234,7 +234,7 @@ def _bootstrap_shmem(shmem_runtime, group, config: MoonEPConfig) -> None:
     if bootstrap == "ipport":
         from vllm.config import get_current_vllm_config
 
-        from vllm_ascend.moonep.buffer_c import symmetric_descriptors
+        from vllm_ascend.distributed.moonep.buffer_c import symmetric_descriptors
 
         port = config.shmem_bootstrap_port
         parallel = get_current_vllm_config().parallel_config
@@ -294,7 +294,7 @@ class _MoonEPRuntime:
 
     def _initialize_locked(self):
         # Initialize the native MoonEP package only when the runtime is selected.
-        from vllm_ascend.moonep import Buffer, ShmemRuntime
+        from vllm_ascend.distributed.moonep import Buffer, ShmemRuntime
         from vllm_ascend.ops.fused_moe.moonep_weight_manager import _build_slot_states
 
         if ShmemRuntime.is_initialized():
@@ -494,7 +494,7 @@ def _moonep_dispatch_transport(quant, hidden_states) -> str:
 
     # BF16 dispatch does not need the MXFP8 layout helpers.
     FLOAT8_E8M0FNU_DTYPE = getattr(torch, "float8_e8m0fnu", None)
-    from vllm_ascend.moonep.mxfp8_transport import wire_geometry
+    from vllm_ascend.distributed.moonep.mxfp8_transport import wire_geometry
 
     if FLOAT8_E8M0FNU_DTYPE is None:
         raise NotImplementedError("MXFP8 dispatch requires E8M0 scale dtype support")

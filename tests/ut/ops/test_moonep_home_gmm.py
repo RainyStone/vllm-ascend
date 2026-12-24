@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.moonep.home_gmm import HomeGmmRange
+from vllm_ascend.distributed.moonep.home_gmm import HomeGmmRange
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 
 

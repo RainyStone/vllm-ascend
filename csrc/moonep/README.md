@@ -1,6 +1,6 @@
 # MoonEP in vLLM Ascend
 
-The Python Buffer and SHMEM lifecycle are in `vllm_ascend/moonep`. The runtime in
+The Python Buffer and SHMEM lifecycle are in `vllm_ascend/distributed/moonep`. The runtime in
 `csrc/moonep/runtime/` owns SHMEM initialization, symmetric memory and the UDMA queue layout.
 vLLM's fused MoE integration imports this subpackage.
 

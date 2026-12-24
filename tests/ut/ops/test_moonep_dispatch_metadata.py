@@ -144,8 +144,8 @@ def test_moonep_selects_same_capacity_across_ranks(
 @pytest.mark.parametrize("send_weights", [False, True], ids=["no-weights", "with-weights"])
 @pytest.mark.parametrize("zero_copy", [False, True])
 def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, send_weights, zero_copy):
-    from vllm_ascend.moonep import launchers, planning
-    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
+    from vllm_ascend.distributed.moonep import launchers, planning
+    from vllm_ascend.distributed.moonep.mxfp8_transport import Mxfp8Transport
 
     capacity, top_k, hidden = 4, 2, 1024
     storage = torch.empty(capacity * top_k, hidden, dtype=torch.bfloat16)
@@ -201,8 +201,8 @@ def test_mxfp8_transport_passes_route_weights_and_plan(monkeypatch, use_udma, se
 
 
 def test_mxfp8_transport_requires_fused_dispatch(monkeypatch):
-    from vllm_ascend.moonep import launchers
-    from vllm_ascend.moonep.mxfp8_transport import Mxfp8Transport
+    from vllm_ascend.distributed.moonep import launchers
+    from vllm_ascend.distributed.moonep.mxfp8_transport import Mxfp8Transport
 
     monkeypatch.setattr(launchers, "fused_mxfp8_dispatch_available", lambda: False)
     with pytest.raises(RuntimeError, match="fused Dispatch support"):
@@ -251,7 +251,7 @@ def test_shmem_uses_moonep_config(monkeypatch, bootstrap):
         )
         monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: SimpleNamespace(parallel_config=parallel))
         monkeypatch.setitem(
-            sys.modules, "vllm_ascend.moonep.buffer_c", SimpleNamespace(symmetric_descriptors=lambda: [])
+            sys.modules, "vllm_ascend.distributed.moonep.buffer_c", SimpleNamespace(symmetric_descriptors=lambda: [])
         )
     moonep_comm._bootstrap_shmem(runtime, group, config)
     if bootstrap == "ipport":
@@ -334,7 +334,7 @@ def test_prefetch_failure_aborts_dispatch(prefetch_streams, use_udma):
 
 @pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
 def test_prefetch_uses_current_layer_and_joins_before_mlp(monkeypatch, prefetch_streams, use_udma):
-    from vllm_ascend.moonep.planning import run_dispatch_planning
+    from vllm_ascend.distributed.moonep.planning import run_dispatch_planning
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 
     main, side = prefetch_streams
