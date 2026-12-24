@@ -10,7 +10,7 @@ import torch
 
 @pytest.fixture
 def native_ops():
-    from vllm_ascend.moonep import _C
+    from vllm_ascend.distributed.moonep import _C
 
     if _C is None:
         pytest.skip("requires the compiled A5 MoonEP extension")
@@ -18,7 +18,7 @@ def native_ops():
 
 
 def test_vmm_registration_and_release(native_ops, monkeypatch):
-    from vllm_ascend.moonep import buffer_c
+    from vllm_ascend.distributed.moonep import buffer_c
 
     monkeypatch.setattr(buffer_c, "_VMM_REGISTRY", [])
     monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
@@ -50,8 +50,8 @@ def test_vmm_registration_and_release(native_ops, monkeypatch):
 @pytest.mark.parametrize("ip_port", [None, "tcp://127.0.0.1:12345"])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_shmem_bootstrap_protects_registered_buffers(native_ops, monkeypatch, ip_port, overlap):
-    from vllm_ascend.moonep import buffer_c
-    from vllm_ascend.moonep._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
+    from vllm_ascend.distributed.moonep import buffer_c
+    from vllm_ascend.distributed.moonep._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 
     monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
     uid = b"binary\x00uid" if ip_port is None else None
@@ -95,7 +95,7 @@ def test_shmem_bootstrap_protects_registered_buffers(native_ops, monkeypatch, ip
 
 
 def test_shmem_keeps_cpp_symbols_private(native_ops):
-    from vllm_ascend.moonep.runtime_audit import audit_loaded_shmem_library
+    from vllm_ascend.distributed.moonep.runtime_audit import audit_loaded_shmem_library
 
     library = audit_loaded_shmem_library()["realpath"]
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", "--format=posix", library], text=True)
@@ -126,11 +126,11 @@ def test_public_extension_registers_moonep_without_shmem(native_ops):
         for op in ("planning", "dispatch", "dispatch.mxfp8", "prefetch", "combine_publish",
                    "combine_weighted", "gmm2_out"):
             assert torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::moonep_" + op, "PrivateUse1"), op
-        assert "vllm_ascend.moonep._C" not in sys.modules
+        assert "vllm_ascend.distributed.moonep._C" not in sys.modules
         assert shmem_paths() == before
         assert not hasattr(torch.ops._moonep_runtime, "communication_state")
 
-        from vllm_ascend import moonep
+        from vllm_ascend.distributed import moonep
         assert moonep.ShmemRuntime is not None
         assert len(shmem_paths()) == 1
         try:
